@@ -5,7 +5,8 @@ installation operation holds the exclusive reservation until its exact terminal
 receipt is durable. A non-empty owner marker after interruption is a refusal;
 it is never adopted, cleared, or replayed.
 
-All BWS channels share the fence. Only DEV/TEST can own an installation.
+All BWS channels share the fence. PROD ownership also requires an independently
+approved operation on a qualified host and a verified promotion.
 It does not qualify a channel, prove the process census, or authorize effects.
 """
 from __future__ import annotations
@@ -30,6 +31,7 @@ _RECEIPT_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
 # Keep the owner marker beside its durable receipt namespace. A reboot releases
 # flock ownership but must not erase an unfinished transaction's refusal state.
 _RUNTIME_DIRECTORY = _RECEIPT_DIRECTORY
+_HOST_CONFIGURATION = Path("/etc/yggdrasil/bws-deploy")
 _OWNER_SCHEMA = "bws-source-installation-owner.v2"
 _START_AUTHORIZATION_SCHEMA = "bws-source-installation-start.v1"
 _RECEIPT_SCHEMA = "agentic-pkm.bws-source-installation-receipt.v1"
@@ -470,6 +472,8 @@ def _owner_bytes(lease: InstallationAdmission) -> bytes:
         "image_digest": lease.image_digest,
         "bundle_name": lease.bundle_name,
         "caller": lease.caller_identity,
+        **({"approval_sha256": lease._approval_sha256, "host_sha256": lease._host_sha256}
+           if lease.channel == "prod" else {}),
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
@@ -491,6 +495,7 @@ def _start_authorization_bytes(
         "image_digest": lease.image_digest,
         "phase": phase,
         "generation_sha256": generation_sha256,
+        **({"owner_sha256": _sha(_owner_bytes(lease))} if lease.channel == "prod" else {}),
         "caller": lease.caller_identity,
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
@@ -778,7 +783,7 @@ def require_verified_candidate_entrypoint(checkout: Path, candidate_sha: str) ->
 def _candidate_checkout_caller_identity(channel: str, checkout: Path, candidate_sha: str) -> dict[str, object]:
     """Bind a direct rpc from the exact candidate checkout to its live process."""
     expected_script = checkout / "scripts" / "postgres_deploy_service.py"
-    if (channel not in {"dev", "test"} or os.geteuid() != _OWNER_UID or os.getegid() != _OWNER_GID
+    if (channel not in {"dev", "test", "prod"} or os.geteuid() != _OWNER_UID or os.getegid() != _OWNER_GID
             or sys.argv != [str(expected_script), "rpc", channel]):
         _refuse()
     require_verified_candidate_entrypoint(checkout, candidate_sha)
@@ -866,7 +871,9 @@ def _owner_record(raw: bytes, channel: str) -> dict[str, object]:
     if (type(record) is not dict
             or set(record) != {
                 "schema", "operation_id", "channel", "candidate_sha", "image_digest", "bundle_name", "caller",
-            }
+            } | ({"approval_sha256", "host_sha256"} if channel == "prod" else set())
+            or (channel == "prod" and (
+                not _sha256(record["approval_sha256"]) or not _sha256(record["host_sha256"])))
             or record["schema"] != _OWNER_SCHEMA or record["channel"] != channel
             or type(record["operation_id"]) is not str
             or type(record["candidate_sha"]) is not str
@@ -888,6 +895,8 @@ def _owner_record(raw: bytes, channel: str) -> dict[str, object]:
     }
     checkout_fields = fixed_fields | {"candidate_sha", "source_checkout"}
     if (set(caller) not in (fixed_fields, checkout_fields)
+            or (channel == "prod" and (set(caller) != checkout_fields or caller["uid"] != _OWNER_UID
+                or caller["gid"] != _OWNER_GID or _owner_digest(record) != _sha(raw)))
             or any(type(caller[key]) is not int for key in ("pid", "uid", "gid", "start_time"))
             or not 0 < caller["pid"] < 2**31 or caller["uid"] < 0 or caller["gid"] < 0
             or caller["start_time"] <= 0
@@ -901,6 +910,10 @@ def _owner_record(raw: bytes, channel: str) -> dict[str, object]:
     if set(caller) == checkout_fields:
         _checkout_caller_binding(caller)
     return record
+
+
+def _owner_digest(owner: dict[str, object]) -> str:
+    return _sha((json.dumps(owner, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"))
 
 
 def _terminal_receipt(owner: dict[str, object]) -> dict[str, object]:
@@ -932,6 +945,9 @@ def _terminal_receipt(owner: dict[str, object]) -> dict[str, object]:
             "schema", "operation_id", "channel", "candidate_sha", "image_digest",
             "old_generation_sha256", "new_generation_sha256", "backup_manifest_sha256", "status",
         }
+        if owner["channel"] == "prod":
+            expected["owner_sha256"] = _owner_digest(owner)
+            receipt_fields.add("owner_sha256")
         gate_present = type(receipt) is dict and "prebackup_gate" in receipt
         refusal_present = type(receipt) is dict and "prepare_refusal" in receipt
         if (type(receipt) is not dict or any(receipt.get(key) != value for key, value in expected.items())
@@ -967,6 +983,7 @@ def _require_unused_receipt_slot(operation_id: str) -> None:
         binding_parent, _ = _open_directory(_RUNTIME_DIRECTORY)
         for descriptor, selected in (
             (parent, name),
+            (binding_parent, f"bws-source-installation-{operation_id}.terminal-owner.json"),
             (binding_parent, f"bws-source-installation-{operation_id}.image-intent.json"),
             (binding_parent, f"bws-source-installation-{operation_id}.image-binding.json"),
             (binding_parent, f"bws-source-installation-{operation_id}.image-pull-finished.json"),
@@ -1065,7 +1082,7 @@ def _require_exclusive_lock(parent_fd: int, name: str, identity: tuple[int, int]
 
 def _require_terminal_channel_owners(parent_fd: int, *, require_prod: bool = False) -> None:
     """Reject a crashed owner even after its flock was released."""
-    # PROD may share the fence but cannot publish an owner or a receipt.
+    # All generations see the same hold until exact terminal retirement.
     prod = _owner_marker(parent_fd, "prod")
     if prod or (require_prod and prod is None):
         _refuse()
@@ -1082,7 +1099,7 @@ def _require_terminal_channel_owners(parent_fd: int, *, require_prod: bool = Fal
 def _recovery_request(channel: str, request: object) -> dict[str, str]:
     """Validate the immutable binding used by same-operation recovery."""
     fields = {"action", "operation_id", "candidate_sha", "image_digest", "bundle_name"}
-    if channel not in {"dev", "test"} or type(request) is not dict or set(request) != fields:
+    if channel not in {"dev", "test", "prod"} or type(request) is not dict or set(request) != fields:
         _refuse()
     operation_id = request.get("operation_id")
     candidate_sha = request.get("candidate_sha")
@@ -1130,7 +1147,7 @@ def _write_operation_receipt(operation_id: str, raw: bytes) -> None:
 
 
 
-def _read_image_companion(parent: int, name: str) -> bytes | None:
+def _read_private_record(parent: int, name: str, limit: int = 4096) -> bytes | None:
     descriptor = None
     try:
         try:
@@ -1141,16 +1158,125 @@ def _read_image_companion(parent: int, name: str) -> bytes | None:
         named = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != _OWNER_UID or info.st_gid != _OWNER_GID
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
-                or not 0 < info.st_size <= 4096 or os.get_inheritable(descriptor)
+                or not 0 < info.st_size <= limit or os.get_inheritable(descriptor)
                 or (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino)):
             _refuse()
         raw = os.pread(descriptor, info.st_size + 1, 0)
-        if len(raw) != info.st_size:
+        if (len(raw) != info.st_size or _stat_identity(os.fstat(descriptor)) != _stat_identity(info)
+                or _stat_identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _stat_identity(info)):
             _refuse()
         return raw
     finally:
         if descriptor is not None:
             os.close(descriptor)
+
+
+def _private_input(path: Path, limit: int = 4096) -> bytes:
+    parent, _ = _open_directory(path.parent)
+    try:
+        raw = _read_private_record(parent, path.name, limit)
+        if raw is None:
+            _refuse()
+        return raw
+    finally:
+        os.close(parent)
+
+
+def _prod_host() -> tuple[bytes, Path, str]:
+    """Bind the no-follow transaction lock namespace even after the grant expires."""
+    config = _private_input(_HOST_CONFIGURATION / "prod.json", 65536)
+    installed = json.loads(config, object_pairs_hook=_unique)
+    if type(installed) is not dict or type(installed.get("root")) is not str:
+        _refuse()
+    root = Path(installed["root"])
+    if not root.is_absolute() or ".." in root.parts:
+        _refuse()
+    identities = []
+    for path in (root, root / "config/deploy"):
+        fd, info = _open_directory(path)
+        os.close(fd)
+        identities.append((info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode))
+    binding = [os.uname().nodename, _sha(config), identities]
+    return config, root, _sha(json.dumps(binding, separators=(",", ":")).encode("ascii"))
+
+
+def require_prod_installation_host(owner: dict[str, object], root: Path) -> None:
+    _, configured, digest = _prod_host()
+    if configured != root or digest != owner.get("host_sha256"):
+        _refuse()
+
+
+def _require_prod_channel_idle(expected_host: str | None) -> None:
+    """A retained deployment needs its own recovery, which a source hold would block."""
+    _, root, host = _prod_host()
+    if host != expected_host:
+        _refuse()
+    parent, _ = _open_directory(root / "config/deploy")
+    try:
+        try:
+            os.stat("prod.env.lock", dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        _refuse()
+    finally:
+        os.close(parent)
+
+
+def _prod_inputs(request: dict[str, str], launcher: str) -> tuple[bytes, Path, Path, str]:
+    """The host operator supplies both records outside the candidate and RPC."""
+    directory = _HOST_CONFIGURATION
+    approval = _private_input(directory / "prod.source-installation.json")
+    qualification = _private_input(directory / "prod.source-qualification.json")
+    config, root, host_sha256 = _prod_host()
+    approved, qualified = (json.loads(raw, object_pairs_hook=_unique) for raw in (approval, qualification))
+    for record in (approved, qualified):
+        if (type(record) is not dict or type(record.get("operator")) is not str
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}", record["operator"])
+                or type(record.get("valid_from")) is not int or type(record.get("valid_until")) is not int
+                or not record["valid_from"] <= time.time() < record["valid_until"]):
+            _refuse()
+    if qualified != {
+        "schema": "bws-prod-source-qualification.v1", "channel": "prod",
+        "procedure": "source-installation-and-recovery.v1", "host": os.uname().nodename,
+        "config_sha256": _sha(config), "launcher_sha256": launcher,
+        "candidate_sha": request["candidate_sha"], "operator": qualified["operator"],
+        "valid_from": qualified["valid_from"], "valid_until": qualified["valid_until"],
+    }:
+        _refuse()
+    if (set(approved) != set(request) | {
+            "schema", "operator", "valid_from", "valid_until", "qualification_sha256",
+            "promotion_plan", "approved_plan_digest", "stable_sha", "release_operator",
+            "functional_receipt_id", "plan_sha256",
+    } or approved["schema"] != "bws-prod-source-installation.v1"
+            or any(approved[key] != value for key, value in request.items())
+            or approved["qualification_sha256"] != _sha(qualification)
+            or not isinstance(approved["promotion_plan"], str)):
+        _refuse()
+    plan = Path(approved["promotion_plan"])
+    if not plan.is_absolute() or str(plan) != approved["promotion_plan"] or ".." in plan.parts:
+        _refuse()
+    if _sha(_private_input(plan, 262144)) != approved["plan_sha256"]:
+        _refuse()
+    return approval, plan, root, host_sha256
+
+
+def _authorize_prod_installation(request: dict[str, str], launcher: str) -> tuple[str, str]:
+    """Authenticate the protected transition independently of the local operation grant."""
+    from app.release_channels.stable_promotion import authorize_promotion
+
+    inputs = _prod_inputs(request, launcher)
+    approval, plan, root, host_sha256 = inputs
+    approved = json.loads(approval, object_pairs_hook=_unique)
+    release = authorize_promotion(plan, phase="deploy", source_repo=root,
+                                  candidate_sha=request["candidate_sha"], image_digest=request["image_digest"])
+    if (release["candidate"]["sha"] != request["candidate_sha"]
+            or release["image_digest"] != request["image_digest"]
+            or release["operator"] != approved["release_operator"]
+            or any(release[key] != approved[key] for key in (
+                "stable_sha", "approved_plan_digest", "functional_receipt_id"))
+            or _prod_inputs(request, launcher) != inputs):
+        _refuse()
+    return _sha(approval), host_sha256
 
 
 def _source_pull_recovery_gate(
@@ -1166,10 +1292,10 @@ def _source_pull_recovery_gate(
     from app.ops.pg_acceptance import IMAGE_REPOSITORY
 
     prefix = f"bws-source-installation-{owner['operation_id']}"
-    intent_raw = _read_image_companion(parent, prefix + ".image-intent.json")
+    intent_raw = _read_private_record(parent, prefix + ".image-intent.json")
     if intent_raw is None:
-        if (_read_image_companion(parent, prefix + ".image-binding.json") is not None
-                or _read_image_companion(parent, prefix + ".image-pull-finished.json") is not None):
+        if (_read_private_record(parent, prefix + ".image-binding.json") is not None
+                or _read_private_record(parent, prefix + ".image-pull-finished.json") is not None):
             _refuse()
         return "source_transaction_unrecorded", None, None, None
     try:
@@ -1182,9 +1308,9 @@ def _source_pull_recovery_gate(
             _refuse()
     except Exception:
         _refuse()
-    binding_raw = _read_image_companion(parent, prefix + ".image-binding.json")
+    binding_raw = _read_private_record(parent, prefix + ".image-binding.json")
     if binding_raw is None:
-        if _read_image_companion(parent, prefix + ".image-pull-finished.json") is not None:
+        if _read_private_record(parent, prefix + ".image-pull-finished.json") is not None:
             _refuse()
         return "source_pull_not_started", intent_raw, None, None
     try:
@@ -1197,7 +1323,7 @@ def _source_pull_recovery_gate(
                 or any(binding[key] != owner[key] for key in ("operation_id", "channel", "candidate_sha", "image_digest"))):
             _refuse()
         _validate_image_store(binding["store"])
-        finished_raw = _read_image_companion(parent, prefix + ".image-pull-finished.json")
+        finished_raw = _read_private_record(parent, prefix + ".image-pull-finished.json")
         if finished_raw is None:
             return "source_pull_unresolved", intent_raw, binding_raw, None
         finished = json.loads(finished_raw, object_pairs_hook=_unique)
@@ -1224,6 +1350,27 @@ def _receipt_absent(operation_id: str) -> bool:
     finally:
         if parent is not None:
             os.close(parent)
+
+
+def _archive_prod_owner(parent: int, descriptor: int, owner_raw: bytes) -> None:
+    """Preserve the exact owner before clearing a terminal operation's active slot.
+
+    The first fenced generation rejects every nonempty PROD marker. Both generations
+    stay blocked until the receipt is durable and the deployment lock is retired.
+    """
+    owner = _owner_record(owner_raw, "prod")
+    if (_terminal_receipt(owner)["status"] not in _ADMISSION_TERMINAL_STATUSES
+            or _prod_host()[2] != owner["host_sha256"]):
+        _refuse()
+    name = f"bws-source-installation-{owner['operation_id']}.terminal-owner.json"
+    if _read_private_record(parent, name) is None:
+        _publish_private_operation_record(parent, name, owner_raw)
+    if (_read_private_record(parent, name) != owner_raw or os.pread(descriptor, 4097, 0) != owner_raw
+            or _stat_identity(os.fstat(descriptor)) != _stat_identity(
+                os.stat("prod.source-installation.lock", dir_fd=parent, follow_symlinks=False))):
+        _refuse()
+    os.ftruncate(descriptor, 0)
+    os.fsync(descriptor)
 
 
 def reconcile_installation_operation(
@@ -1284,12 +1431,18 @@ def reconcile_installation_operation(
                 or (named_channel.st_dev, named_channel.st_ino) != channel_identity):
             return _recovery_unresolved("lock_recheck_failed")
 
-        if (os.pread(global_fd, 1, 0) or os.pread(channel_fd, 4097, 0) == b""
-                or len(os.pread(channel_fd, 4097, 0)) > 4096):
-            return _recovery_unresolved("owner_missing")
         owner_raw = os.pread(channel_fd, 4097, 0)
+        if os.pread(global_fd, 1, 0) or len(owner_raw) > 4096:
+            return _recovery_unresolved("owner_missing")
+        retained = owner_raw
+        if not retained and channel == "prod":
+            retained = _read_private_record(
+                parent, f"bws-source-installation-{selected['operation_id']}.terminal-owner.json",
+            ) or b""
+        if not retained:
+            return _recovery_unresolved("owner_missing")
         try:
-            owner = _owner_record(owner_raw, channel)
+            owner = _owner_record(retained, channel)
         except InstallationAdmissionRefused:
             return _recovery_unresolved("owner_invalid")
         if any(owner.get(key) != selected[key] for key in (
@@ -1299,7 +1452,8 @@ def reconcile_installation_operation(
         try:
             receipt = _terminal_receipt(owner)
         except InstallationAdmissionRefused:
-            if prove_before_backup is None or not _receipt_absent(cast(str, owner["operation_id"])):
+            # A missing production receipt is never proof of a no-effect refusal.
+            if channel == "prod" or prove_before_backup is None or not _receipt_absent(cast(str, owner["operation_id"])):
                 return _recovery_unresolved("receipt_invalid")
             try:
                 image_evidence = _source_pull_recovery_gate(parent, owner)
@@ -1337,6 +1491,9 @@ def reconcile_installation_operation(
                 or (channel_named.st_dev, channel_named.st_ino) != channel_identity
                 or os.pread(channel_fd, 4097, 0) != owner_raw):
             return _recovery_unresolved("lock_recheck_failed")
+        prod_terminal = channel == "prod" and receipt["status"] in _ADMISSION_TERMINAL_STATUSES
+        if not owner_raw and not prod_terminal:
+            return _recovery_unresolved("owner_invalid")
         if retire is not None:
             try:
                 retire(owner, receipt)
@@ -1344,6 +1501,8 @@ def reconcile_installation_operation(
                 return _recovery_unresolved("retirement_unproven")
         if os.pread(channel_fd, 4097, 0) != owner_raw:
             return _recovery_unresolved("lock_recheck_failed")
+        if prod_terminal and owner_raw and retire is not None:
+            _archive_prod_owner(parent, channel_fd, owner_raw)
         return {"source_installation": dict(receipt)}
     except InstallationAdmissionRefused:
         return _recovery_unresolved("lock_recheck_failed")
@@ -1414,7 +1573,7 @@ def require_active_installation_owner(
     *, peer_credentials: tuple[int, int, int],
 ) -> dict[str, object]:
     """Authenticate the exact fixed launcher peer for an in-transaction callback."""
-    if (channel not in {"dev", "test"} or type(operation_id) is not str
+    if (channel not in {"dev", "test", "prod"} or type(operation_id) is not str
             or type(candidate_sha) is not str or type(image_digest) is not str):
         _refuse()
     parent = descriptor = global_descriptor = None
@@ -1594,6 +1753,36 @@ class InstallationAdmission:
     _start_authorization: bytes | None = None
     _image_binding_sha256: str | None = None
     _image_pull: bool = False
+    _approval_sha256: str | None = None
+    _host_sha256: str | None = None
+
+    def require_prod_owner(self, *, revalidate: bool = False, check_window: bool = False) -> None:
+        if (self.channel != "prod" or self.mode != "exclusive" or self._completed
+                or not _sha256(self._approval_sha256) or self.caller_identity is None
+                or self.operation_id is None or not _receipt_absent(self.operation_id)):
+            _refuse()
+        self._verify_lock(owner=True)
+        if revalidate or check_window:
+            request = {"action": "source-installation", "channel": "prod", "operation_id": self.operation_id,
+                       "candidate_sha": cast(str, self.candidate_sha), "image_digest": cast(str, self.image_digest),
+                       "bundle_name": cast(str, self.bundle_name)}
+            launcher = cast(str, self.caller_identity["launcher_sha256"])
+            if revalidate:
+                digest, host = _authorize_prod_installation(request, launcher)
+            else:
+                approval, _, _, host = _prod_inputs(request, launcher)
+                digest = _sha(approval)
+            if digest != self._approval_sha256 or host != self._host_sha256:
+                _refuse()
+            self._verify_lock(owner=True)
+
+    def require_prod_start(self, phase: str) -> None:
+        self.require_prod_owner(check_window=True)
+        name = _start_authorization_name(self.channel)
+        if (self._start_authorization is None
+                or json.loads(self._start_authorization)["phase"] != phase
+                or _read_private_record(self._parent_fd, name) != self._start_authorization):
+            _refuse()
 
     def bind_image_cache(self, store: dict[str, object]) -> None:
         """Durably bind this source owner to one Docker store before a pull.
@@ -1608,7 +1797,7 @@ class InstallationAdmission:
             _refuse()
         _validate_image_store(store)
         self._verify_lock(owner=True)
-        intent_raw = _read_image_companion(
+        intent_raw = _read_private_record(
             self._parent_fd, f"bws-source-installation-{self.operation_id}.image-intent.json",
         )
         try:
@@ -1702,6 +1891,8 @@ class InstallationAdmission:
                 or type(generation_sha256) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", generation_sha256) is None):
             _refuse()
+        if self.channel == "prod":
+            self.require_prod_owner(check_window=True)
         raw = _start_authorization_bytes(self, phase, generation_sha256)
         self._verify_lock(owner=True)
         name = _start_authorization_name(self.channel)
@@ -1887,6 +2078,9 @@ class InstallationAdmission:
         else:
             _refuse()
         selected = self._validate_receipt(receipt)
+        if self.channel == "prod":
+            self.require_prod_owner()
+            selected["owner_sha256"] = _sha(_owner_bytes(self))
         self._verify_lock(owner=True)
         raw = (json.dumps(selected, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
         self._write_receipt(raw)
@@ -1896,6 +2090,12 @@ class InstallationAdmission:
         self._verify_lock(owner=True)
         self._completed = True
         return selected
+
+    def archive_prod_owner(self) -> None:
+        if self.channel != "prod" or self.mode != "exclusive" or not self._completed:
+            _refuse()
+        self._verify_lock(owner=True)
+        _archive_prod_owner(self._parent_fd, self._lock_fd, _owner_bytes(self))
 
     def close(self) -> None:
         if self._closed:
@@ -1924,9 +2124,11 @@ def installation_admission(
     image_pull: bool = False,
     cleanup: bool = False,
 ) -> Iterator[InstallationAdmission]:
-    """Hold a caller reservation without adopting old state or granting PROD ownership."""
+    """Hold a caller reservation without adopting old state or authorizing a pull in PROD."""
     if (channel not in {"dev", "test", "prod"} or mode not in {"shared", "exclusive"}
-            or (channel == "prod" and mode != "shared")
+            or (channel == "prod" and mode == "exclusive" and (
+                image_pull or caller_checkout is None
+                or getattr(sys, "_yggdrasil_bws_source_rpc_process", None) != os.getpid()))
             or type(cleanup) is not bool or (cleanup and mode != "shared")
             or type(image_pull) is not bool or (image_pull and mode != "exclusive")):
         _refuse()
@@ -1951,6 +2153,20 @@ def installation_admission(
         _fixed_caller_identity(channel) if caller_checkout is None else
         _candidate_checkout_caller_identity(channel, caller_checkout, cast(str, candidate_sha))
     ) if mode == "exclusive" else None
+    prod_request = None
+    approval_sha256 = host_sha256 = None
+    if mode == "exclusive" and channel == "prod":
+        if caller_identity is None:
+            _refuse()
+        prod_request = {"action": "source-installation", "channel": channel,
+                        "operation_id": cast(str, operation_id), "candidate_sha": cast(str, candidate_sha),
+                        "image_digest": cast(str, image_digest), "bundle_name": cast(str, bundle_name)}
+        try:
+            approval_sha256, host_sha256 = _authorize_prod_installation(
+                prod_request, cast(str, caller_identity["launcher_sha256"]),
+            )
+        except Exception:
+            _refuse()
     parent = global_fd = lock_fd = None
     lease = None
     admitted = False
@@ -1962,6 +2178,8 @@ def installation_admission(
         # probe. Keep shared channel admission and never claim an install owner.
         global_operation = fcntl.LOCK_EX if cleanup and channel == "prod" else operation
         fcntl.flock(global_fd, global_operation | fcntl.LOCK_NB)
+        if prod_request is not None:
+            _require_prod_channel_idle(host_sha256)
         name = f"{channel}.source-installation.lock"
         lock_fd, lock_info = _open_lock(parent, name, create=not cleanup)
         fcntl.flock(lock_fd, operation | fcntl.LOCK_NB)
@@ -1969,7 +2187,7 @@ def installation_admission(
             channel, mode, operation_id, candidate_sha, image_digest, bundle_name,
             caller_identity, parent, global_fd, lock_fd, (parent_info.st_dev, parent_info.st_ino),
             (global_info.st_dev, global_info.st_ino), (lock_info.st_dev, lock_info.st_ino),
-            _image_pull=image_pull,
+            _image_pull=image_pull, _approval_sha256=approval_sha256, _host_sha256=host_sha256,
         )
         parent = global_fd = lock_fd = None
         if mode == "shared":
@@ -1978,6 +2196,19 @@ def installation_admission(
         else:
             _require_terminal_channel_owners(lease._parent_fd)
             _require_unused_receipt_slot(cast(str, operation_id))
+            if prod_request is not None:
+                if caller_identity is None:
+                    _refuse()
+                launcher = cast(str, caller_identity["launcher_sha256"])
+                approval, _, _, current_host = _prod_inputs(prod_request, launcher)
+                if _launcher_sha256() != launcher or _sha(approval) != approval_sha256 or current_host != host_sha256:
+                    _refuse()
+                try:
+                    os.stat(_start_authorization_name(channel), dir_fd=lease._parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    _refuse()
             current = os.pread(lease._lock_fd, 4097, 0)
             if len(current) > 4096:
                 _refuse()
@@ -2010,7 +2241,7 @@ def installation_admission(
                 _require_exclusive_lock(lease._parent_fd, _GLOBAL_LOCK, lease._global_identity)
                 _require_exclusive_lock(lease._parent_fd, name, lease._lock_identity)
             raw = _owner_bytes(lease)
-            if image_pull:
+            if image_pull or channel == "prod":
                 _publish_source_owner(lease, name, raw)
             else:
                 if os.lseek(lease._lock_fd, 0, os.SEEK_SET) != 0:

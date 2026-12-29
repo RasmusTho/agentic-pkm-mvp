@@ -133,6 +133,11 @@ def _read_installation_owner(parent: int, channel: str) -> bytes:
         if (type(value) is not dict
                 or set(value) != {"schema", "operation_id", "channel", "candidate_sha", "image_digest",
                                   "bundle_name", "caller"}
+                                  | ({"approval_sha256", "host_sha256"} if channel == "prod" else set())
+                or (channel == "prod" and (any(
+                    type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
+                    for key in ("approval_sha256", "host_sha256"))
+                    or type(caller) is not dict or set(caller) != checkout_fields))
                 or value["schema"] != "bws-source-installation-owner.v2"
                 or value["channel"] != channel or type(value["operation_id"]) is not str
                 or str(UUID(value["operation_id"])) != value["operation_id"]
@@ -470,6 +475,8 @@ def _consume_start_authorization(
         if (type(permit) is not dict
                 or set(permit) != {"schema", "operation_id", "channel", "candidate_sha", "image_digest",
                                    "phase", "generation_sha256", "caller"}
+                                  | ({"owner_sha256"} if channel == "prod" else set())
+                or (channel == "prod" and permit["owner_sha256"] != hashlib.sha256(owner_raw).hexdigest())
                 or permit["schema"] != _START_AUTHORIZATION_SCHEMA
                 or any(permit[key] != owner[key] for key in (
                     "operation_id", "channel", "candidate_sha", "image_digest", "caller",
@@ -511,17 +518,18 @@ def _preimport_reservation(channel: str, action: str) -> _PreimportReservation:
     if channel not in {"dev", "test", "prod"} or os.geteuid() != _OWNER_UID or os.getegid() != _OWNER_GID:
         raise RuntimeError("bws_preimport_reservation_refused")
     cleanup = action == "cleanup"
+    read_only = cleanup or action == "source-installation-reconcile"
     try:
         # ExecStopPost must never create its own admission state. Missing or
         # untrusted state selects the no-write cleanup path.
-        parent = _runtime_directory_fd(create=not cleanup)
+        parent = _runtime_directory_fd(create=not read_only)
     except Exception:
         if cleanup:
             return _PreimportReservation(None, skip_cleanup=True)
         raise RuntimeError("bws_preimport_reservation_refused") from None
     descriptor = None
     try:
-        flags = os.O_RDONLY if cleanup else os.O_RDWR | os.O_CREAT
+        flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
         flags |= os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
         try:
             descriptor = os.open(_GLOBAL_LOCK_NAME, flags, 0o600, dir_fd=parent)
@@ -541,7 +549,7 @@ def _preimport_reservation(channel: str, action: str) -> _PreimportReservation:
         except OSError as exc:
             if cleanup:
                 return _PreimportReservation(None, skip_cleanup=True)
-            if channel == "prod" or action != "serve" or exc.errno not in {errno.EACCES, errno.EAGAIN}:
+            if action != "serve" or exc.errno not in {errno.EACCES, errno.EAGAIN}:
                 raise RuntimeError("bws_preimport_reservation_refused") from None
             owner_before = _read_installation_owner(parent, channel)
             try:
@@ -755,7 +763,7 @@ def _execute_verified_candidate_entrypoint(
             or re.fullmatch(r"[0-9a-f]{40}", binding["candidate_sha"]) is None
             or re.fullmatch(r"[0-9a-f]{64}", binding["script_sha256"]) is None
             or hashlib.sha256(source).hexdigest() != binding["script_sha256"]
-            or arguments != ["rpc", "dev"] and arguments != ["rpc", "test"]
+            or arguments not in (["rpc", "dev"], ["rpc", "test"], ["rpc", "prod"])
             or hasattr(sys, _VERIFIED_CANDIDATE_ENTRYPOINT)):
         raise RuntimeError("bws_candidate_checkout_refused")
     previous_argv, previous_stdin = sys.argv, sys.stdin
@@ -788,9 +796,11 @@ def _dispatch(root: Path, channel: str, arguments: list[str], *, caller_checkout
             sys.stdin = previous_stdin
             return 78
         sys.stdin = io.StringIO(prefetched_raw)
-        source_recovery = channel in {"dev", "test"} and _source_installation_recovery_request(prefetched_raw)
+        source_recovery = _source_installation_recovery_request(prefetched_raw)
     try:
-        reservation = _preimport_reservation(channel, action)
+        reservation = _preimport_reservation(
+            channel, "source-installation-reconcile" if channel == "prod" and source_recovery else action,
+        )
     except RuntimeError:
         if source_recovery:
             # A live source installer owns the global lock.  Recovery is a
@@ -815,10 +825,10 @@ def _dispatch(root: Path, channel: str, arguments: list[str], *, caller_checkout
             if len(raw) > 65536:
                 return 78
             sys.stdin = io.StringIO(raw)
-            source_installation = channel in {"dev", "test"} and _source_installation_request(raw)
+            source_installation = _source_installation_request(raw)
             if source_installation or source_recovery:
                 request = json.loads(raw, object_pairs_hook=_unique_json_object)
-                if source_installation:
+                if source_installation or channel == "prod":
                     selected_root = _candidate_checkout_root(request["candidate_sha"])
                     launch_revision = request["candidate_sha"]
                     if caller_checkout is None or selected_root != caller_checkout:
@@ -872,7 +882,7 @@ def _dispatch(root: Path, channel: str, arguments: list[str], *, caller_checkout
             sys.meta_path.remove(source_finder)
         if action == "serve" and hasattr(sys, _STARTUP_RELEASE_ATTRIBUTE):
             delattr(sys, _STARTUP_RELEASE_ATTRIBUTE)
-        if source_installation and hasattr(sys, "_yggdrasil_bws_candidate_checkout"):
+        if (source_installation or source_recovery) and hasattr(sys, "_yggdrasil_bws_candidate_checkout"):
             delattr(sys, "_yggdrasil_bws_candidate_checkout")
         if source_process_owned and hasattr(sys, "_yggdrasil_bws_source_rpc_process"):
             delattr(sys, "_yggdrasil_bws_source_rpc_process")

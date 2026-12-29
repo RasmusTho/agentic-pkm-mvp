@@ -1611,7 +1611,7 @@ and security exposure boundaries remain in force.
 DEV, TEST and PROD use the same root-owned files and modes. The fixed BWS launcher
 and `scripts/deploy_channel.sh` are executable at `0755`. The two sourced readers,
 `scripts/lib/deploy_channel_compose.sh` and `scripts/lib/instance_state_deployment.sh`,
-are existing application-root files at `0644`. The authenticated DEV/TEST source
+are existing application-root files at `0644`. The authenticated source
 transaction backs up, installs and verifies changed readers through the same handle
 with the same compensation rules. It omits unchanged readers and refuses missing,
 unsafe or wrong-mode readers before backup or service effects.
@@ -1638,8 +1638,9 @@ is ready. Ordinary calls, including deployment recovery, hold shared reservation
 through their work. Karakeep deploy and boot workers take their own reservation
 before starting and keep it through channel lock cleanup, even after a pending
 reply. An exclusive installer or an unresolved owner blocks admission.
-Only a DEV/TEST installer can grant a one-use start for its own operation. A nonempty
-PROD owner marker always fails admission.
+Only the live exclusive installer can grant a one-use start for its own operation.
+In PROD the permit binds the complete owner, including its approval digest, and the
+launcher checks the candidate caller and consumes that permit before importing code.
 
 During source replacement, `ExecStopPost` exits before importing application code.
 For ordinary cleanup it releases the import lock, probes for other holders, then
@@ -1650,12 +1651,59 @@ installation. A busy lock, missing or untrusted state, or an unresolved operatio
 makes the hook skip cleanup without creating lock files. A later stop can clean up once the locks
 and terminal evidence pass and the usual consumer and quiescence checks succeed.
 
-The source installation and installation reconciliation RPCs remain DEV/TEST-only.
-Using this installer in PROD still requires independent qualification of the
-production host, supervisor replacement and recovery, plus explicit operator approval.
-The [production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
-still require the TEST-qualified revision and immutable image, signed functional PASS,
-migration checks and human approval of the concrete plan.
+The direct PROD `source-installation` RPC requires a verified launcher from the
+exact clean candidate checkout and an already cached, revision-matched image.
+The installed generation must already protect startup and stop-hook cleanup
+across all three channels (#7032). The installer checks the deployed startup and
+cleanup handlers. It recognizes the paired launcher and admission module from
+#7032 or #7059, or the approved candidate's launcher behavior and admission
+module bytes. An unmatched bootstrap requires independent qualification.
+The caller checks the
+[production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
+through `authorize_promotion` in the deploy phase before creating an owner and
+again before backup. This verifies the approved plan, stable merge, TEST
+qualification and signed functional PASS for the exact revision and image.
+Deployment still runs its own promotion and migration checks. Release approval
+alone grants no permission to replace a service. Under the exclusive global lock
+the installer checks that no earlier deployment still holds the channel. If it
+does, ordinary deployment recovery remains available and no source owner is created.
+
+The host operator supplies two separate private records under
+`/etc/yggdrasil/bws-deploy`. Both require `channel` set to `prod`, a named
+`operator` and an active validity interval from `valid_from` (inclusive) to
+`valid_until` (exclusive) in integer Unix seconds. The records, `prod.json`
+and the plan must be root-owned, singly linked regular files at `0600` under
+protected directories. The installer refuses symlinks. No RPC field supplies
+these permissions.
+
+- `prod.source-qualification.json` uses schema `bws-prod-source-qualification.v1`.
+  It identifies the qualified `source-installation-and-recovery.v1` procedure,
+  host node name, candidate SHA and SHA-256 digests of the channel configuration
+  and currently installed launcher.
+- `prod.source-installation.json` uses schema `bws-prod-source-installation.v1`.
+  It approves the action, unique operation ID, candidate SHA, image digest and
+  bundle name. It binds the qualification bytes, absolute promotion plan path
+  and bytes, approved plan digest, release operator, stable SHA and functional
+  receipt ID. The installer rechecks the local records before staging, stopping,
+  applying source and starting. Replacing an approval cannot extend an operation.
+
+The terminal receipt binds the exact PROD owner, including the host name,
+configuration digest and identities of the application root and deployment lock
+parent. Recovery must verify that same location even after the operator records
+expire or are removed. A missing lock in a different root cannot release a hold.
+After a successful installation,
+verified restoration or proven pre-stop refusal, the installer retires the channel
+lock and saves the private owner alongside the receipt before emptying the active
+slot. Both launcher generations can then resume ordinary calls. An unproved stop or
+restoration retains the hold. A restored launcher with different bytes cannot
+authorize an old PROD restart. Use `source-installation-reconcile` only from
+the exact verified checkout and for the original operation, revision, digest and
+bundle. A missing PROD receipt remains unresolved. Recovery never reuses a grant
+to repeat an installation, start a service or apply files.
+
+Repository tests use synthetic approvals and temporary roots. Live host,
+supervisor replacement and recovery qualification and explicit operator approval
+remain separate prerequisites. No live PROD qualification is claimed.
 
 The native deployment request supports an explicit DEV/TEST-only
 `--activation-scope text-capture` on the existing automatic, existing-secrets-only
@@ -2080,7 +2128,7 @@ roots or allocating the bundle, using the same inventory peak and accounting for
 runtime descriptor. The 8194-entry manifest ceiling does not promise capacity under arbitrary
 process limits.
 
-Only the exact verified launcher's one-shot `__main__` DEV/TEST source RPC can establish a
+Only the exact verified launcher's one-shot `__main__` source RPC can establish a
 temporary soft descriptor envelope. The current kernel task census and Python thread identity must
 prove that this is the sole thread in that same process. Adequate soft capacity is a no-op. Otherwise,
 the source process raises only its own soft limit to the finite minimum of its trusted current count
@@ -2100,12 +2148,12 @@ descriptors; it does not authorize adopting an unfinished operation. No shared o
 inherit a changed envelope. This enabling support neither identifies Source19's unknown inner
 predicate nor establishes native capacity, installation or parent acceptance.
 
-The fixed DEV/TEST caller in `app.ops.bws_installation_transaction` composes those file mechanics
+The fixed source caller in `app.ops.bws_installation_transaction` composes those file mechanics
 with the existing BWS operation reservation, current writer/caller census, authenticated public
-roots, and fixed unit lifecycle. Its first-call route is a direct `rpc dev|test` invocation from a
+roots, and fixed unit lifecycle. Its first-call route is a direct `rpc dev|test|prod` invocation from a
 clean candidate checkout whose `HEAD` equals the requested revision. The request binds that checkout
 and the live RPC process, including the checkout identity and launcher-script digest. The old
-supervisor may use the legacy launcher and may not support a source-profile RPC or source-byte
+DEV/TEST supervisor may use the legacy launcher and may not support a source-profile RPC or source-byte
 loader; the transaction does not query one. It records the old process/kernel token, unit
 configuration, public-root identities, complete on-disk Python inventory under `app/` and
 `scripts/`, the old JSON contract bytes, and fixed launcher bytes. This is old-state disk evidence;
@@ -2121,7 +2169,7 @@ selected checkout and source/control roots, plus required in-root anchors, retai
 `0700`/`0755` checks. Sticky/shared or writable ancestors, symlinks, foreign owners, and a `0750`
 selected root still refuse; no-follow identity and file-mode checks are unchanged.
 
-The DEV/TEST full-source transaction permits one specific retirement (#7033). The files present
+The full-source transaction permits one specific retirement (#7033). The files present
 only in the old application Python inventory must match all 17 Python files removed by #6862.
 The installer checks their exact paths and SHA-256 digests from Git parent
 `7efe12f4ea4dc79b10e1183cc243b58271141293`, single-link regular file identities, root ownership and
@@ -2165,7 +2213,7 @@ transitioning writers, and changed configuration or census refuse before backup 
 later drift retains the existing exact-generation stop and unresolved-owner behavior. These
 repository checks do not qualify live installation or parent acceptance.
 
-The DEV/TEST source installer also counts the separately rendered ADR-0070 services
+The source installer also counts the separately rendered ADR-0070 services
 (`remote-ingress`, `remote-mcp`, `remote-consent`) in the channel's Compose project.
 It leaves running and stopped containers in place and compares their identity, image,
 configuration, mounts and runtime state at every recheck. A changed or missing container
@@ -2199,8 +2247,8 @@ can compensate the staged launcher through the same handle. If the stop was requ
 outcome cannot be verified, the transaction preserves the owner and backup evidence without
 retrying the stop, compensating the launcher, publishing a terminal receipt, or continuing with
 source/JSON installation. An unfinished owner marker survives process loss and is never adopted or
-replayed. This is repository support for one DEV/TEST `source-installation` RPC, not a CLI, general
-installer, PROD path, native host transaction, or DEV/TEST acceptance receipt.
+replayed. This repository support covers a single `source-installation` RPC under the channel's
+admission rules.
 
 These checks establish repository support only. They do not establish that the actual native
 owner, complete caller census, whole `ExecStopPost` no-write path, old/new generations, final
@@ -2210,7 +2258,7 @@ acceptance. Synthetic transaction tests and repository delivery are not an assem
 installation packet or permission to operate it; #3347 remains open.
 
 If the source-installation RPC caller loses its response, the owner may issue one
-DEV/TEST-only `source-installation-reconcile` request for the same operation. The request must
+`source-installation-reconcile` request for the same operation. The request must
 bind the exact operation ID, candidate SHA, image digest and bundle name from the retained owner
 marker. Recovery acquires both persistent source-installation locks exclusively, validates the
 authenticated owner marker and operation receipt, and proves the transaction-side source lock is

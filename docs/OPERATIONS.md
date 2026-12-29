@@ -126,10 +126,13 @@ describe the common file modes and the separate PROD qualification and approval 
 The internal PROD preflight compares the current pin with the last good deployment
 receipt and checks the retained writers and Compose inputs. An interrupted deployment
 requires its own recovery if the pin has advanced. Keep the candidate's base file and
-all three channel overlays clean. PROD installation and reconciliation RPCs remain closed.
+all three channel overlays clean. The direct PROD source installer requires the
+approved release and signed TEST evidence, a separate operation grant and a
+qualified host and recovery procedure. It uses only an already cached image.
+An ordinary deployment or a release approval alone cannot replace the supervisor.
 
-The repository also supports one new, single-use DEV/TEST BWS source-installation transaction through
-`app.ops.bws_installation_transaction`. Its direct `rpc dev|test` caller must come from the exact
+The repository supports a single-use BWS source-installation transaction through
+`app.ops.bws_installation_transaction`. Its direct `rpc dev|test|prod` caller must come from the exact
 clean candidate checkout. It binds a fresh operation reservation, the complete current writer/caller
 census, source roots, unit configuration, and old/new generations; it records old on-disk state but
 does not infer which source bytes a legacy service loaded. The fixed candidate launcher is installed
@@ -151,11 +154,11 @@ each original in the verified backup bundle before stopping the service. It remo
 after verified stop. Compensation restores the originals only at vacant names. Preserve the
 backup and reconcile unresolved ownership if a name or the backup has changed.
 
-The current RPC is DEV/TEST-only and cannot install to PROD. Success requires final exact-generation checks and
+Success requires final exact-generation checks and
 a redacted terminal receipt. If installation fails after stop and the old runtime cannot be
 qualified, the transaction leaves the service stopped and its owner unresolved. It never adopts or
-replays an earlier operation, retries an unknown outcome, or routes to PROD. This repository support
-does not authorize a live call or prove DEV/TEST acceptance; #3347 remains the owner gate. See the
+replays an earlier operation or retries an unknown outcome. Live PROD qualification and approval
+remain separate. The #3347 owner gate still controls DEV/TEST acceptance. See the
 [detailed deployment contract](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery).
 The fixed full-source path also checks combined application/control inventory, prospective additions
 against the existing directory-entry ceiling, and the current process's descriptor headroom for
@@ -184,7 +187,9 @@ combinations in the table below. The diagnostic contains no exception
 text or operation input; it identifies the producer gate for that caught refusal. The
 `authority_cutover` value names a real current-writer predicate after the bound plan is read, but
 does not establish that it caused any previously observed refusal. Legacy receipts without this
-field remain valid. Same-operation reconciliation of a cached-image source owner that lost its
+field remain valid. PROD reconciliation requires the exact verified candidate checkout and
+the original operation binding. A missing receipt leaves the owner unresolved.
+In DEV/TEST, same-operation reconciliation of a cached-image source owner that lost its
 transaction before any receipt records `source_transaction_unrecorded`. That reconcile may be
 launched from the exact owner candidate checkout or from a clean descendant of it, so a recovery
 fix that ships later can close an older owner; source installation itself stays exact-candidate
