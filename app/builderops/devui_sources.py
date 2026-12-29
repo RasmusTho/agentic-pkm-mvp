@@ -30,6 +30,7 @@ from app.builderops import cockpit_docs_plane, cockpit_github_plane
 from app.builderops.cockpit_chain import parse_timestamp
 from app.builderops.devui_focus_inputs import FocusInputError, read_focus_inputs
 from app.builderops.devui_assets import validate_packaged_assets
+from app.builderops.devui_component_evidence import read_component_time
 from app.builderops.issue_delivery_readback import (
     TASK_CONTRACT as ISSUE_DELIVERY_TASK_CONTRACT,
     CANDIDATE_TASK_CONTRACT,
@@ -73,7 +74,18 @@ class SourceConfiguration:
     github_config_dir: Path | None
     candidate_root: Path
     candidate_sha: str
-    component_deployed_at: str | None = None
+    receipt_dir: Path | None = None
+    image_digest: str = ""
+    config_fingerprint: str = ""
+
+    def component_time(self) -> str | None:
+        """Reopen the publication on each read using the immutable listener identity."""
+        if not self.receipt_dir or not self.image_digest or not self.config_fingerprint:
+            return None
+        return read_component_time(
+            self.receipt_dir, source_sha=self.candidate_sha,
+            image_digest=self.image_digest, config_fingerprint=self.config_fingerprint,
+        )
 
 
 def _manifest(root: Path) -> dict[str, Any]:
@@ -147,6 +159,9 @@ def load_source_configuration(
         Path(environment["GH_CONFIG_DIR"]) if environment.get("GH_CONFIG_DIR") else None,
         candidate_root,
         source_sha,
+        receipt_dir=Path(environment["DEVUI_VM102_RECEIPT_DIR"]) if environment.get("DEVUI_VM102_RECEIPT_DIR") else None,
+        image_digest=environment.get("DEVUI_IMAGE_DIGEST", ""),
+        config_fingerprint=environment.get("DEVUI_CONFIG_FINGERPRINT", ""),
     )
 
 
@@ -702,13 +717,14 @@ def read_managed_cockpit(config: SourceConfiguration) -> dict[str, Any]:
             configured=bool(config.repository),
         )
     )
+    deployed_at = config.component_time()
     sources.add(
         _SourceRead(
             "deploy-receipts",
-            "fresh" if config.component_deployed_at else "unavailable",
-            _now() if config.component_deployed_at else None,
-            f"BOB-1 DevUI {config.candidate_sha[:12]} · deployed {config.component_deployed_at}. Component only."
-            if config.component_deployed_at else "Matching BOB-1 DevUI component evidence unavailable.",
+            "fresh" if deployed_at else "unavailable",
+            _now() if deployed_at else None,
+            f"BOB-1 DevUI {config.candidate_sha[:12]} · deployed {deployed_at}. Component only."
+            if deployed_at else "Matching BOB-1 DevUI component evidence unavailable.",
         )
     )
     payload = compose_registry(
