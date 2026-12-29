@@ -278,6 +278,7 @@ _PREBACKUP_REFUSAL_GATES = frozenset({
     "old_kernel_empty_control_root_control",
     "old_kernel_empty_control_launcher",
     "old_kernel_empty_control_cleanup_contract",
+    "planned_writer_snapshot",
     "qualified_writer_snapshot",
     "generation_qualification",
 }) | _ROOT_CONTROL_REFINEMENT_GATES | _UNIT_PROPERTY_REFINEMENT_GATES
@@ -351,6 +352,35 @@ _PREPARE_REFUSAL_REASONS = frozenset({
     "installation_descriptor_refused", "manifest_refused", "path_refused", "root_alias_refused",
     "root_refused", "short_write", "temporary_drift", "unclassified",
 })
+
+
+# The checks after a new supervisor is running. An `unknown` receipt names the one
+# that failed as `final_check`. Census drift also lists the differing field names.
+_FINAL_CHECKS = frozenset({
+    "final_profile_unreadable", "final_profile_mismatch", "final_census_unreadable",
+    "final_census_drift", "new_kernel_changed",
+})
+_FINAL_CENSUS_FIELDS = frozenset({
+    "terminal_revision", "terminal_image_digest", "terminal_operation_id", "terminal_stage",
+    "installed_fingerprint", "execution_context_sha256", "compose_files", "running_writers",
+    "existing_writers", "census_fingerprint", "retained_state_fingerprint", "container_root",
+    "vault_overlay", "planned_installation",
+})
+
+_FINAL_RECEIPT_FIELDS = frozenset({"final_check", "final_census_drift"})
+
+
+def _final_check_is_valid(status: object, receipt: dict[str, object]) -> bool:
+    """Allow the optional final-check fields only in their bounded form."""
+    if "final_check" not in receipt:
+        return "final_census_drift" not in receipt
+    check, drift = receipt["final_check"], receipt.get("final_census_drift")
+    if status != "unknown" or type(check) is not str or check not in _FINAL_CHECKS:
+        return False
+    if check != "final_census_drift":
+        return "final_census_drift" not in receipt
+    return (type(drift) is list and bool(drift) and all(type(name) is str for name in drift)
+            and set(drift) <= _FINAL_CENSUS_FIELDS and drift == sorted(set(drift)))
 
 
 def _receipt_generations(
@@ -951,6 +981,7 @@ def _terminal_receipt(owner: dict[str, object]) -> dict[str, object]:
         gate_present = type(receipt) is dict and "prebackup_gate" in receipt
         refusal_present = type(receipt) is dict and "prepare_refusal" in receipt
         if (type(receipt) is not dict or any(receipt.get(key) != value for key, value in expected.items())
+                or not _final_check_is_valid(receipt.get("status"), receipt)
                 or receipt.get("status") not in _RECEIPT_STATUSES
                 or not _receipt_generations(receipt.get("status"), receipt.get("old_generation_sha256"),
                                             receipt.get("new_generation_sha256"),
@@ -959,8 +990,9 @@ def _terminal_receipt(owner: dict[str, object]) -> dict[str, object]:
                                             prebackup_gate=receipt.get("prebackup_gate"),
                                             prepare_refusal_present=refusal_present,
                                             prepare_refusal=receipt.get("prepare_refusal"))
-                or set(receipt) not in (receipt_fields, receipt_fields | {"prebackup_gate"},
-                                        receipt_fields | {"prepare_refusal"})):
+                or set(receipt) - _FINAL_RECEIPT_FIELDS not in (
+                    receipt_fields, receipt_fields | {"prebackup_gate"},
+                    receipt_fields | {"prepare_refusal"})):
             _refuse()
         return receipt
     except Exception:
@@ -2044,7 +2076,9 @@ class InstallationAdmission:
         gate_present = type(receipt) is dict and "prebackup_gate" in receipt
         refusal_present = type(receipt) is dict and "prepare_refusal" in receipt
         if (type(receipt) is not dict
-                or set(receipt) not in (fields, fields | {"prebackup_gate"}, fields | {"prepare_refusal"})
+                or set(receipt) - _FINAL_RECEIPT_FIELDS not in (
+                    fields, fields | {"prebackup_gate"}, fields | {"prepare_refusal"})
+                or not _final_check_is_valid(receipt.get("status"), receipt)
                 or receipt["schema"] != _RECEIPT_SCHEMA
                 or receipt["operation_id"] != self.operation_id
                 or receipt["channel"] != self.channel
