@@ -34,9 +34,10 @@ def _api(compare_status: str = "ahead", commits=(), statuses=None):
     def api(path: str):
         if "/compare/" in path:
             return {"status": compare_status}
-        if "/statuses" in path:
+        if "/status?" in path:
             sha = path.split("/commits/")[1].split("/")[0]
-            return [{"context": c} for c in statuses.get(sha, ())]
+            page = int(path.rsplit("page=", 1)[1])
+            return {"statuses": [{"context": c} for c in list(statuses.get(sha, ()))[(page - 1) * 100: page * 100]]}
         if "/commits?" in path:
             page = int(path.rsplit("page=", 1)[1])
             return list(commits)[(page - 1) * 100: page * 100]
@@ -96,6 +97,20 @@ def test_verdict_mode_and_watchdog_fail_loud() -> None:
     busy = [_commit(f"{i:040x}", 0.01 * i) for i in range(1, 251)] + [_commit(SHA, 9)]
     paged = verdict.resolve("schedule", {}, "", "o/r", api=_api(commits=busy), now=NOW)
     assert (paged.mode, paged.sha) == ("fallback", SHA)
+
+
+def test_watchdog_finds_verdict_behind_heartbeats() -> None:
+    commits = [_commit("c" * 40, 7)]
+    heartbeats = [f"post-merge-dev-test/heartbeat/{n}" for n in range(250)]
+    hidden = _api(commits=commits, statuses={"c" * 40: [*heartbeats, verdict.YGG_CONTEXT]})
+    assert verdict.resolve("schedule", {}, "", "o/r", api=hidden, now=NOW).mode == "noop"
+
+    # Heartbeats alone never count as a verdict, and an unread rest is not "missing".
+    alone = _api(commits=commits, statuses={"c" * 40: heartbeats})
+    assert verdict.resolve("schedule", {}, "", "o/r", api=alone, now=NOW).mode == "fallback"
+    endless = _api(commits=commits, statuses={"c" * 40: [str(n) for n in range(1000)]})
+    with pytest.raises(verdict.VerdictRefused, match="page limit"):
+        verdict.resolve("schedule", {}, "", "o/r", api=endless, now=NOW)
 
 
 def test_verdict_cli_routes_refusal_to_red_mode(tmp_path: Path) -> None:

@@ -105,6 +105,29 @@ def _installed_ports(case, control):
     transaction._LAUNCHER = case.old
 
 
+def _root_fixture_mount(lifecycle, base):
+    """Let the disposable tree stand in for the host root filesystem.
+
+    The heavy container has a read-only root, so its only writable trees are
+    separate mounts. Report the one mount that holds the fixture as the root
+    mount. Every other mount keeps its real ID and is still refused.
+    """
+    observe = lifecycle._control_path_mount
+
+    def mount(path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return observe(fd, mode="path_selected", role="control")
+        finally:
+            os.close(fd)
+
+    root, fixture = mount("/"), mount(base)
+    if fixture != root:
+        lifecycle._control_path_mount = lambda fd, **context: (
+            root if (actual := observe(fd, **context)) == fixture else actual
+        )
+
+
 def _setup_host(case, base, patch, journal_root):
     from app.ops import native_host_configuration as native, postgres_deploy_linux as linux
     from tests.ops.test_bws_installation_transaction import _ordinary_terminal_installation_fixture
@@ -229,6 +252,7 @@ def _exercise(base, fault, legacy, journal_root):
             lifecycle, patch, state, control, root, base / "runtime", case.old, "prod",
             [f"PATH=/usr/bin:{control}/lookup:/bin", owner],
         )
+        _root_fixture_mount(lifecycle, base)
         path_conf = configure_preserved_dropin(lifecycle, patch, base, properties, "prod")
         ownership_conf = path_conf.with_name("ownership.conf")
         assignment = f'"{owner}"' if legacy else owner
