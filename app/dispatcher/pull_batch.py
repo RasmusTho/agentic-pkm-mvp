@@ -66,7 +66,7 @@ def pull_repositories(
         try:
             upserted = adapter.pull(repository)
             observed_ready_task_ids.update(task.task_id for task in upserted)
-            sync_meta = get_sync_meta(store, PROVIDER_IDENTITY) or {}
+            sync_meta = adapter.last_sync_state
             result = sync_meta.get("sync_result")
             note = sync_meta.get("sync_note")
             reconciled = getattr(adapter, "last_reconciled_count", 0)

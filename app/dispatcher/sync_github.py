@@ -448,7 +448,7 @@ def record_sync_success(
     rate_limit_remaining: int | None = None,
     rate_limit_reset: str | None = None,
     extra: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Persist a successful pull-sync metadata record for *provider*."""
     merged: dict[str, Any] = dict(extra or {})
     if rate_limit_remaining is not None:
@@ -462,7 +462,7 @@ def record_sync_success(
         sync_note=None,
         extra=merged,
     )
-    _write_sync_meta(store, provider, sync_state, pull_at)
+    return _write_sync_meta(store, provider, sync_state, pull_at)
 
 
 def record_sync_partial(
@@ -473,7 +473,7 @@ def record_sync_partial(
     rate_limit_remaining: int | None = None,
     rate_limit_reset: str | None = None,
     extra: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Persist a degraded/partial pull-sync metadata record for *provider*.
 
     Used when the essential ready read succeeded but a non-essential scan was
@@ -493,7 +493,7 @@ def record_sync_partial(
         sync_note=note,
         extra=merged,
     )
-    _write_sync_meta(store, provider, sync_state, pull_at)
+    return _write_sync_meta(store, provider, sync_state, pull_at)
 
 
 def record_sync_failure(
@@ -502,7 +502,7 @@ def record_sync_failure(
     pull_at: str,
     error: str,
     extra: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Persist a sync failure metadata record without touching task rows."""
     merged: dict[str, Any] = dict(extra or {})
     sync_state = SyncState(
@@ -511,7 +511,7 @@ def record_sync_failure(
         sync_note=error,
         extra=merged,
     )
-    _write_sync_meta(store, provider, sync_state, pull_at)
+    return _write_sync_meta(store, provider, sync_state, pull_at)
 
 
 def record_sync_batch_summary(
@@ -522,7 +522,7 @@ def record_sync_batch_summary(
     sync_result: str,
     sync_note: str | None,
     extra: dict[str, Any],
-) -> None:
+) -> dict[str, Any]:
     """Persist the per-repository result of one bounded multi-repo pull."""
     sync_state = SyncState(
         last_pull_at=pull_at,
@@ -530,7 +530,7 @@ def record_sync_batch_summary(
         sync_note=sync_note,
         extra=dict(extra),
     )
-    _write_sync_meta(store, provider, sync_state, pull_at)
+    return _write_sync_meta(store, provider, sync_state, pull_at)
 
 
 def _write_sync_meta(
@@ -538,7 +538,7 @@ def _write_sync_meta(
     provider: str,
     sync_state: SyncState,
     pull_at: str,
-) -> None:
+) -> dict[str, Any]:
     task_id = _meta_task_id(provider)
     existing = store.get_task(task_id)
     if existing is None:
@@ -558,6 +558,7 @@ def _write_sync_meta(
         existing.updated_at = pull_at
         record = existing
     store.upsert_task(record)
+    return record.sync_state or {}
 
 
 def get_sync_meta(store: DispatcherStore, provider: str) -> dict[str, Any] | None:
@@ -871,6 +872,8 @@ class PullSyncAdapter:
         skipped. Essential read (agent:ready list) is always attempted.
         """
         self.last_reconciled_count = 0
+        # What this pull recorded. The stored row is shared with concurrent pulls.
+        self.last_sync_state: dict[str, Any] = {}
         import time as _time
         pull_at = datetime.now(timezone.utc).isoformat()
         rate_limit: dict[str, Any] | None = None
@@ -916,7 +919,7 @@ class PullSyncAdapter:
                 error=str(exc),
             )
             failure = classify_github_api_failure(exc)
-            record_sync_failure(
+            self.last_sync_state = record_sync_failure(
                 self._store,
                 self._provider,
                 pull_at,
@@ -1029,7 +1032,7 @@ class PullSyncAdapter:
             # open-issues scan makes the queue projection partial. Record a
             # machine-readable degraded outcome instead of a false-green ok
             # (#4606, lrn_20260730235456_f70f8ccc).
-            record_sync_partial(
+            self.last_sync_state = record_sync_partial(
                 self._store,
                 self._provider,
                 pull_at,
@@ -1042,7 +1045,7 @@ class PullSyncAdapter:
                 extra=extra,
             )
         else:
-            record_sync_success(
+            self.last_sync_state = record_sync_success(
                 self._store,
                 self._provider,
                 pull_at,
