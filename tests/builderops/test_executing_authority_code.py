@@ -38,6 +38,22 @@ def workflow(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     }
 
 
+@pytest.mark.parametrize("drift", ["trusted", "executing"])
+def test_shared_verification_request_is_bound_at_both_roots(workflow, monkeypatch, tmp_path, drift):
+    root, approval = workflow
+    executing = tmp_path / "executing"
+    for name in executor.FRESH_EXECUTION_DEPENDENCIES:
+        target = executing / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, target)
+    monkeypatch.setattr(executor, "__file__", str(executing / "app/builderops/issue_delivery_effect_executor.py"))
+    path = (root if drift == "trusted" else executing) / "app/builderops/verification_request.py"
+    assert executor._verify_executing_authority_code(approval, root)["app/builderops/verification_request.py"] == path.read_bytes()
+    path.write_text("# different request contract")
+    with pytest.raises(ValueError, match="differs from approved immutable source"):
+        executor._verify_executing_authority_code(approval, root)
+
+
 def test_authority_code_is_verified_with_one_git_process(workflow, monkeypatch):
     root, approval = workflow
     spawned = []

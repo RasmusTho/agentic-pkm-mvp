@@ -951,6 +951,7 @@ def compose_registry(
     github_snapshot: GithubLiveSnapshot | None,
     docs_snapshot: DocsPlaneSnapshot | None,
     github_repo: str | None,
+    verification_inventory_only: bool = False,
 ) -> dict[str, Any]:
     """Compose source-owned Cockpit facts from already read inputs; no I/O."""
     now = datetime.now(timezone.utc)
@@ -963,6 +964,9 @@ def compose_registry(
     source_state = {read.name: read.state for read in sources.reads}
     # A predicate whose plane is not fresh is not evaluated at all: never
     # fired on absent evidence, never silently dropped. The header names it.
+    # A complete run count supplies no per-PR terminal receipt join.
+    if verification_inventory_only and source_state.get("verification-runs") == "fresh":
+        source_state["verification-runs"] = "inventory only"
     evaluated_predicates, not_evaluated_predicates = evaluable_predicates(source_state)
 
     generated_at = _utc_now()
