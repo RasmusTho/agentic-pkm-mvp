@@ -8,8 +8,10 @@ date: 2026-12-30
 
 ## Status and authority
 
-Accepted by the owner on 2026-12-30
-([decision receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203287722)). The owner decided on 2026-12-29 that agents will use Glamdring SSO and that Yggdrasil should
+Accepted by the owner on 2026-12-30 ([decision receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203287722),
+[family requirement](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203354894)).
+
+The owner decided on 2026-12-29 that agents will use Glamdring SSO and that Yggdrasil should
 be harmonized with it. On 2026-12-30 the owner said they are very open to making the sign-in service
 reachable from the internet, to simplify access and replace today's weak password handling. Which
 surfaces adopt SSO, and how, is decided below. Acceptance authorizes source work (#7080, #7081) only. It
@@ -66,19 +68,38 @@ SSO answers **who is calling**. Yggdrasil keeps answering **what the caller may 
 grants nothing by itself: the surface maps the identity to a principal it already knows, with scopes
 Yggdrasil owns. Groups and roles in SSO never grant vault, write, merge or approval authority.
 
-### 2. Surfaces
+### 2. Built for a family
+
+People who sign in include children. Security must hold, but **ease for the children comes first when
+two safe designs compete**. This is a family's system, not a company's.
+
+- **Nothing to remember.** A child signs in with a passkey: face, fingerprint or the device's own code.
+  No password, code from another app, or CAPTCHA is part of a child's normal sign-in.
+- **Rarely asked.** A child stays signed in on their own device. Shared devices use a separate profile for
+  each person, or a short session.
+- **A parent sets it up and fixes it.** A parent adds the child and enrols the device at home. A lost or
+  replaced device is solved by a parent in a few minutes, without e-mail or a recovery code from the
+  child.
+- **Limits come from what the account may do**, not from extra sign-in steps. A child's account has only
+  the services it needs and no administration rights.
+- **Plain words.** Sign-in and error pages are in Swedish, and say what to do next: usually "ask a parent".
+
+A sign-in design is accepted only after the children who will use it have signed in on their own devices
+without help.
+
+### 3. Surfaces
 
 | Surface | Decision | Reason |
 | --- | --- | --- |
 | Product API, agent callers | **Adopt first** (#7080) | It has no per-agent identity today. SSO fills F2 without building another key system. |
 | Karakeep, owner sign-in | **Adopt** (through #7081) | Supported by configuration in the pinned version. The same sign-in works on all three instances. |
 | BuilderOps control plane | **Adopt after the Product API is proven** (through #7081) | It already has per-agent credentials, so the gain is one place to manage and revoke them. |
-| Remote MCP | **Adopt after a proven test** (through #7081) | It can replace the OAuth server we maintain ourselves. ADR-0070 applies until then; see section 6. |
+| Remote MCP | **Adopt after a proven test** (through #7081) | It can replace the OAuth server we maintain ourselves. ADR-0070 applies until then; see section 7. |
 | Companion UI and other local owner interfaces | **Keep** | Loopback and private-network access work without a second dependency. |
 | Bitwarden access | **Keep machine accounts** | No documented OIDC sign-in. SSO does not control which agent can read secrets. |
 | Model-access certificates, PostgreSQL, encryption keys | **Out of scope** | They are not user or agent sign-in. |
 
-### 3. Agent identity
+### 4. Agent identity
 
 - Each agent has its own service account. Accounts are not shared between agents, and the shared
   provider client secret is never given to an agent. The generated shared account from finding 2 is
@@ -94,13 +115,13 @@ Yggdrasil owns. Groups and roles in SSO never grant vault, write, merge or appro
   display name or e-mail address.
 - An unknown but correctly signed identity is refused. The surface keeps the list of admitted agents.
 
-### 4. Revocation
+### 5. Revocation
 
 There are two controls. Disabling the account in SSO stops new tokens, so access ends within 10
 minutes. Removing the agent from the surface's own list takes effect on the next request and works
 when SSO is down. Signature checks are local, so requests do not depend on a call to SSO.
 
-### 5. Outage and emergency access
+### 6. Outage and emergency access
 
 - **SSO is down:** existing tokens work until they expire, using cached signing keys. After that, SSO
   agents are refused. An outage never widens access.
@@ -115,7 +136,7 @@ when SSO is down. Signature checks are local, so requests do not depend on a cal
 - A standby SSO instance helps only if it serves the same issuer and signing keys. Confirming this is a
   precondition for enabling SSO on PROD, and belongs to the Glamdring project.
 
-### 6. Remote MCP and ADR-0070
+### 7. Remote MCP and ADR-0070
 
 The target is that Glamdring SSO becomes the authorization server for the Claude connector and the
 embedded server is retired. **ADR-0070 stays in force until the switch is proven.** When it is, this
@@ -138,7 +159,7 @@ A DEV test with the owner's real Claude connector must show all of the following
 
 If the test fails, the embedded server stays and nothing is lost.
 
-### 7. Reaching the sign-in service from the internet
+### 8. Reaching the sign-in service from the internet
 
 Exposing the service adds attack surface. The security gain comes from passkeys and from having one
 place to block access, not from the exposure itself. The service therefore opens only when these
@@ -146,22 +167,28 @@ conditions, owned and verified by the Glamdring project, are met:
 
 - **Passkeys are required for people**, with user verification. A password alone never signs anyone in,
   and an account without a passkey is refused rather than offered enrolment on the public address.
+  Enrolment happens at home with a parent (section 2).
 - **Only sign-in is public:** the login pages, discovery, keys and OAuth endpoints. The administration
   interface and management API stay on the private network.
 - **No back doors for people:** personal accounts have no app passwords, and recovery is not possible with
-  an e-mail link alone. At least two passkeys and an offline recovery method exist.
+  an e-mail link alone.
+- **Administrators carry the extra burden, not the children.** Each administrator has at least two
+  passkeys and an offline recovery method, so a parent can always help a child back in.
 - **Agents** use long, generated credentials with an expiry date, limited to the services they need.
-- Failed sign-ins are rate-limited and raise an alert, and security updates are installed promptly.
+- Failed sign-ins are rate-limited and raise an alert to an administrator. A child is never locked out for
+  long by someone else's failed attempts.
+- Security updates are installed promptly.
 - Administrators' sign-in is tested both from outside and with the service's public address turned off.
 
 Only the sign-in service becomes public. This decision does not expose the Product API, Karakeep,
 BuilderOps or any other Yggdrasil surface. Agents and services on the private network can keep using it
 if the public address is down, provided the issuer address resolves there too.
 
-### 8. Rollout and rollback
+### 9. Rollout and rollback
 
 Each surface has its own setting, off by default; without it, behaviour is unchanged. Order: Product
-API on DEV, then TEST; Karakeep; BuilderOps. The remote MCP test can start as soon as section 7 is met. PROD needs the owner's go-ahead for each surface.
+API on DEV, then TEST; Karakeep; BuilderOps. The remote MCP test can start as soon as section 8
+is met. PROD needs the owner's go-ahead for each surface.
 Rollback is turning the setting off. The existing sign-in method stays in place, so no data is
 migrated or lost. Removing an old method is a separate later decision.
 
