@@ -3181,7 +3181,7 @@ def test_bws_deploy_requires_raw_key_for_active_capture():
 
     with pytest.raises(PostgresDeployError):
         vm_selected_values(plan, Reader())
-    assert calls.count(('non-prod', 'test/heimdal.raw-store-key')) == 1
+    assert calls.count(('non-prod', 'shared/heimdal.raw-store-key')) == 1
 
 
 @pytest.mark.parametrize('quiescent', [True, False])

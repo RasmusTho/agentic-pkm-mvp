@@ -87,7 +87,7 @@ def test_youtube_secret_writer_uses_shared_client_and_local_store(setup, secret)
 
 def test_inactive_optional_provider_credentials_do_not_block_check(setup):
     admin, provider, _ = setup
-    provider.seed('dev/heimdal.raw-store-key', 'a' * 64, ('non-prod',))
+    provider.seed('shared/heimdal.raw-store-key', 'a' * 64)
     statuses = admin.check('dev', ['heimdal-api-ingress'])
     assert statuses == [{'secret': 'github.token', 'status': 'skipped'},
                         {'secret': 'heimdal.raw-store-key', 'status': 'ok'}]
@@ -120,7 +120,7 @@ def test_youtube_auth_cli_check_refuses_bws_store(setup):
 
 def test_malformed_optional_provider_credential_blocks_check(setup):
     admin, provider, _ = setup
-    provider.seed('dev/heimdal.raw-store-key', 'a' * 64, ('non-prod',))
+    provider.seed('shared/heimdal.raw-store-key', 'a' * 64)
     provider.seed('shared/github.token', 'bad')
     assert admin.check('dev', ['heimdal-api-ingress'])[0]['status'] == 'invalid'
 
@@ -521,12 +521,45 @@ def test_shared_import_partial_failure_restores_absent_copy_or_reports_divergent
 
 def test_deferred_protected_key_rotation_is_refused_without_value_disclosure(setup, capsys):
     admin, provider, _ = setup
-    for secret in ['heimdal.raw-store-key', 'heimdal.archive-pass']:
-        for command in ['generate', 'rotate', 'import']:
+    for secret, commands in [('heimdal.raw-store-key', ['generate', 'rotate']),
+                             ('heimdal.archive-pass', ['generate', 'rotate', 'import'])]:
+        for command in commands:
             args = [command, 'prod', secret] + (['--stdin'] if command == 'import' else [])
             assert main(args, admin=admin, stdin=StringIO(CANARY)) == 1
     assert provider.calls == []
     assert CANARY not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize('channel', ['dev', 'test', 'prod'])
+def test_raw_store_key_first_import_is_shared_by_every_channel(setup, capsys, channel):
+    admin, provider, _ = setup
+    key = 'a' * 64
+    args = ['import', channel, 'heimdal.raw-store-key', '--stdin']
+    assert main(args, admin=admin, stdin=StringIO(key)) == 0
+    assert {ref: copy.value for ref, copy in provider.values.items()} == {
+        ('non-prod', 'shared/heimdal.raw-store-key'): key,
+        ('prod', 'shared/heimdal.raw-store-key'): key,
+    }
+    for reader in ('dev', 'test', 'prod'):
+        statuses = admin.check(reader, ['heimdal-capture-watch'])
+        assert statuses == [{'secret': 'heimdal.raw-store-key', 'status': 'ok'}]
+    # Re-importing the same key is safe.
+    assert main(args, admin=admin, stdin=StringIO(key)) == 0
+    assert key not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize('retained', [('non-prod', 'prod'), ('non-prod',), ('prod',)])
+@pytest.mark.parametrize('channel', ['dev', 'test', 'prod'])
+def test_raw_store_key_import_never_replaces_a_retained_key(setup, channel, retained):
+    admin, provider, _ = setup
+    provider.seed('shared/heimdal.raw-store-key', 'a' * 64, retained)
+    before = dict(provider.values)
+    with pytest.raises(SecretAdminError):
+        admin.import_stdin(channel, 'heimdal.raw-store-key', StringIO('b' * 64))
+    assert provider.values == before
+    assert not any(action == 'put' for action, *_ in provider.calls)
+    # The refusal is terminal, so it does not block later operations.
+    assert admin.check(channel, ['heimdal-api-ingress'])
 
 
 def test_shared_import_unknown_write_outcome_stays_pending_and_blocks_recovery(setup):
@@ -783,7 +816,7 @@ def test_route_environment_consumers_is_local_metadata_only(route_tripwires, cap
             {'secret': 'github.token', 'project': 'non-prod', 'identity': 'shared/github.token',
              'handoff': {'delivery': 'environment', 'binding': 'GITHUB_TOKEN'}, 'optional': True},
             {'secret': 'heimdal.raw-store-key', 'project': 'non-prod',
-             'identity': 'dev/heimdal.raw-store-key',
+             'identity': 'shared/heimdal.raw-store-key',
              'handoff': {'delivery': 'environment', 'binding': 'HEIMDAL_RAW_STORE_KEY'},
              'optional': False},
         ],
