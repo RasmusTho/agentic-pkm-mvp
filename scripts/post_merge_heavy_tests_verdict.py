@@ -126,7 +126,15 @@ def resolve(event: str, inputs: dict[str, str], github_sha: str, repo: str, *,
         raise VerdictRefused("no main commit older than the grace period within the page limit")
 
     def contexts(sha: str) -> set[str]:
-        return {row["context"] for row in api(f"repos/{repo}/commits/{sha}/statuses?per_page=100")}
+        # The combined status holds each context once. The raw history also holds
+        # every repeated heartbeat, which pushes the verdict off its first page.
+        seen: set[str] = set()
+        for page in range(1, MAX_PAGES + 1):
+            batch = api(f"repos/{repo}/commits/{sha}/status?per_page=100&page={page}")["statuses"]
+            seen.update(row["context"] for row in batch)
+            if len(batch) < 100:
+                return seen
+        raise VerdictRefused("commit status contexts exceed the page limit")
 
     return watchdog(commits, contexts, current)
 
