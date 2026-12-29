@@ -1747,12 +1747,12 @@ independently mandatory. Complete Environment bytes and ordering are bound into
 the private lifecycle/generation projection; child runtime-bin prepending is unchanged.
 
 The captured-empty PATH branch also accepts up to four ordered selected `.conf` files in
-`/etc/systemd/system/yggdrasil-bws-deploy@<dev|test>.service.d/` or the corresponding
+`/etc/systemd/system/yggdrasil-bws-deploy@<dev|test|prod>.service.d/` or the corresponding
 `yggdrasil-bws-deploy@.service.d/` template directory. Each non-hidden ASCII basename
 is selected by grammar (at most 80 characters), with no guessed name or historical
 author requirement. The protected root-owned no-follow chain must end in a regular,
 singly linked, non-executable file of at most 4096 bytes; the whole vector has one
-4096-byte accepted ceiling. Each file's entire syntax is two
+4096-byte accepted ceiling. Each PATH file's entire syntax is two
 newline-terminated lines: `[Service]` and `Environment=PATH=<value>`, optionally with
 one pair of double quotes around the complete assignment. PATH retains the above
 component bounds and admits only ASCII letters, digits, underscore, dot, slash,
@@ -1764,8 +1764,18 @@ or subsets refuse. All metadata and declared sizes are validated before content 
 one remaining-total budget plus a sentinel bounds returned bytes to 4097 per walk,
 including refusal.
 
-Every parsed assignment must exactly equal the sole typed loaded Environment PATH
-value. The existing namespace, exec, environment-import, root and trigger guards
+Every parsed PATH assignment must exactly equal the sole typed loaded Environment PATH
+value. For PROD only, the same vector may additionally contain one protected
+instance file with the same two-line syntax assigning `INSTANCE_OWNERSHIP_HOST_STATE_DIR`
+instead of PATH. An explicit override requires this file, a PATH file and exact agreement
+with both the single typed loaded assignment and the installer's environment used for
+native ledger checks. The directory must be absolute with nonempty ASCII components
+using letters, digits, dot, underscore, plus or hyphen, excluding `.` and `..`.
+The override is refused in a shared template, on another topology or when duplicated.
+All original file, count, byte and revalidation limits include this input. The unit
+and these drop-ins are never edited. See [controlled PROD adoption](../runbooks/RUNBOOK_TARS_PLATFORM.md#adopting-the-shared-prod-source-installer).
+
+The existing namespace, exec, environment-import, root and trigger guards
 remain mandatory. Additional typed evidence must show `NeedDaemonReload=false`,
 `StandardOutput=StandardError=null`, `UMask=0077`, empty `LoadCredential`, and the
 canonical encrypted-credential metadata pair `bws-machine-account-token` to
@@ -2238,8 +2248,10 @@ rechecks, and the redacted terminal receipt. It never repeats a service start or
 unresolved owner.
 
 If candidate installation fails after the old service is verified stopped, compensation restores
-only exact writes from the original handle. The prior service is restarted only if its restored
-runtime can also be qualified. The legacy supervisor in this first-call path has no loaded-source
+only exact writes from the original handle. When the file mechanism has already completed
+that compensation after a failed PROD replacement, the transaction rechecks the verified
+stop against the restored launcher before recording the outcome. The prior service is
+restarted only if its restored runtime can also be qualified. The legacy supervisor in this first-call path has no loaded-source
 profile, so after a post-stop failure the transaction leaves the service stopped and retains
 ownership evidence; it does not claim a verified old-runtime restart. Unknown cleanup or drift also
 leaves it stopped and keeps the owner unresolved. A failure before requesting the old service stop

@@ -26,7 +26,7 @@ def _write(path, payload):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prod_case(tmp_path, monkeypatch):
+def prod_case(tmp_path, monkeypatch, *, prepare_candidate=None):
     def candidate(repo):
         script = repo / "scripts/postgres_deploy_service.py"
         script.parent.mkdir()
@@ -39,6 +39,8 @@ def prod_case(tmp_path, monkeypatch):
         reader = repo / "app/ops/bws_installation_admission.py"
         reader.write_bytes(Path(admission.__file__).read_bytes())
         reader.chmod(0o644)
+        if prepare_candidate is not None:
+            prepare_candidate(repo)
         _git(repo, "add", "scripts", "app")
 
     release = synthetic_promotion(tmp_path, monkeypatch, prepare_candidate=candidate)

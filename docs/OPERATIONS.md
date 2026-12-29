@@ -265,12 +265,15 @@ valid. Source26's public result identifies the selector family but leaves its ac
 failed predicate unknown; it establishes neither a source defect nor native
 acceptance.
 
-The captured-empty control-PATH configuration supports the finite preserved PATH-only
-drop-in profile documented in [Native source preflight and recovery](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery):
+The captured-empty control-PATH configuration supports the finite preserved PATH
+drop-in profile and the PROD-only ownership-directory input documented in [Native source preflight and recovery](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery):
 up to four ordered protected `.conf` files in the fixed instance/template `/etc` unit
-directories, each with bounded two-line syntax and exact agreement with the sole typed
-loaded PATH assignment. Empty/singleton behavior is preserved. The entire vector is
-validated before content reads, rejects duplicate paths/names and aliased identities,
+directories, each with bounded two-line syntax. PATH files must agree with the sole
+typed loaded PATH assignment. An explicit PROD ownership override must also match
+the installer and loaded service exactly. Follow the [controlled adoption and recovery
+procedure](runbooks/RUNBOOK_TARS_PLATFORM.md#adopting-the-shared-prod-source-installer).
+The entire vector is validated before content reads, rejects duplicate paths/names and
+aliased identities,
 and shares one 4096-byte accepted /4097-byte returned-content budget per walk,
 including failures. Complete Environment bytes/order remain bound. Null output streams,
 UMask 0077, canonical encrypted-credential metadata and empty plain credentials are

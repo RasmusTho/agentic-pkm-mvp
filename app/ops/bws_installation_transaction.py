@@ -2541,7 +2541,14 @@ def _restore_from_handle(
         service.stop_new()
     elif service.phase not in {"stopped_checked", "new_stopped_checked"}:
         _refuse()
-    service.require_stopped()
+    # A failed rename can leave the file mechanic's own compensation complete
+    # before control returns. Re-prove the same stop against the restored launcher
+    # only in that case. No second compensation or legacy PROD start is authorized.
+    if (request["channel"] == "prod" and handle.state == "refused"
+            and handle.compensation_attempted is True and handle.compensation_complete is True):
+        service.require_restored_stopped()
+    else:
+        service.require_stopped()
     admission.revoke_service_start()
     if handle.state in {"prepared", "partially_installed", "installed"}:
         ports.compensate(handle)

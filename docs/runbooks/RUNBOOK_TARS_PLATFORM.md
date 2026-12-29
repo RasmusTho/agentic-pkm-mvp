@@ -142,3 +142,85 @@ deploy may retain an advanced current pin. A same-target retry requires the prev
 to match the last-good receipt and any pending migration marker to match that lineage.
 Never substitute the repository's initial pin or fabricate a receipt. A refusal is
 reported in the native journal with a bounded reason and no connection values.
+
+### Adopting the shared PROD source installer
+
+**Live qualification and adoption are pending.** The #7061 rehearsals cover the
+protected #7059 launcher and admission reader, a subsequent upgrade on the common
+generation, and interrupted operations. They use temporary files, synthetic release
+evidence and simulated processes, systemd, Docker and transport. They establish no
+host identity, installed version, live recovery capability or release permission.
+The separate tooling procedure used for #7049 does not qualify this installer.
+
+Before requesting an installation, complete these checks in a separately authorized
+host qualification window. Stop on any missing or changed proof.
+
+1. Identify the host, PROD configuration, registered interpreter, fixed launcher
+   and running unit. Verify the pair of launcher and admission reader against the
+   accepted #7032 or #7059 generation, or verify the common generation against
+   the approved candidate. Check the startup reservation and no-write stop hook.
+   An older or mixed bootstrap needs independent qualification. Do not patch it
+   in place to pass admission.
+2. Prove the existing ownership directory, ledger and key under the runtime
+   UID/GID. With an explicit override, require the same absolute path in the
+   installer environment, loaded service and protected PROD instance drop-in.
+   Check the [retained service profile](../deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery)
+   including PATH, file identities and pending reload state. Preserve the unit,
+   credentials, database inputs and runtime files. Check the pinned dependencies
+   and the credential-free database selectors above.
+3. Match the terminal journal and bound request to the channel. Verify the
+   current pin against the last-good receipt and, for a committed deployment,
+   the journal revision and digest. Preserve the previous pin and any pending
+   marker. Resolve an advanced pin through deployment recovery first. Check
+   writer and container identities, no active installation or deploy, and a
+   maintenance window excluding other administrators and manager reloads.
+4. Verify a clean exact candidate checkout C and already cached immutable image
+   D whose OCI revision is C. Verify [production release approval](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
+   independently, including green TEST for C/D, signed functional PASS, the
+   approved plan, migration decisions and its protected stable merge. A missing
+   image stops this procedure. The installer cannot pull it.
+5. Check backup space, access and the recovery procedure before authorizing a
+   stop. Obtain an explicit installation decision for this host, window, C/D,
+   new operation UUID and unused bundle name. Use the private
+   `prod.source-qualification.json` and `prod.source-installation.json` records
+   specified by the deployment owner. Release approval alone cannot authorize
+   service replacement. Installation does not deploy the application.
+
+Only in the approved installation window, use the fixed interpreter and the exact
+candidate's `scripts/postgres_deploy_service.py rpc prod`. Supply the action
+`source-installation`, `operation_id`, `candidate_sha`, `image_digest` and
+`bundle_name` on standard input. The transaction saves each affected original
+and mode in a private bundle under `/var/lib/yggdrasil/bws-deploy-convergence`
+before staging the launcher and stopping the old supervisor. It changes only
+the approved source targets, including the base and PROD Compose files. It
+preserves the other overlays, runtime settings, authority and deployment pins.
+
+### Reading the result and recovering
+
+Verify the private operation receipt against the original request and owner.
+Where a backup was created, match the manifest digest to the receipt and verify
+the original bytes and modes against the manifest. Report only the operation
+identifier, status and finite refusal reason. Keep paths, configuration,
+credentials, records and raw outputs private.
+
+- **Installed** requires `installed`, a matching final service profile and
+  generation, unchanged writers and retained inputs, archived owner and retired
+  deployment lock. Verify launcher and deploy entrypoint mode 0755, readers and
+  Compose files 0644 and original root ownership. Deployment still needs its own
+  release checks and authorization.
+- **Refused** before backup or stop means no service transition was accepted.
+  Verify the original generation and any staged launcher restoration. Investigate
+  the [finite refusal](../OPERATIONS.md#bws-source-installation-refusal-diagnostics)
+  and require a fresh decision for any new attempt.
+- **Interrupted replacement** permits rollback only through the original live
+  file handle and verified backup. A verified common-generation restart can
+  yield `compensated_restored`. A different restored PROD launcher stays
+  stopped. For `compensated_stopped`, `unknown`, unresolved ownership or
+  inconsistent evidence, retain the locks and bundle, keep the service stopped
+  if stopped and escalate to separately authorized host recovery. Never delete
+  an owner, initialize a new ledger, copy files over drift or force a restart.
+- **Lost response** requires `source-installation-reconcile` from the exact
+  candidate with all four original identifiers unchanged. This may finish
+  retiring a proven terminal owner. It cannot repeat replacement or startup.
+  A missing receipt or uncertain stop remains unresolved. Preserve all evidence
+  and stop. Never replay the original request.
