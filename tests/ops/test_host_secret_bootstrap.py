@@ -1695,7 +1695,7 @@ def _bws_fixture(
     [
         ("dev", "builderops-model-inquiry", "non-prod", "shared/openai.api-key", _OPENAI_KEY),
         ("test", "builderops-model-inquiry", "non-prod", "shared/openai.api-key", _OPENAI_KEY),
-        ("prod", "heimdal-capture-watch", "prod", "prod/heimdal.raw-store-key", _RAW_KEY),
+        ("prod", "heimdal-capture-watch", "prod", "shared/heimdal.raw-store-key", _RAW_KEY),
         ("dev", "postgres-api", "non-prod", "dev/postgres.password", "fixture-postgres-password"),
     ],
 )

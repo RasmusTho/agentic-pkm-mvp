@@ -26,7 +26,7 @@ The VM BWS token is read only through `BWS_ACCESS_TOKEN_FILE`, whose value is th
 
 ## Concretely
 
-A dev lookup for openai.api-key selects shared/openai.api-key in non-prod. A prod lookup for heimdal.raw-store-key selects prod/heimdal.raw-store-key in prod. A reader may see one or both store projects; code rejects a channel/project mismatch and never substitutes the selected channel. Mac configuration selects Keychain and retains the existing Keychain item naming until a separately governed migration.
+A dev lookup for openai.api-key selects shared/openai.api-key in non-prod. A prod lookup for heimdal.raw-store-key selects shared/heimdal.raw-store-key in prod. A reader may see one or both store projects; code rejects a channel/project mismatch and never substitutes the selected channel. Mac configuration selects Keychain and retains the existing Keychain item naming until a separately governed migration.
 
 ## Why This Matters
 

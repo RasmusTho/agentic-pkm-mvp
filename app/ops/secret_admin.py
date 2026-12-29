@@ -229,7 +229,7 @@ class SecretAdmin:
     def import_stdin(self, channel: str, secret: str, source: TextIO) -> str:
         try:
             identity, projects = self._identity(channel, secret)
-            if secret == 'heimdal.archive-pass' or (secret == 'heimdal.raw-store-key' and channel == 'prod'):
+            if secret == 'heimdal.archive-pass':
                 raise SecretAdminError()
             # Exact stdin bytes (decoded by the stream), including any newline. Do
             # not strip or truncate an existing database credential into a new one.
@@ -245,9 +245,10 @@ class SecretAdmin:
                     attempt = str(uuid4())
                     common = dict(operation_id=operation.operation_id, attempt_id=attempt, identity=identity)
                     previous = {p: self.provider.read(p, identity) for p in projects}
-                    # Service keys are first-init identities. Even an explicit
-                    # import may not silently replace retained session/search keys.
-                    if secret in {'karakeep.session-token', 'karakeep.search-token', 'youtube.token-store-key'} and any(
+                    # First-init identities. Even an explicit import may not replace
+                    # a retained key; a new raw-store key would orphan old ciphertext.
+                    if secret in {'heimdal.raw-store-key', 'karakeep.session-token',
+                                  'karakeep.search-token', 'youtube.token-store-key'} and any(
                         copy is not None and copy.value != value for copy in previous.values()
                     ):
                         operation.finish(_evidence(operation, 'aborted'))
