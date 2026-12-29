@@ -4881,8 +4881,10 @@ def test_approved_prod_source_installation_transaction(monkeypatch, secure_tmp_p
     backup = secure_tmp_path / "backup"
     backup.mkdir(mode=0o700)
 
+    # The control installation suite reloads the module. Construct the exact
+    # types accepted by the currently loaded manifest validator.
     def root(path):
-        return Root(str(path), **transaction._root_identity(path))
+        return files.Root(str(path), **transaction._root_identity(path))
 
     roots = {"application": root(case.config.root), "launcher": root(case.old.parent)}
     ports.roots = lambda *_: (roots, root(backup))
@@ -4896,8 +4898,8 @@ def test_approved_prod_source_installation_transaction(monkeypatch, secure_tmp_p
                 path.write_bytes(b"old")
             path.chmod(0o644)
         mode = stat.S_IMODE(path.stat().st_mode)
-        changes.append(Change(name, relative, transaction._sha(path.read_bytes()), mode,
-                              transaction._sha(payload), mode))
+        changes.append(files.Change(name, relative, transaction._sha(path.read_bytes()), mode,
+                                    transaction._sha(payload), mode))
     ports.source_manifest = lambda *_: (tuple(changes), payloads, proof)
     ports.prepare = native.prepare
     ports.compensate = native.compensate
