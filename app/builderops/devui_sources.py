@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from ipaddress import ip_address
 from pathlib import Path
@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from app.verification_request import (
+    VerificationRun,
     _canonical_request_projection,
     _validate_request,
     verification_run_id_for_canary,
@@ -329,6 +330,7 @@ def _receipt_address(reference: Any, repository: str) -> tuple[str, str, str | N
 
 
 # The control-plane state and the native payload are one observation.
+_RUN_FIELDS = frozenset(field.name for field in fields(VerificationRun))
 _RUN_STATES = {
     "ready": ("queued", "backoff"),
     "claimed": ("claimed", "running"),
@@ -350,7 +352,14 @@ def _verification_count(rows: list[dict[str, Any]], repository: str) -> int | No
         run = payload.get("run")
         if (contract != "builderops_verification_run.v1" or not isinstance(run, dict)
                 or not isinstance(payload.get("exceptions"), list)
+                or run.keys() != _RUN_FIELDS
                 or not isinstance(run.get("request"), dict)):
+            return None
+        for key in ("supporting_authority", "closing_authority"):
+            ids = run[key]
+            if not isinstance(ids, list) or any(type(value) is not int or value < 1 for value in ids):
+                return None
+        if not run["closing_authority"]:
             return None
         try:
             request = _canonical_request_projection(run["request"])

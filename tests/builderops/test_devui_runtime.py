@@ -1905,6 +1905,12 @@ def test_native_verification_observation_conflicts(managed_sources):
             saved, nested[key] = nested[key], wrong
             assert read()["state"] == "unavailable"
             nested[key] = saved
+        closing = run.pop("closing_authority")
+        assert read()["state"] == "unavailable"
+        run["closing_authority"] = closing
+        supporting, run["supporting_authority"] = run["supporting_authority"], None
+        assert read()["state"] == "unavailable"
+        run["supporting_authority"] = supporting
         native["state"] = "completed"
         assert read()["state"] == "unavailable"
         native["state"] = "ready"

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.verification_request import (
+    VerificationRun as VerificationRun,
     MAX_CLOSING_ISSUES as MAX_CLOSING_ISSUES,
     verification_run_id_for_canary as verification_run_id_for_canary,
     LEGACY_CONTRACT_VERSION as LEGACY_CONTRACT_VERSION,
@@ -974,37 +975,6 @@ def _validated_mutation_row(
             raise ValueError("legacy verification audit is not executable")
         _validated_row_request(row)
     return row
-
-
-@dataclass(frozen=True)
-class VerificationRun:
-    run_id: str
-    idempotency_key: str
-    repository: str
-    pr_number: int
-    requested_head_sha: str
-    current_head_sha: str
-    verified_head_sha: str | None
-    stage: str
-    status: str
-    authority_state: str
-    claimed_by: str | None
-    lease_id: str | None
-    lease_expires_at: str | None
-    coordinator_session_id: str | None
-    request: dict[str, object]
-    supporting_authority: tuple[int, ...]
-    closing_authority: tuple[int, ...]
-    repair_budget_policy: str
-    context_pack: dict[str, object] | None
-    terminal_receipt: dict[str, object] | None
-    stop_reason: str | None
-    retry_after: str | None
-
-    @property
-    def head_sha(self) -> str:
-        """Compatibility name for the lease-fenced current PR head."""
-        return self.current_head_sha
 
 
 def _run(row: sqlite3.Row) -> VerificationRun:

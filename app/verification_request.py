@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from typing import Mapping, Sequence, TypeGuard
 
 LEGACY_CONTRACT_VERSION = "verification_dispatch_request.v1"
@@ -391,3 +392,34 @@ def _validate_request(
         head_sha=head_sha,
         idempotency_key=strings["idempotency_key"],
     )
+
+
+@dataclass(frozen=True)
+class VerificationRun:
+    run_id: str
+    idempotency_key: str
+    repository: str
+    pr_number: int
+    requested_head_sha: str
+    current_head_sha: str
+    verified_head_sha: str | None
+    stage: str
+    status: str
+    authority_state: str
+    claimed_by: str | None
+    lease_id: str | None
+    lease_expires_at: str | None
+    coordinator_session_id: str | None
+    request: dict[str, object]
+    supporting_authority: tuple[int, ...]
+    closing_authority: tuple[int, ...]
+    repair_budget_policy: str
+    context_pack: dict[str, object] | None
+    terminal_receipt: dict[str, object] | None
+    stop_reason: str | None
+    retry_after: str | None
+
+    @property
+    def head_sha(self) -> str:
+        """Compatibility name for the lease-fenced current PR head."""
+        return self.current_head_sha
