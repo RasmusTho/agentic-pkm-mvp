@@ -148,6 +148,27 @@ def configured_watcher_path(value: object, environment: Mapping[str, str]) -> Pa
         if (not path.is_absolute() or path.is_symlink() or not path.is_file()
                 or (explicit is not None and (not explicit or Path(explicit) != path))):
             raise ValueError
-        return path
-    except (OSError, TypeError, ValueError):
+        # The owner inventory follows the file's own selector and would resolve a
+        # relative value against the tooling root, which is not the root it was
+        # written for. Refuse it here instead of guessing that root.
+        from app.ops.postgres_deploy_linux import _runtime_values
+
+        # The inventory also requires each named file and follows its selector in
+        # turn, so check the same bounded chain here.
+        current, seen = path, {path.resolve()}
+        for _ in range(8):
+            nested = _runtime_values(current, {'WATCHER_RUNTIME_ENV_FILE'}).get('WATCHER_RUNTIME_ENV_FILE')
+            value = (nested or '').strip()
+            if not value:
+                return path
+            following = Path(value)
+            if '$' in value or not following.is_absolute() or not following.is_file():
+                raise ValueError
+            resolved = following.resolve()
+            if resolved in seen:
+                return path
+            seen.add(resolved)
+            current = following
+        raise ValueError
+    except (OSError, TypeError, ValueError, PostgresDeployError):
         raise NativeHostConfigurationError('watcher_runtime_env_invalid') from None

@@ -1,9 +1,13 @@
 """Native host admission uses synthetic files only and never contacts a host."""
 from __future__ import annotations
 
+from importlib import metadata
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -135,6 +139,107 @@ def test_deploy_runtime_pins_match_admission_contract():
                 if '==' in line and not line.startswith('#'))
     assert {name: pins[name] for name in native._RUNTIME_PACKAGES} == native._RUNTIME_PACKAGES
 
+
+
+@pytest.mark.parametrize('selector', [
+    'WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n',
+    'export WATCHER_RUNTIME_ENV_FILE="tmp/runtime.env"\n',
+    'WATCHER_RUNTIME_ENV_FILE=${ROOT}/tmp/runtime.env\n',
+])
+def test_relative_runtime_env_self_reference_refused_before_mutation(host, selector):
+    # #6937: PROD's runtime env named itself relatively; the owner inventory then
+    # resolved it against the tooling root and stopped after admission.
+    host.runtime.write_text(selector)
+    assert_refused_before_journal(host, 'watcher_runtime_env_invalid')
+    host.runtime.write_text(f'WATCHER_RUNTIME_ENV_FILE={host.runtime}\n')
+    host.effects.require_native_host_configuration(host.sha, host.digest, 'full')
+
+
+def test_runtime_env_self_reference_chain_must_name_existing_files(host, tmp_path):
+    # The owner inventory requires every named file and follows each selector.
+    host.runtime.write_text(f'WATCHER_RUNTIME_ENV_FILE={tmp_path / "moved" / "runtime.env"}\n')
+    assert_refused_before_journal(host, 'watcher_runtime_env_invalid')
+    second = tmp_path / 'second.env'
+    second.write_text('WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n')
+    host.runtime.write_text(f'WATCHER_RUNTIME_ENV_FILE={second}\n')
+    assert_refused_before_journal(host, 'watcher_runtime_env_invalid')
+    second.write_text(f'WATCHER_RUNTIME_ENV_FILE={host.runtime}\n')
+    host.effects.require_native_host_configuration(host.sha, host.digest, 'full')
+
+
+# Records every absolute import statement executed by repository code while
+# pytest collects the companion smoke and sets up its fixtures (autouse
+# fixtures import app modules only at setup), mirroring the deploy-runtime run.
+_SMOKE_IMPORT_PROBE = r"""
+import builtins, json, sys
+from pathlib import Path
+
+root, output, smoke = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+seen = set()
+original = builtins.__import__
+
+def record(name, globals=None, locals=None, fromlist=(), level=0):
+    origin = (globals or {}).get('__file__') if level == 0 else None
+    if origin:
+        path = Path(origin).resolve()
+        if root in path.parents and 'site-packages' not in path.parts:
+            seen.add(name.partition('.')[0])
+    return original(name, globals, locals, fromlist, level)
+
+builtins.__import__ = record
+import pytest
+status = pytest.main([smoke, '--setup-only', '-q', '-p', 'no:cacheprovider'])
+builtins.__import__ = original
+output.write_text(json.dumps({'status': int(status), 'imports': sorted(seen)}))
+"""
+
+
+def _canonical(name: str) -> str:
+    return re.sub(r'[-_.]+', '-', name).lower()
+
+
+def test_deploy_runtime_requirements_cover_companion_smoke_imports(tmp_path):
+    repo = Path(__file__).resolve().parents[2]
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(('PYTEST_', 'PG', 'POSTGRES_', 'PKM_DB_'))
+           and key not in {'DATABASE_URL', 'DB_DSN', 'BUILDEROPS_DATABASE_URL', 'DATABASE_PASSWORD_FILE'}}
+    # The deploy runtime has no pytest plugins; the smoke runs only with a URL.
+    env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD='1', COMPANION_UI_SMOKE_URL='http://127.0.0.1:9/',
+               PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE='1')
+    try:
+        import playwright.sync_api  # noqa: F401
+    except ImportError:
+        # Unit CI may lack the browser package. A stub keeps the module from
+        # skipping before its fixtures; it maps to no distribution.
+        stub = tmp_path / 'stub' / 'playwright'
+        stub.mkdir(parents=True)
+        (stub / '__init__.py').write_text('')
+        (stub / 'sync_api.py').write_text('def sync_playwright():\n    raise RuntimeError\n')
+        env['PYTHONPATH'] = os.pathsep.join((str(repo), str(stub.parent)))
+    output = tmp_path / 'imports.json'
+    subprocess.run([sys.executable, '-c', _SMOKE_IMPORT_PROBE, str(repo), str(output),
+                    'tests/companion_ui/test_companion_ui_live_smoke.py'],
+                   cwd=repo, env=env, check=True, capture_output=True, timeout=300)
+    probe = json.loads(output.read_text())
+    assert probe['status'] == 0
+    # The probe must have reached fixture setup, where #6937's imports happened.
+    assert 'app' in probe['imports'] and 'playwright' in probe['imports']
+
+    distributions = metadata.packages_distributions()
+    required = {
+        _canonical(distribution)
+        for name in probe['imports']
+        if name not in sys.stdlib_module_names
+        and not (repo / name).is_dir() and not (repo / f'{name}.py').is_file()
+        for distribution in distributions.get(name, ())
+    }
+    requirements = (repo / 'requirements-bws-deploy.txt').read_text().splitlines()
+    pinned = {
+        _canonical(re.split(r'[\[=<>~!; ]', line.strip(), maxsplit=1)[0])
+        for line in requirements if line.strip() and not line.lstrip().startswith('#')
+    }
+    assert required, 'probe attributed no third-party imports'
+    assert required <= pinned, sorted(required - pinned)
 
 def test_interrupted_deploy_retains_last_good_pin_and_receipt(host):
     target = 'c' * 40
