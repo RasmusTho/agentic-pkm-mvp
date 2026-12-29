@@ -1,5 +1,5 @@
 ---
-status: Proposed
+status: Accepted
 owner: Architecture / CES
 date: 2026-12-30
 ---
@@ -8,11 +8,13 @@ date: 2026-12-30
 
 ## Status and authority
 
-Proposed. The owner decided on 2026-12-29 that agents will use Glamdring SSO and that Yggdrasil should
+Accepted by the owner on 2026-12-30
+([decision receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203287722)). The owner decided on 2026-12-29 that agents will use Glamdring SSO and that Yggdrasil should
 be harmonized with it. On 2026-12-30 the owner said they are very open to making the sign-in service
 reachable from the internet, to simplify access and replace today's weak password handling. Which
-surfaces adopt SSO, and how, is the proposal below and needs the owner's acceptance. Acceptance authorizes source work (#7080, #7081) only. It does not authorize a live
-client registration, a credential, a deployment, or public exposure of any service.
+surfaces adopt SSO, and how, is decided below. Acceptance authorizes source work (#7080, #7081) only. It
+does not authorize a live client registration, a credential, a deployment, or public exposure of any
+service.
 
 ## Context
 
