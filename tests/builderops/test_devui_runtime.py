@@ -172,7 +172,8 @@ def managed_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request):
 
         def readiness(self):
             state.calls.append("status")
-            return {"schema_version": getattr(state, "schema_version", 1), "authority_epoch": state.epoch}
+            epoch = float(state.epoch) if state.mode == "float_epoch" else state.epoch
+            return {"schema_version": getattr(state, "schema_version", 1), "authority_epoch": epoch}
 
         def list_tasks(self, repository, **kwargs):
             state.calls.append(("list_tasks", repository))
@@ -199,6 +200,9 @@ def managed_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request):
                 row["repository"] = "foreign/repository"
             if state.mode == "changed":
                 row["version"] += 1
+            if state.mode == "numeric_drift" and task_id.startswith("vrun-"):
+                run = row["payload"]["run"]
+                run["pr_number"] = float(run["pr_number"])
             if state.mode == "source_probe_snapshot_conflict":
                 row["state"] = "ready"
             if state.mode == "activity_changed":
@@ -1870,11 +1874,42 @@ def test_managed_verification_inventory(managed_sources):
             assert invalid["state"] == "unavailable" and "run_count" not in invalid["transport"]
             run[key] = saved
         native["payload"]["contract_version"] = "builderops_verification_run.v2"
-        assert read()["state"] == "unavailable"
+        bad = client.get("/api/devui/overview").json()
+        assert _managed_source(bad, "verification-runs")["state"] == "unavailable"
+        assert [item["display_label"] for item in bad["now"]] == ["Fixture work"]
         source.tasks.pop()
         source.mode = "receipt_missing"
         assert read()["state"] == "unavailable"
         for source.mode in ("epoch_changed", "unavailable", "changed"):
+            missing = _managed_source(client.get("/api/devui/overview").json(), "verification-runs")
+            assert missing["state"] == "unavailable" and "run_count" not in missing["transport"]
+
+
+def test_native_verification_observation_conflicts(managed_sources):
+    source = managed_sources
+    _, native = _native_unprojected_tasks(source)
+    source.tasks.append(native)
+    run = native["payload"]["run"]
+    with source.client() as client:
+        def read():
+            payload = client.get("/api/devui/overview").json()
+            assert [item["display_label"] for item in payload["now"]] == ["Fixture work"]
+            return _managed_source(payload, "verification-runs")
+
+        for section, key, wrong in (
+            ("evidence_pack", "repository", "another/repo"),
+            ("live_truth", "pr_number", run["pr_number"] + 1),
+            ("source_workflow", "run_id", False),
+        ):
+            nested = run["request"][section]
+            saved, nested[key] = nested[key], wrong
+            assert read()["state"] == "unavailable"
+            nested[key] = saved
+        native["state"] = "completed"
+        assert read()["state"] == "unavailable"
+        native["state"] = "ready"
+        assert read()["transport"]["run_count"] == 1
+        for source.mode in ("numeric_drift", "float_epoch"):
             missing = _managed_source(client.get("/api/devui/overview").json(), "verification-runs")
             assert missing["state"] == "unavailable" and "run_count" not in missing["transport"]
 

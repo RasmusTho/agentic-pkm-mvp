@@ -18,6 +18,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from app.verification_request import (
+    _canonical_request_projection,
+    _validate_request,
+    verification_run_id_for_canary,
+)
 from app.builderops import cockpit_docs_plane, cockpit_github_plane
 from app.builderops.cockpit_chain import parse_timestamp
 from app.builderops.devui_focus_inputs import FocusInputError, read_focus_inputs
@@ -323,6 +328,14 @@ def _receipt_address(reference: Any, repository: str) -> tuple[str, str, str | N
     return parts[3], parts[4], task_ids[0] if task_ids else None
 
 
+# The control-plane state and the native payload are one observation.
+_RUN_STATES = {
+    "ready": ("queued", "backoff"),
+    "claimed": ("claimed", "running"),
+    "completed": ("completed", "failed", "needs_human", "superseded"),
+}
+
+
 def _verification_count(rows: list[dict[str, Any]], repository: str) -> int | None:
     """Inventory only. Validate the v1 run identity without importing the dispatcher."""
     count = 0
@@ -339,38 +352,26 @@ def _verification_count(rows: list[dict[str, Any]], repository: str) -> int | No
                 or not isinstance(payload.get("exceptions"), list)
                 or not isinstance(run.get("request"), dict)):
             return None
-        request = run["request"]
+        try:
+            request = _canonical_request_projection(run["request"])
+            _validate_request(request)
+        except (ValueError, TypeError, KeyError):
+            return None
         number = run.get("pr_number")
         stage = run.get("stage")
         repo = run.get("repository")
         if (not isinstance(repo, str) or repo.lower() != repository or not repo.isascii()
                 or run.get("authority_state") != "canonical"
-                or type(request.get("linked_issue")) is not int or request["linked_issue"] < 1
                 or {"repo", "task_id", "issue_number", "title"}.issubset(payload)
-                or request.get("contract_version") not in ("verification_dispatch_request.v1",
-                                                            "verification_dispatch_request.v2",
-                                                            "verification_dispatch_request.v3")
-                or type(number) is not int or not 1 <= number <= 2**63 - 1 or stage != "verification"
-                or request.get("repository") != repo or type(request.get("pr_number")) is not int
-                or request["pr_number"] != number or request.get("stage") != stage
-                or not isinstance(run.get("requested_head_sha"), str)
-                or not re.fullmatch(r"[a-fA-F0-9]{40}", run["requested_head_sha"])
-                or request.get("current_head_sha") != run["requested_head_sha"]
+                or type(number) is not int or number > 2**63 - 1 or stage != "verification"
+                or request["repository"] != repo or request["pr_number"] != number
+                or request["current_head_sha"] != run.get("requested_head_sha")
                 or not isinstance(run.get("current_head_sha"), str)
                 or not re.fullmatch(r"[a-fA-F0-9]{40}", run["current_head_sha"])
-                or run.get("status") not in ("queued", "claimed", "running", "backoff",
-                                              "completed", "failed", "needs_human", "superseded")):
-            return None
-        # Same wire identity as verification_contract.verification_run_id_for_canary.
-        identity = json.dumps([repo.casefold(), number, stage], separators=(",", ":"), ensure_ascii=False)
-        key_fields = {
-            "contract_version": request["contract_version"], "head_sha": run["requested_head_sha"],
-            "pr_number": number, "repository": repo, "stage": stage,
-        }
-        request_identity = json.dumps(key_fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        if (task_id != run.get("run_id") or task_id != "vrun-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
-                or request.get("idempotency_key") != run.get("idempotency_key")
-                or run.get("idempotency_key") != hashlib.sha256(request_identity.encode()).hexdigest()):
+                or task_id != run.get("run_id")
+                or task_id != verification_run_id_for_canary(repo, number, stage)
+                or request["idempotency_key"] != run.get("idempotency_key")
+                or run.get("status") not in _RUN_STATES.get(row["state"], ())):
             return None
         count += 1
     return count
@@ -412,7 +413,8 @@ def _api_reads(
         with BuilderOpsControlPlaneClient(
             ClientConfig.from_env(config.api_environment), max_retries=0
         ) as client:
-            if client.status().get("authority_epoch") != config.authority_epoch:
+            epoch = client.status().get("authority_epoch")
+            if type(epoch) is not int or epoch != config.authority_epoch:
                 raise StaleLeaseError("source epoch changed")
             rows = client.list_tasks(repository=repo)
             if len(rows) > _MAX_TASKS:
@@ -432,7 +434,8 @@ def _api_reads(
                 item = _task(row, repository=repo)
                 if (row["task_id"] != task_id or row["version"] != listed["version"]
                         or row["state"] != listed["state"]
-                        or row["payload"] != listed["payload"]):
+                        or json.dumps(row["payload"], sort_keys=True, allow_nan=False)
+                        != json.dumps(listed["payload"], sort_keys=True, allow_nan=False)):
                     raise SourceReadRefusal("task_snapshot_changed")
                 observed_rows.append(row)
                 reference = f"/v1/tasks/{task_id}?repository={repo}#version={row['version']}"
@@ -463,7 +466,8 @@ def _api_reads(
                         break
                     receipt_reads += 1
                     receipt_targets.append((reference, address))
-            if client.status().get("authority_epoch") != config.authority_epoch:
+            epoch = client.status().get("authority_epoch")
+            if type(epoch) is not int or epoch != config.authority_epoch:
                 raise StaleLeaseError("source epoch changed")
             read_at = _now()
             work["read_at"] = read_at
@@ -503,7 +507,7 @@ def _api_reads(
                 except Exception:
                     receipts["outcome"] = "partial"
                 else:
-                    if receipt_epoch != config.authority_epoch:
+                    if type(receipt_epoch) is not int or receipt_epoch != config.authority_epoch:
                         receipts["outcome"], receipts["source_refs"] = "mismatched", []
             if receipts["outcome"] == "unavailable" and receipts["source_refs"]:
                 receipts["outcome"] = "available"
