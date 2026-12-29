@@ -284,7 +284,7 @@ Partial failure paths must preserve these invariants. If a history write or eith
       Verify: `tests/deploy/test_deploy_channel.py::test_postgres_secret_source_is_ephemeral_and_nonpersistent`
 - [ ] The Compose secret source survives consumer restart/recreate and is rehydrated before host-boot startup, then is removed after all consumers stop.
       Verify: `tests/deploy/test_deploy_channel.py::test_compose_secret_source_lifecycle_covers_restart_recreate_and_boot`
-- [x] The delegated safe-hold decision for production raw-store-key rotation/deletion is recorded; no protected write is allowed before the bounded rekey path, and archive-pass remains separately protected.
+- [x] The delegated safe-hold decision for raw-store-key rotation/deletion is recorded; after the first import, no replacement, rotation or deletion is allowed before the bounded rekey path, and archive-pass remains separately protected.
       Verify: [#5667 comment #5868385351](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5667#issuecomment-5868385351)
 - [ ] Owner docs describe repository support and preserve the outstanding live qualification gate.
       Verify: `docs/LOCAL_SECRET_PROVISIONING/README.md :: Linux Bitwarden Secrets Manager`
