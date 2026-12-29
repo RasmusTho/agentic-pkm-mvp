@@ -496,10 +496,11 @@ def _exercise_prod_launcher():
         from app.ops import bws_installation_transaction as transaction
         for entrypoint in ("run_source_installation", "reconcile_source_installation"):
             patches.setattr(transaction, entrypoint, lambda *_args: pytest.fail("PROD source transaction"))
+        before_unverified_rpc = list(events)
         for action in ("source-installation", "source-installation-reconcile"):
             with pytest.raises(RuntimeError, match="bws_candidate_checkout_refused"):
                 dispatch("rpc", action)
-            assert events[-1] == "import"
+            assert events == before_unverified_rpc
 
         from app.ops import bws_installation_admission as admission
         owner = runtime / "dev.source-installation.lock"
