@@ -8,7 +8,7 @@ independently. This listener never starts Product or an action boundary.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address
 import json
 import os
@@ -28,6 +28,7 @@ from app.builderops.devui_assets import (
     CandidateAssetError,
     validate_packaged_assets,
 )
+from app.builderops.devui_component_evidence import read_component_time
 from app.builderops.devui_composition import compose_owner_snapshot
 from app.builderops.devui_ckm_snapshot import read_private_ckm
 from app.builderops.devui_control import (
@@ -345,8 +346,13 @@ def create_app(configuration: RuntimeConfiguration) -> FastAPI:
 
     def owner_snapshot() -> dict[str, Any]:
         ckm = read_private_ckm(configuration.receipt_dir, repository=configuration.sources.repository)
+        component_time = read_component_time(
+            configuration.receipt_dir, source_sha=configuration.source_sha,
+            image_digest=configuration.image_digest, config_fingerprint=configuration.config_fingerprint,
+        )
+        sources = replace(configuration.sources, component_deployed_at=component_time)
         snapshot = compose_owner_snapshot(
-            cockpit_reader=lambda: read_managed_cockpit(configuration.sources),
+            cockpit_reader=lambda: read_managed_cockpit(sources),
             ckm_reader=lambda: ckm.result,
             receipt_reader=receipt_provider,
         )

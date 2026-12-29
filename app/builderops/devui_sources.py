@@ -65,6 +65,7 @@ class SourceConfiguration:
     github_config_dir: Path | None
     candidate_root: Path
     candidate_sha: str
+    component_deployed_at: str | None = None
 
 
 def _manifest(root: Path) -> dict[str, Any]:
@@ -322,6 +323,59 @@ def _receipt_address(reference: Any, repository: str) -> tuple[str, str, str | N
     return parts[3], parts[4], task_ids[0] if task_ids else None
 
 
+def _verification_count(rows: list[dict[str, Any]], repository: str) -> int | None:
+    """Inventory only. Validate the v1 run identity without importing the dispatcher."""
+    count = 0
+    for row in rows:
+        payload = row["payload"]
+        contract = payload.get("contract_version")
+        task_id = row["task_id"]
+        if not (task_id.startswith("vrun-")
+                or (isinstance(contract, str) and contract.startswith("builderops_verification_run."))
+                or (isinstance(payload.get("run"), dict) and "run_id" in payload["run"])):
+            continue
+        run = payload.get("run")
+        if (contract != "builderops_verification_run.v1" or not isinstance(run, dict)
+                or not isinstance(payload.get("exceptions"), list)
+                or not isinstance(run.get("request"), dict)):
+            return None
+        request = run["request"]
+        number = run.get("pr_number")
+        stage = run.get("stage")
+        repo = run.get("repository")
+        if (not isinstance(repo, str) or repo.lower() != repository or not repo.isascii()
+                or run.get("authority_state") != "canonical"
+                or type(request.get("linked_issue")) is not int or request["linked_issue"] < 1
+                or {"repo", "task_id", "issue_number", "title"}.issubset(payload)
+                or request.get("contract_version") not in ("verification_dispatch_request.v1",
+                                                            "verification_dispatch_request.v2",
+                                                            "verification_dispatch_request.v3")
+                or type(number) is not int or not 1 <= number <= 2**63 - 1 or stage != "verification"
+                or request.get("repository") != repo or type(request.get("pr_number")) is not int
+                or request["pr_number"] != number or request.get("stage") != stage
+                or not isinstance(run.get("requested_head_sha"), str)
+                or not re.fullmatch(r"[a-fA-F0-9]{40}", run["requested_head_sha"])
+                or request.get("current_head_sha") != run["requested_head_sha"]
+                or not isinstance(run.get("current_head_sha"), str)
+                or not re.fullmatch(r"[a-fA-F0-9]{40}", run["current_head_sha"])
+                or run.get("status") not in ("queued", "claimed", "running", "backoff",
+                                              "completed", "failed", "needs_human", "superseded")):
+            return None
+        # Same wire identity as verification_contract.verification_run_id_for_canary.
+        identity = json.dumps([repo.casefold(), number, stage], separators=(",", ":"), ensure_ascii=False)
+        key_fields = {
+            "contract_version": request["contract_version"], "head_sha": run["requested_head_sha"],
+            "pr_number": number, "repository": repo, "stage": stage,
+        }
+        request_identity = json.dumps(key_fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if (task_id != run.get("run_id") or task_id != "vrun-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
+                or request.get("idempotency_key") != run.get("idempotency_key")
+                or run.get("idempotency_key") != hashlib.sha256(request_identity.encode()).hexdigest()):
+            return None
+        count += 1
+    return count
+
+
 def _api_reads(
     config: SourceConfiguration, sources: _Sources, transports: dict[str, Any]
 ) -> list[dict[str, Any]] | None:
@@ -334,11 +388,16 @@ def _api_reads(
         "projection_scope": "source-explicit-github-issue-tasks",
         "unprojected_task_refs": [],
     }
-    receipts: dict[str, Any] = {**work, "source_refs": []}
+    receipts: dict[str, Any] = {
+        "repository": repo, "authority_epoch": config.authority_epoch,
+        "outcome": "unavailable", "source_refs": [],
+    }
     transports["dispatcher-store"], transports["verification-runs"] = work, receipts
     tasks = None
     read_at = None
     api_read_complete = False
+    inventory_ref = None
+    observed_rows: list[dict[str, Any]] = []
     try:
         if (
             not repo
@@ -362,7 +421,6 @@ def _api_reads(
             seen: set[str] = set()
             receipt_reads = 0
             receipt_targets: list[tuple[str, tuple[str, str, str | None]]] = []
-            observed_rows = []
             issue_delivery_reads = 0
             for listed in rows:
                 _task(listed, repository=repo)
@@ -372,7 +430,9 @@ def _api_reads(
                 seen.add(task_id)
                 row = client.get_task(repository=repo, task_id=task_id)
                 item = _task(row, repository=repo)
-                if row["version"] != listed["version"] or row["payload"] != listed["payload"]:
+                if (row["task_id"] != task_id or row["version"] != listed["version"]
+                        or row["state"] != listed["state"]
+                        or row["payload"] != listed["payload"]):
                     raise SourceReadRefusal("task_snapshot_changed")
                 observed_rows.append(row)
                 reference = f"/v1/tasks/{task_id}?repository={repo}#version={row['version']}"
@@ -405,7 +465,7 @@ def _api_reads(
                     receipt_targets.append((reference, address))
             if client.status().get("authority_epoch") != config.authority_epoch:
                 raise StaleLeaseError("source epoch changed")
-            api_read_complete, read_at = True, _now()
+            read_at = _now()
             work["read_at"] = read_at
             # A fully read but unprojectable collection is an unknown work
             # view, never a complete empty set. Mixed collections retain only
@@ -417,6 +477,8 @@ def _api_reads(
             )
             work["outcome"] = "partial" if work["unprojected_task_refs"] else "available"
 
+            inventory_ref = work["source_refs"][-1]
+            api_read_complete = True
             # Receipt provenance is an independent read phase. The task
             # snapshot above is already epoch-bracketed and cannot be erased by
             # a receipt timeout or its subsequent final probe.
@@ -476,14 +538,26 @@ def _api_reads(
             configured=True,
         )
     )
-    # Generic source receipts carry provenance only. Their mere existence never
-    # becomes a verification run, terminal success, readiness or acceptance.
+    # Generic receipts remain separate provenance. A partial receipt phase
+    # withdraws the inventory without erasing the admitted Issue snapshot.
+    admitted = api_read_complete and receipts["outcome"] in {"available", "unavailable"}
+    count = _verification_count(observed_rows, repo) if admitted and repo else None
+    receipts["projection_scope"] = "repository-native-verification-inventory"
+    receipts["receipt_outcome"] = receipts["outcome"]
+    if count is not None:
+        receipts.update(
+            outcome="available", run_count=count, read_at=read_at,
+            inventory_ref=inventory_ref,
+        )
+    elif admitted:
+        receipts["outcome"] = "refused"
     sources.add(
         _SourceRead(
             "verification-runs",
-            "unavailable",
-            None,
-            "verification facts require their source-owned run contract",
+            "unavailable" if count is None else "fresh" if count else "empty",
+            read_at if count is not None else None,
+            f"{count} native verification run{'s' if count != 1 else ''} in {repo}. Results assessed separately."
+            if count is not None else "Repository verification inventory could not be confirmed.",
         )
     )
     return tasks
@@ -597,26 +671,35 @@ def read_managed_cockpit(config: SourceConfiguration) -> dict[str, Any]:
     except Exception:
         pass
     transports["docs-frontmatter"] = meta
+    watermark = result.last_successful_read if docs and result else None
+    content_time = parse_timestamp(watermark) if watermark else None
+    if watermark and (content_time is None or content_time > datetime.now(timezone.utc)):
+        watermark = None
+        docs = None
+        meta.update(outcome="mismatched", source_refs=[])
     sources.add(
         _SourceRead(
             "docs-frontmatter",
-            result.state if result else "unavailable",
-            result.last_successful_read if result else None,
-            "image-baked candidate documents",
+            result.state if result and watermark else "unavailable",
+            watermark,
+            f"Image revision {config.candidate_sha[:12]} · latest document timestamp {watermark}. Seven-day limit."
+            if watermark else "Candidate documents could not be verified.",
             configured=bool(config.repository),
         )
     )
     sources.add(
         _SourceRead(
             "deploy-receipts",
-            "unavailable",
-            None,
-            "VM102 receipt evidence is composed independently",
+            "fresh" if config.component_deployed_at else "unavailable",
+            _now() if config.component_deployed_at else None,
+            f"BOB-1 DevUI {config.candidate_sha[:12]} · deployed {config.component_deployed_at}. Component only."
+            if config.component_deployed_at else "Matching BOB-1 DevUI component evidence unavailable.",
         )
     )
     payload = compose_registry(
         tasks=tasks,
         verification={},
+        verification_inventory_only=True,
         deployments=[],
         sources=sources,
         github_snapshot=github,
@@ -624,6 +707,8 @@ def read_managed_cockpit(config: SourceConfiguration) -> dict[str, Any]:
         github_repo=config.repository,
     )
     for source in payload["sources"]:
+        if source["name"] == "docs-frontmatter" and source["state"] == "stale":
+            source["detail"] += " Capability lanes withdrawn."
         if source["name"] in transports:
             source["transport"] = transports[source["name"]]
             if source["state"] == "stale":

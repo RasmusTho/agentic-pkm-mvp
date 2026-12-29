@@ -175,6 +175,7 @@ def operator(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "RELEASES", tmp_path / "releases")
     monkeypatch.setattr(deploy, "RECEIPTS", tmp_path / "receipts")
     monkeypatch.setattr(deploy.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(deploy.os, "fchown", lambda fd, uid, gid: None)
     monkeypatch.setattr(deploy.socket, "gethostname", lambda: "builder-system")
     monkeypatch.setenv("BUILDEROPS_DEPLOYMENT_LOCK_FD", str(fd))
     original_prepare = deploy.prepare
@@ -241,15 +242,21 @@ def test_preflight_refuses_drift_before_service_mutation(operator, failure):
 def test_failed_smoke_restores_exact_baseline_and_uncertainty_refuses_replay(operator):
     world, candidate = operator
     plan = deploy.prepare(candidate, "owner mandate")
+    publication = deploy.RECEIPTS / deploy.COMPONENT_FILENAME
+    publication.parent.mkdir(exist_ok=True)
+    publication.write_text("prior evidence")
     world.fail_smoke = True
     with pytest.raises(deploy.Refusal, match="rolled_back"):
         deploy.apply(plan, candidate, plan["plan_sha256"])
     assert world.environment == plan["baseline"]["environment"]
     assert len(world.mutations()) == 2
+    assert not publication.exists()
     second = deploy.prepare(candidate, "fresh same-owner attempt")
+    publication.write_text("prior evidence")
     world.uncertain_up = True
     with pytest.raises(deploy.Refusal, match="readback"):
         deploy.apply(second, candidate, second["plan_sha256"])
+    assert not publication.exists()
     count = len(world.mutations())
     with pytest.raises(deploy.Refusal, match="retained_attempt"):
         deploy.prepare(candidate, "another attempted plan cannot bypass uncertainty")
@@ -331,6 +338,7 @@ def test_rollback_requires_observed_exact_baseline(operator, manual):
     record = json.loads(next(p for p in deploy.RECEIPTS.glob("devui-component-*.json")
                              if p.name != "devui-component-latest.json").read_text())
     assert record["outcome"] == "indeterminate"
+    assert not (deploy.RECEIPTS / deploy.COMPONENT_FILENAME).exists()
     assert len(world.mutations()) == 2
 
 
@@ -496,3 +504,50 @@ def test_source_epoch_option_cannot_override_apply(operator):
     assert deploy.main(['apply', '--candidate-pair', str(candidate), '--plan', str(world.root / 'plan.json'),
                         '--source-authority-epoch', '9']) == 75
     assert not world.commands
+
+
+def test_component_publication_is_bounded(operator, monkeypatch):
+    world, candidate = operator
+    assigned = []
+    monkeypatch.setattr(deploy.os, "fchown", lambda fd, uid, gid: assigned.append((uid, gid)))
+    plan = deploy.prepare(candidate, "owner mandate")
+    publication = deploy.RECEIPTS / deploy.COMPONENT_FILENAME
+    assert not publication.exists()
+    record = deploy.apply(plan, candidate, plan["plan_sha256"])
+    assert assigned == [(0, 101)]
+    assert publication.stat().st_mode & 0o777 == 0o640
+    summary = json.loads(publication.read_text())
+    assert datetime.fromisoformat(summary.pop("deployed_at")) >= datetime.fromisoformat(record["observed_at"])
+    assert summary == {
+        "contract": deploy.COMPONENT_CONTRACT,
+        "source_sha": NEW, "image_digest": NEW_DIGEST,
+        "config_fingerprint": world.environment["DEVUI_CONFIG_FINGERPRINT"],
+    }
+    assert all(path.stat().st_mode & 0o077 == 0 for path in deploy.RECEIPTS.glob("devui-component-*.json"))
+    deploy.rollback(plan, plan["plan_sha256"])
+    assert not publication.exists()
+
+
+@pytest.mark.parametrize("failure", ["private_readback", "component_publication", "directory_sync"])
+def test_failed_retention_or_publication_preserves_rollback(operator, monkeypatch, failure):
+    world, candidate = operator
+    plan = deploy.prepare(candidate, "owner mandate")
+    publication = deploy.RECEIPTS / deploy.COMPONENT_FILENAME
+    original = deploy.atomic
+
+    def fail_write(path, record, **kwargs):
+        if (failure == "component_publication" and path == publication
+                or failure == "private_readback" and path.name == "devui-component-latest.json"):
+            raise OSError("fixture disk unavailable")
+        original(path, record, **kwargs)
+        if failure == "directory_sync" and path == publication:
+            raise OSError("fixture final sync failed")
+
+    monkeypatch.setattr(deploy, "atomic", fail_write)
+    with pytest.raises(OSError):
+        deploy.apply(plan, candidate, plan["plan_sha256"])
+    assert not publication.exists()
+    assert len(world.mutations()) == 1
+    monkeypatch.setattr(deploy, "atomic", original)
+    deploy.rollback(plan, plan["plan_sha256"])
+    assert not publication.exists()

@@ -1809,4 +1809,113 @@ def test_terminal_payload_status_correction_preserves_source_refusal():
     assert result["status"] == "completed"
     assert json.loads(result["sync_state"]) == original["payload"]["sync_state"]
     row["payload"]["status"] = "ready"
-    assert row==original
+    assert row == original
+
+
+def test_managed_document_watermark_and_identity(managed_sources):
+    source = managed_sources
+    with source.client() as client:
+        def read():
+            payload = client.get("/api/devui/overview").json()
+            return _managed_source(payload, "docs-frontmatter")
+
+        current = read()
+        assert current["state"] == "fresh" and "a" * 12 in current["detail"]
+        assert current["last_successful_read"] in current["detail"]
+        for file in source.root.rglob("*"):
+            os.utime(file, (4_102_444_800, 4_102_444_800))
+        assert read()["state"] == "unavailable"
+        for file in source.root.rglob("*"):
+            os.utime(file, (1, 1))
+        aged = read()
+        assert aged["state"] == "stale" and "1970-01-01" in aged["detail"]
+        assert aged["transport"]["outcome"] == "stale"
+        doc = source.root / "docs" / "FIXTURE" / "TASK.md"
+        doc.write_text("changed bytes")
+        assert read()["state"] == "unavailable"
+        doc.unlink()
+        assert read()["last_successful_read"] is None
+
+
+def test_managed_verification_inventory(managed_sources):
+    source = managed_sources
+    cli, native = _native_unprojected_tasks(source)
+
+    with source.client() as client:
+        def read():
+            payload = client.get("/api/devui/overview").json()
+            assert [item["display_label"] for item in payload["now"]] == ["Fixture work"]
+            return _managed_source(payload, "verification-runs")
+
+        original = source.tasks.pop()
+        blank = _managed_source(client.get("/api/devui/overview").json(), "verification-runs")
+        assert blank["state"] == "empty" and blank["transport"]["run_count"] == 0
+        source.tasks.extend([original, cli])
+        empty = read()
+        assert empty["state"] == "empty" and empty["transport"]["run_count"] == 0
+        assert empty["transport"]["source_refs"]  # An ordinary receipt is present.
+        source.tasks.append(native)
+        inventory = read()
+        assert inventory["state"] == "fresh" and inventory["transport"]["run_count"] == 1
+        assert "terminal_receipt" not in json.dumps(inventory)
+        assert "Results assessed separately" in inventory["detail"]
+        native["payload"]["run"]["request"]["idempotency_key"] = "changed"
+        assert read()["state"] == "unavailable"
+        native["payload"]["run"]["request"]["idempotency_key"] = native["payload"]["run"]["idempotency_key"]
+        run = native["payload"]["run"]
+        for key, value in (("repository", "another/repo"), ("pr_number", True),
+                           ("run_id", "vrun-invalid"), ("request", {}), ("status", "unknown")):
+            saved, run[key] = run[key], value
+            invalid = read()
+            assert invalid["state"] == "unavailable" and "run_count" not in invalid["transport"]
+            run[key] = saved
+        native["payload"]["contract_version"] = "builderops_verification_run.v2"
+        assert read()["state"] == "unavailable"
+        source.tasks.pop()
+        source.mode = "receipt_missing"
+        assert read()["state"] == "unavailable"
+        for source.mode in ("epoch_changed", "unavailable", "changed"):
+            missing = _managed_source(client.get("/api/devui/overview").json(), "verification-runs")
+            assert missing["state"] == "unavailable" and "run_count" not in missing["transport"]
+
+
+def _installed_component(source, monkeypatch):
+    from app.builderops import devui_component_evidence as evidence
+
+    path = Path(source.environment["DEVUI_VM102_RECEIPT_DIR"]) / evidence.FILENAME
+    path.parent.mkdir(exist_ok=True)
+    identity = {"contract": evidence.CONTRACT, "deployed_at": "2020-01-01T10:00:00+00:00",
+                **{field: source.environment["DEVUI_" + field.upper()] for field in evidence.IDENTITY_FIELDS}}
+    path.write_text(json.dumps(identity))
+    path.chmod(0o640)
+    # Model the operator-owned file without requiring root in a browser test.
+    monkeypatch.setattr(evidence, "_operator_file", lambda info: os.path.samestat(info, path.lstat()))
+    return path, identity
+
+
+def test_managed_component_deployment_evidence(managed_sources, monkeypatch):
+    source = managed_sources
+    with source.client() as client:
+        def read():
+            payload = client.get("/api/devui/overview").json()
+            system = next(x for x in payload["trust_frame"]["provider_states"] if x["role"] == "vm102_evidence")
+            assert system["status"] != "available"
+            return _managed_source(payload, "deploy-receipts")
+
+        assert read()["state"] == "unavailable"
+        path, identity = _installed_component(source, monkeypatch)
+        deployed = read()
+        assert deployed["state"] == "fresh" and "2020-01-01" in deployed["detail"]
+        assert "a" * 12 in deployed["detail"] and "Component only" in deployed["detail"]
+        for change in ({"source_sha": "d" * 40}, {"image_digest": "sha256:" + "d" * 64},
+                       {"config_fingerprint": "sha256:" + "d" * 64}, {"baseline": "private-fixture"},
+                       {"deployed_at": "2999-01-01T00:00:00Z"}, {"deployed_at": "invalid"},
+                       {"contract": "devui_component_deployment.v1"}):
+            path.write_text(json.dumps({**identity, **change}))
+            refused = read()
+            assert refused["state"] == "unavailable" and "private-fixture" not in str(refused)
+        path.write_text(json.dumps(identity))
+        path.chmod(0o666)
+        assert read()["state"] == "unavailable"
+        path.unlink()
+        assert read()["state"] == "unavailable"

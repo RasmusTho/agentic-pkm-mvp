@@ -155,6 +155,25 @@ credentials. The existing source owners still decide whether the configured acce
 | VM102 deployment evidence | Existing read-only `/opt/builderops/receipts` mount and `read_vm102_receipt_provider`, validated through the owner producers and retained `devui-runtime-prerequisites.json` | The retained independently composed managed evidence transport. It rereads each request and withdraws missing, stale, malformed, partial-update or mismatched candidate evidence. |
 | CKM/Kvasir capability context | Existing local-only `CkmQueryService` and the separately owner-approved private snapshot transfer in #6194 | Managed Overview and Builder System Control may consume the fixed complete captured export under `ckm-single-operator-private-devui-v1`. The original local query policy remains intact; this admits no remote query or DB mount. Missing, stale or invalid publication stays a typed refusal and never an empty/complete source. |
 
+#### Managed DevUI source observations
+
+Overview and Builder System Control use the same read-only projection on each request.
+
+- `docs-frontmatter` shows the admitted image revision and the latest UTC modification time
+  among the document inputs actually read. The seven-day cutoff withdraws capability lanes.
+  A newer candidate must pass the same repository, revision, file-set and byte checks.
+  Opening the page does not renew the content watermark.
+- `verification-runs` counts native v1 verification tasks for the configured repository after
+  the bounded list and addressed versions agree inside one authority epoch. A complete zero
+  is empty. Failed, partial, contradictory or malformed observations withdraw the count.
+  Generic receipts retain their separate provenance. The inventory supplies neither a PR result
+  nor the receipt join required to evaluate delivery without verification. Issue work keeps
+  its own admission rules.
+- `deploy-receipts` compares the BOB-1 DevUI component publication with the running source,
+  image and configuration on each read. The row shows the recorded deployment time. Freshness
+  describes the identity comparison. VM102 health and qualification use their own evidence.
+  See [bounded DevUI promotion](INDEPENDENT_AUTHENTICATED_DEPLOYMENT.md#bounded-manual-devui-component-promotion).
+
 #### Private CKM publication and refresh
 
 On Demerzel, use the existing admitted local BuilderOps source and the reviewed checkout:

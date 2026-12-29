@@ -22,6 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.builderops.devui_component_evidence import (
+    CONTRACT as COMPONENT_CONTRACT, FILENAME as COMPONENT_FILENAME, IDENTITY_FIELDS, READER_GID,
+)
 from scripts.builderops.deployment_lock import _assert_held
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -76,7 +79,7 @@ def gh(arguments: list[str]) -> str:
     return run(prefix + ["gh", *arguments])
 
 
-def atomic(path: Path, value: object) -> None:
+def atomic(path: Path, value: object, *, reader_group: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
     fd, name = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
@@ -84,6 +87,9 @@ def atomic(path: Path, value: object) -> None:
             json.dump(value, stream, sort_keys=True, indent=2)
             stream.write("\n")
             stream.flush()
+            if reader_group is not None:
+                os.fchown(stream.fileno(), 0, reader_group)
+                os.fchmod(stream.fileno(), 0o640)
             os.fsync(stream.fileno())
         os.replace(name, path)
         parent = os.open(path.parent, os.O_RDONLY)
@@ -93,6 +99,20 @@ def atomic(path: Path, value: object) -> None:
             os.close(parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def invalidate_component() -> None:
+    """Persist withdrawal before a same-identity recreation or rollback can take effect."""
+    path = RECEIPTS / COMPONENT_FILENAME
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    parent = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
 
 
 def boundary() -> str:
@@ -383,6 +403,25 @@ def prepare(candidate_file: Path, authorization: str, *, source_authority_epoch:
     return result
 
 
+def publish_component(record: dict[str, Any]) -> None:
+    """Closed projection of the verified component, independent of the private journal."""
+    identity = {key: record[key] for key in IDENTITY_FIELDS}
+    if (record.get("outcome") != "deployed"
+            or record["runtime"].get("listener_alive") is not True
+            or record["browser"].get("source_sha") != identity["source_sha"]
+            or any(record["runtime"].get(key) != value for key, value in identity.items())
+            or not re.fullmatch(r"[a-f0-9]{40}", identity["source_sha"])
+            or any(not re.fullmatch(r"sha256:[a-f0-9]{64}", identity[key])
+                   for key in ("image_digest", "config_fingerprint"))):
+        raise Refusal("component_publication_identity_refused")
+    evidence = {"contract": COMPONENT_CONTRACT, "deployed_at": datetime.now(timezone.utc).isoformat(), **identity}
+    try:
+        atomic(RECEIPTS / COMPONENT_FILENAME, evidence, reader_group=READER_GID)
+    except OSError:
+        invalidate_component()
+        raise
+
+
 def apply(plan: dict[str, Any], candidate_file: Path, expected_digest: str) -> dict[str, Any]:
     body = {k: v for k, v in plan.items() if k != "plan_sha256"}
     if plan.get("contract") not in {V1, V2} or plan.get("plan_sha256") != expected_digest or digest(body) != expected_digest:
@@ -403,6 +442,9 @@ def apply(plan: dict[str, Any], candidate_file: Path, expected_digest: str) -> d
         raise Refusal("target_directory_refused")
     stage(directory, plan["target_compose"])
     environment = plan["target_environment"]
+    if (environment.get("DEVUI_SOURCE_SHA") != candidate["source_sha"]
+            or environment.get("DEVUI_IMAGE_DIGEST") != candidate["control_plane_image_digest"]):
+        raise Refusal("component_candidate_identity_mismatch")
     if validate_config(json.loads(compose(directory, environment, ["config", "--format", "json"])), environment) != environment["DEVUI_CONFIG_FINGERPRINT"]:
         raise Refusal("target_config_drift")
     baseline = plan["baseline"]
@@ -426,6 +468,7 @@ def apply(plan: dict[str, Any], candidate_file: Path, expected_digest: str) -> d
         # Image pull can take time. Recheck source admission immediately before the first effect.
         source_before = source_probe(baseline["environment"], epoch(environment["DEVUI_BUILDEROPS_AUTHORITY_EPOCH"]))
         record.update(operation="rebind_source_epoch", source_binding_before=source_before)
+    invalidate_component()
     atomic(attempt, record)
     try:
         compose(directory, environment, ["up", "-d", "--no-deps", "--force-recreate", "devui"])
@@ -459,6 +502,7 @@ def apply(plan: dict[str, Any], candidate_file: Path, expected_digest: str) -> d
     record["outcome"] = "deployed"
     atomic(attempt, record)
     atomic(RECEIPTS / "devui-component-latest.json", record)
+    publish_component(record)
     return record
 
 
@@ -481,6 +525,7 @@ def rollback(plan: dict[str, Any], expected_digest: str) -> dict[str, Any]:
     validate_config(json.loads(compose(Path(baseline["directory"]), baseline["environment"], ["config", "--format", "json"])), baseline["environment"], baseline=True)
     browser(baseline["environment"]["DEVUI_SOURCE_SHA"], preflight=True)
     record["outcome"] = "pending"
+    invalidate_component()
     atomic(attempt, record)
     try:
         compose(Path(baseline["directory"]), baseline["environment"], ["up", "-d", "--no-deps", "--force-recreate", "devui"])
