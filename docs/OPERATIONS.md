@@ -123,6 +123,10 @@ lock. A stop hook skips cleanup if it cannot prove the installation state safe.
 Do not clear an unresolved marker or repeat the operation. The
 [native source preflight and recovery rules](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery)
 describe the common file modes and the separate PROD qualification and approval gates.
+The internal PROD preflight compares the current pin with the last good deployment
+receipt and checks the retained writers and Compose inputs. An interrupted deployment
+requires its own recovery if the pin has advanced. Keep the candidate's base file and
+all three channel overlays clean. PROD installation and reconciliation RPCs remain closed.
 
 The repository also supports one new, single-use DEV/TEST BWS source-installation transaction through
 `app.ops.bws_installation_transaction`. Its direct `rpc dev|test` caller must come from the exact
