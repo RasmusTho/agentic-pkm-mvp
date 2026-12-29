@@ -9,7 +9,8 @@ date: 2026-12-30
 ## Status and authority
 
 Accepted by the owner on 2026-12-30 ([decision receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203287722),
-[family requirement](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203354894)).
+[family requirement](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203354894),
+[no-lockout requirement](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203376724)).
 
 The owner decided on 2026-12-29 that agents will use Glamdring SSO and that Yggdrasil should
 be harmonized with it. On 2026-12-30 the owner said they are very open to making the sign-in service
@@ -121,7 +122,25 @@ There are two controls. Disabling the account in SSO stops new tokens, so access
 minutes. Removing the agent from the surface's own list takes effect on the next request and works
 when SSO is down. Signature checks are local, so requests do not depend on a call to SSO.
 
-### 6. Outage and emergency access
+### 6. No lockout: outage and emergency access
+
+The family must never be locked out because something does not work. This is a hard condition for every
+surface that adopts SSO:
+
+- **There is always another way in.** From home, an adult can reach everything the family needs without
+  SSO and without the internet. The method is written down where an adult can find it when systems are
+  down, and does not depend on one person, phone or passkey.
+- **The home itself never depends on SSO.** Door locks, lights, heating and alarms work when SSO is down.
+  Glamdring owns this; Yggdrasil must not introduce such a dependency.
+- **Tested before use, and again regularly.** With SSO turned off, and then with the internet turned off,
+  an adult signs in through the other way and lets a child back in. The test is repeated at least every
+  six months and after a major SSO change. A failed test stops further rollout.
+- **Nothing old is removed first.** An existing sign-in is removed only after both SSO and the other way in
+  have been shown to work, and with the owner's go-ahead.
+- **An outage does not sign people out** of a session they already have on their own device, where the
+  service allows it.
+
+What this means in practice:
 
 - **SSO is down:** existing tokens work until they expire, using cached signing keys. After that, SSO
   agents are refused. An outage never widens access.
@@ -129,8 +148,7 @@ when SSO is down. Signature checks are local, so requests do not depend on a cal
   refused. It does not fall back to the API key or loopback trust in the same request.
 - **The owner is never locked out.** Loopback access, the API key and a BuilderOps manifest credential
   remain as emergency access. They are used by explicit choice, not automatically.
-- **Karakeep** keeps local password sign-in until an SSO outage has been rehearsed on TEST. One local
-  owner account always remains usable, so `DISABLE_PASSWORD_AUTH` stays off.
+- **Karakeep** keeps local sign-in as the other way in, so `DISABLE_PASSWORD_AUTH` stays off.
 - **Repairing SSO must not require SSO.** Yggdrasil's deployment and secret tools do not sign in
   through it.
 - A standby SSO instance helps only if it serves the same issuer and signing keys. Confirming this is a
