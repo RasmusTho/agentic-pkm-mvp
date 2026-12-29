@@ -155,6 +155,18 @@ def test_relative_runtime_env_self_reference_refused_before_mutation(host, selec
     host.effects.require_native_host_configuration(host.sha, host.digest, 'full')
 
 
+def test_runtime_env_self_reference_chain_must_name_existing_files(host, tmp_path):
+    # The owner inventory requires every named file and follows each selector.
+    host.runtime.write_text(f'WATCHER_RUNTIME_ENV_FILE={tmp_path / "moved" / "runtime.env"}\n')
+    assert_refused_before_journal(host, 'watcher_runtime_env_invalid')
+    second = tmp_path / 'second.env'
+    second.write_text('WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n')
+    host.runtime.write_text(f'WATCHER_RUNTIME_ENV_FILE={second}\n')
+    assert_refused_before_journal(host, 'watcher_runtime_env_invalid')
+    second.write_text(f'WATCHER_RUNTIME_ENV_FILE={host.runtime}\n')
+    host.effects.require_native_host_configuration(host.sha, host.digest, 'full')
+
+
 # Records every absolute import statement executed by repository code while
 # pytest collects the companion smoke and sets up its fixtures (autouse
 # fixtures import app modules only at setup), mirroring the deploy-runtime run.

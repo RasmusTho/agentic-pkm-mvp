@@ -158,11 +158,13 @@ if [ "${NO_VAULT_MODE:-0}" -eq 1 ]; then
   # independent of its caller shell.
   no_vault_llm_provider="${LLM_PROVIDER:-mock}"
   watcher_runtime_env_file="$runtime_env_path"
+  # Native deploy tooling reads this file outside its checkout, so the
+  # self-reference is always absolute (#7069).
   case "$watcher_runtime_env_file" in
     /*) ;;
-    ./*) ;;
-    *) watcher_runtime_env_file="./$watcher_runtime_env_file" ;;
+    *) watcher_runtime_env_file="$ROOT/${watcher_runtime_env_file#./}" ;;
   esac
+  printf '%s' "$watcher_runtime_env_file" | python3 scripts/lib/runtime_env_writer.py validate-stdin || exit $?
   cat > "$runtime_env_output_path" <<ENV
 WATCHER_RUNTIME_ENV_FILE=$watcher_runtime_env_file
 LOCAL_UID=${LOCAL_UID:-$(id -u)}
@@ -214,11 +216,13 @@ if [ -z "${VAULT_ROOT:-}" ]; then
 fi
 
 watcher_runtime_env_file="$runtime_env_path"
+# Native deploy tooling reads this file outside its checkout, so the
+# self-reference is always absolute (#7069).
 case "$watcher_runtime_env_file" in
   /*) ;;
-  ./*) ;;
-  *) watcher_runtime_env_file="./$watcher_runtime_env_file" ;;
+  *) watcher_runtime_env_file="$ROOT/${watcher_runtime_env_file#./}" ;;
 esac
+printf '%s' "$watcher_runtime_env_file" | python3 scripts/lib/runtime_env_writer.py validate-stdin || exit $?
 
 local_uid="${LOCAL_UID:-$(id -u)}"
 local_gid="${LOCAL_GID:-$(id -g)}"

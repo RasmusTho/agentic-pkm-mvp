@@ -1733,3 +1733,17 @@ def test_export_validates_selected_ollama_model_default(tmp_path: Path) -> None:
     lines = target.read_text(encoding="utf-8").splitlines()
     assert "OLLAMA_MODEL=explicit-model" in lines and "LLM_MODEL=explicit-model" in lines
     assert not any(line.startswith("UNEXPECTED_FIELD=") for line in lines)
+
+
+def test_export_runtime_env_writes_absolute_self_reference_for_relative_path(tmp_path: Path) -> None:
+    # #7069: native deploy tooling reads the runtime env outside its checkout,
+    # so a relative RUNTIME_ENV_PATH must still produce an absolute selector.
+    repo_root, _, env = _runtime_env_base(tmp_path)
+    relative = Path("tmp") / f"pytest-7069-{os.getpid()}-{tmp_path.name}" / "runtime.env"
+    env["RUNTIME_ENV_PATH"] = f"./{relative}"
+    try:
+        subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=str(repo_root), env=env)
+        text = (repo_root / relative).read_text(encoding="utf-8")
+    finally:
+        shutil.rmtree(repo_root / relative.parent, ignore_errors=True)
+    assert f"WATCHER_RUNTIME_ENV_FILE={repo_root / relative}\n" in text

@@ -118,7 +118,9 @@ credential-free `DATABASE_URL` and `DB_DSN`; the database password remains in th
 separate BWS file-credential path. If the runtime file sets its own
 `WATCHER_RUNTIME_ENV_FILE`, write an absolute path without variables. PROD admission
 refuses a relative value (`watcher_runtime_env_invalid`), because the owner inventory
-would resolve it against the tooling root, not the checkout it was written for. Remove password-bearing connection strings and
+would resolve it against the tooling root, not the checkout it was written for. Every
+file in that chain must exist. `scripts/export_runtime_env.sh` writes the absolute path
+even for a relative `RUNTIME_ENV_PATH`. Remove password-bearing connection strings and
 libpq credential overrides from both the runtime file and channel pin.
 
 For PROD, configure `INSTANCE_OWNERSHIP_HOST_STATE_DIR` in the channel service's
