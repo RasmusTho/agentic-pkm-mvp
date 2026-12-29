@@ -1313,6 +1313,15 @@ remote continuation/transport, recovery control action, live Start or human acce
 See [FCA-ID-HOST-CANDIDATE](BUILDER_FACTORY_ACCEPTANCE/README.md#fca-id-host-candidate--protected-candidate-and-continuation-contract).
 Repository-only proof does not update the live-runtime verification date or close parent #5399.
 
+### DevUI source checks on BOB-1
+
+Use **Builder System Control → Assurance** to inspect the image document timestamp,
+repository verification inventory and installed DevUI identity. An empty inventory is a successful
+read with zero native runs. Check [managed source observations](BUILDEROPS_CONTROL_PLANE/README.md#managed-devui-source-observations)
+for the scope of each claim. If the component row is unavailable after promotion, compare the
+operator readback and listener version through the [component procedure](BUILDEROPS_CONTROL_PLANE/INDEPENDENT_AUTHENTICATED_DEPLOYMENT.md#bounded-manual-devui-component-promotion)
+before another operation. Keep private attempts and rollback material under operator control.
+
 ### DevUI GitHub token rotation on BOB-1
 
 Use `scripts/secrets devui rotate` from an up-to-date checkout on Demerzel to
