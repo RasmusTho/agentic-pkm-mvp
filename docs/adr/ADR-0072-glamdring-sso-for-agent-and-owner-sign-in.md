@@ -30,16 +30,12 @@ maintained outside this repository. Today it is reachable only on the private ne
 SSO is partly in use, and this decision builds on it. According to Glamdring's configuration and work log,
 read on 2026-12-30:
 
-- Family members have personal accounts, with separate groups for adults and children. They sign in with a
-  passkey or a password they chose. One family member has no device of their own and uses a password on a
-  borrowed one.
-- Home automation, the audiobook library, a shared family start page and the infrastructure
-  administration already use SSO. Local sign-in is kept beside it in each.
-- One address works at home without the private-network client, and remotely with it. Issuer and
-  passkeys are bound to that address.
-- A standby instance uses a replicated copy of the same accounts and signing keys. Automatic failover
-  and return were tested when the sign-in application stopped. If the whole primary host is lost,
-  switching the database and address is still manual.
+- People have personal accounts and groups, and sign in with a passkey or a password they chose.
+- Several home services already use SSO, with a shared start page. Local sign-in is kept beside it.
+- One address is used everywhere. Issuer and passkeys are bound to it.
+- A standby instance shares the accounts and signing keys.
+
+Operating details and remaining limits are kept in the Glamdring project, not in this public repository.
 
 Agents, Yggdrasil's own surfaces and internet access are not connected yet.
 
@@ -138,7 +134,7 @@ without help.
   audience, expiry and signature, and identifies the agent by issuer and stable subject, never by
   display name or e-mail address.
 - Token times are checked with at most 60 seconds of tolerance. Hosts must have working time
-  synchronization; earlier drift on the infrastructure has already disturbed sign-in.
+  synchronization.
 - An unknown but correctly signed identity is refused. The surface keeps the list of admitted agents.
 
 ### 5. Revocation
@@ -176,9 +172,8 @@ What this means in practice:
 - **Karakeep** keeps local sign-in as the other way in, so `DISABLE_PASSWORD_AUTH` stays off.
 - **Repairing SSO must not require SSO.** Yggdrasil's deployment and secret tools do not sign in
   through it.
-- **The existing standby covers a stopped sign-in application.** Losing the whole primary host still
-  needs a manual switch. Until that is automatic or rehearsed, Yggdrasil treats it as an SSO outage and
-  relies on the other way in.
+- **A standby does not replace the other way in.** Yggdrasil treats any loss of sign-in as an SSO outage,
+  whatever failover the service has. Failover limits are tracked in the Glamdring project.
 
 ### 7. Remote MCP and ADR-0070
 
