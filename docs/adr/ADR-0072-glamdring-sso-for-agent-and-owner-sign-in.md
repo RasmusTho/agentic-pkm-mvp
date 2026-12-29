@@ -1,7 +1,7 @@
 ---
 status: Proposed
 owner: Architecture / CES
-date: 2026-12-29
+date: 2026-12-30
 ---
 
 # ADR-0072: Glamdring SSO identifies agents and the owner; Yggdrasil keeps deciding what they may do
@@ -9,14 +9,15 @@ date: 2026-12-29
 ## Status and authority
 
 Proposed. The owner decided on 2026-12-29 that agents will use Glamdring SSO and that Yggdrasil should
-be harmonized with it. Which surfaces adopt it, and how, is the proposal below and needs the owner's
-acceptance. Acceptance authorizes source work (#7080, #7081) only. It does not authorize a live
+be harmonized with it. On 2026-12-30 the owner said they are very open to making the sign-in service
+reachable from the internet, to simplify access and replace today's weak password handling. Which
+surfaces adopt SSO, and how, is the proposal below and needs the owner's acceptance. Acceptance authorizes source work (#7080, #7081) only. It does not authorize a live
 client registration, a credential, a deployment, or public exposure of any service.
 
 ## Context
 
-Glamdring is the owner's property and IT management system. Its sign-in service runs authentik,
-privately, and is maintained outside this repository.
+Glamdring is the owner's property and IT management system. Its sign-in service runs authentik and is
+maintained outside this repository. Today it is reachable only on the private network.
 
 Yggdrasil surfaces identify callers in different ways today:
 
@@ -46,6 +47,11 @@ Checked on 2026-12-29 against the documentation and the 2026.11.1 source:
    does not notice a revocation until the token expires.
 5. "Agent accounts" are an Enterprise feature aimed at authentik's own API. Ordinary service
    accounts are enough here.
+6. Signing in with a password alone is possible until multi-factor sign-in is made mandatory. App
+   passwords and API tokens bypass multi-factor sign-in.
+
+Anthropic's connector documentation says Claude can use an authorization server on another host than the
+MCP server, with OpenID Connect discovery, if that host is reachable from Anthropic's network.
 
 Bitwarden's machine-account documentation describes access tokens only. We found no documented way to
 sign in to Secrets Manager with an external OIDC token.
@@ -65,7 +71,7 @@ Yggdrasil owns. Groups and roles in SSO never grant vault, write, merge or appro
 | Product API, agent callers | **Adopt first** (#7080) | It has no per-agent identity today. SSO fills F2 without building another key system. |
 | Karakeep, owner sign-in | **Adopt** (through #7081) | Supported by configuration in the pinned version. The same sign-in works on all three instances. |
 | BuilderOps control plane | **Adopt after the Product API is proven** (through #7081) | It already has per-agent credentials, so the gain is one place to manage and revoke them. |
-| Remote MCP | **Keep ADR-0070** | See section 6. |
+| Remote MCP | **Adopt after a proven test** (through #7081) | It can replace the OAuth server we maintain ourselves. ADR-0070 applies until then; see section 6. |
 | Companion UI and other local owner interfaces | **Keep** | Loopback and private-network access work without a second dependency. |
 | Bitwarden access | **Keep machine accounts** | No documented OIDC sign-in. SSO does not control which agent can read secrets. |
 | Model-access certificates, PostgreSQL, encryption keys | **Out of scope** | They are not user or agent sign-in. |
@@ -109,24 +115,51 @@ when SSO is down. Signature checks are local, so requests do not depend on a cal
 
 ### 6. Remote MCP and ADR-0070
 
-This record **does not supersede** ADR-0070, including its identity section. That record rejected an
-external provider partly because it would add a dependency for one owner. The owner now runs one, so
-that argument is weaker, but two others remain:
+The target is that Glamdring SSO becomes the authorization server for the Claude connector and the
+embedded server is retired. **ADR-0070 stays in force until the switch is proven.** When it is, this
+record supersedes only the parts of ADR-0070 section 3 on the co-located authorization server and the
+owner's login step. The runtime grant, the separate ingress, the tool allowlist, vault binding,
+logging and exposure gates are unchanged. Revoking the runtime grant on the host remains the
+authoritative stop.
 
-- Claude calls the token endpoint from Anthropic's cloud. Using Glamdring SSO as the authorization
-  server would require exposing the private sign-in service to the internet.
-- ADR-0070 requires tokens whose audience is the MCP server's canonical URL, and refusal of a request
-  for any other resource. authentik does not bind a token to the requested resource. A fixed audience
-  set by claim mapping might satisfy the first part, but not the second, and is untested.
+One rule changes. ADR-0070 requires the MCP server's URL as token audience and refusal of any other
+`resource`. authentik does not bind tokens to the requested resource. Instead, the connector gets its own
+provider, used for nothing else, in each channel, and the MCP server accepts only that audience. A
+token for any other service is then refused, which is the protection the rule exists for.
 
-The owner's approval step already works without a password, so moving only that step to SSO would add a
-dependency for little gain. Reopen this if authentik supports resource-bound audiences, or if more
-than one person needs access.
+A DEV test with the owner's real Claude connector must show all of the following before the switch:
 
-### 7. Rollout and rollback
+- Discovery, sign-in, token exchange and refresh complete.
+- Tokens from another provider, another channel or an ordinary agent are refused.
+- Revoking the runtime grant stops the next request.
+- authentik accepts the `resource` parameter Claude sends without failing.
+
+If the test fails, the embedded server stays and nothing is lost.
+
+### 7. Reaching the sign-in service from the internet
+
+Exposing the service adds attack surface. The security gain comes from passkeys and from having one
+place to block access, not from the exposure itself. The service therefore opens only when these
+conditions, owned and verified by the Glamdring project, are met:
+
+- **Passkeys are required for people**, with user verification. A password alone never signs anyone in,
+  and an account without a passkey is refused rather than offered enrolment on the public address.
+- **Only sign-in is public:** the login pages, discovery, keys and OAuth endpoints. The administration
+  interface and management API stay on the private network.
+- **No back doors for people:** personal accounts have no app passwords, and recovery is not possible with
+  an e-mail link alone. At least two passkeys and an offline recovery method exist.
+- **Agents** use long, generated credentials with an expiry date, limited to the services they need.
+- Failed sign-ins are rate-limited and raise an alert, and security updates are installed promptly.
+- Administrators' sign-in is tested both from outside and with the service's public address turned off.
+
+Only the sign-in service becomes public. This decision does not expose the Product API, Karakeep,
+BuilderOps or any other Yggdrasil surface. Agents and services on the private network can keep using it
+if the public address is down, provided the issuer address resolves there too.
+
+### 8. Rollout and rollback
 
 Each surface has its own setting, off by default; without it, behaviour is unchanged. Order: Product
-API on DEV, then TEST; Karakeep; BuilderOps. PROD needs the owner's go-ahead for each surface.
+API on DEV, then TEST; Karakeep; BuilderOps. The remote MCP test can start as soon as section 7 is met. PROD needs the owner's go-ahead for each surface.
 Rollback is turning the setting off. The existing sign-in method stays in place, so no data is
 migrated or lost. Removing an old method is a separate later decision.
 
@@ -137,7 +170,8 @@ Hostnames, issuer addresses and client secrets are host configuration and stay o
 | Alternative | Why not |
 | --- | --- |
 | Per-agent API keys in Yggdrasil | Simplest for F2 alone, with no external dependency. It adds another set of keys to manage, against the owner's direction to use one SSO. It is the fallback if SSO proves unreliable. |
-| SSO on every surface | Exposes the private sign-in service for remote MCP and makes local use depend on it. |
+| Keep the sign-in service private | Smaller attack surface, but Claude cannot use it, so the embedded OAuth server must stay. This remains the fallback. |
+| SSO on every surface | Makes local owner access and repair depend on it. |
 | Check every token with SSO on each request | Revocation is immediate, but every request then depends on SSO. Short tokens plus a local list give most of the benefit. |
 | Authority from SSO groups | Moves write and approval decisions outside Yggdrasil's governance. |
 | No SSO | Keeps separate sign-ins and leaves agents on the Product API indistinguishable. |
@@ -149,8 +183,9 @@ Hostnames, issuer addresses and client secrets are host configuration and stay o
   on the private network until enforcement is added to them. #7080 must list the routes it covers.
 - An agent on the same host can still use loopback trust by not sending a token. Ending that is a
   separate decision.
-- Yggdrasil gains a dependency on a service in another project. It is limited to agent access and one
-  optional sign-in button.
+- Yggdrasil gains a dependency on a service in another project: for agent access, Karakeep sign-in and,
+  after the test, the remote connector.
+- If the remote MCP test passes, the embedded OAuth server can be removed from this repository.
 - On acceptance, `docs/SECURITY.md`, `docs/SECURITY_TRUST_BOUNDARIES.md` and the client contract are
   updated by the task that delivers each surface.
 
@@ -162,6 +197,8 @@ Hostnames, issuer addresses and client secrets are host configuration and stay o
 - [authentik: machine-to-machine authentication](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/machine_to_machine/),
   [token exchange](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/token_exchange/),
   [service accounts](https://docs.goauthentik.io/users-sources/user/account-types/service-accounts/)
+- [authentik: hardening](https://docs.goauthentik.io/security/security-hardening/),
+  [Claude connector authentication](https://claude.com/docs/connectors/building/authentication)
 - [MCP authorization specification, 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 - [Bitwarden access tokens](https://bitwarden.com/help/access-tokens/)
 - [Karakeep environment variables](https://docs.karakeep.app/configuration/environment-variables)
