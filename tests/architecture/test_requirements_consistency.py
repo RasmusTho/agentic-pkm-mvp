@@ -182,7 +182,7 @@ def test_pyproject_and_requirements_are_consistent() -> None:
     assert "mcp" not in pyproject
     assert "mcp" in sidecar_pyproject
     assert "mimer-mcp" in sidecar_pyproject
-    assert str(sidecar["mcp"].requirement.specifier) == "==1.29.1"
+    assert str(sidecar["mcp"].requirement.specifier) == "==1.30.0"
     assert str(sidecar["httpx"].requirement.specifier) == "==0.27.2"
     assert "mcp" not in runtime
 
