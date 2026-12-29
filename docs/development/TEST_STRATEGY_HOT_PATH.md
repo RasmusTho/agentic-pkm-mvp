@@ -624,44 +624,36 @@ effort improved before adopting further changes.
   runner temporary directory and are uploaded even when a later shard fails or the test step is
   cancelled. The aggregate log remains available on normally completed runs. This removes known
   duplicate execution; it does not promise a particular wall-clock speedup or suppress failures.
-- The nightly full suite reuses that non-overlapping process pattern with four parallel pytest
-  processes and the same serial `tests/ops` / `test_vault_multiwriter.py` boundary. It preserves
-  every selected test while discovering `tests/deploy` at file granularity; other top-level
-  groups keep their existing discovery. The measured longest deploy file,
-  `test_deploy_channel_script.py`, is queued first, with the remaining discovered paths sorted.
-  Fully deselected files remain in the finite inventory and require their empty JUnit result.
-  The selection remains
-  `not pg and not alpha_llm and not eval`, including E2E and the other marker classes omitted on
-  the PR path. The qualified real-eval lane remains opt-in; the ten deterministic SV/EN checks
-  stay in this nightly selection. Every invocation retains the canonical temporary namespace,
-  plugin autoload and importlib collection; each has the existing 120-second thread watchdog, verbose node IDs,
-  short tracebacks, unbuffered output and the slowest 30 durations. The batch ceiling is 50 minutes
-  with a 60-minute job ceiling for installation, later checks and uploads. The triggering #6063
-  run exhausted the former 20-minute step after partial execution. Later, #6090's
-  [Python 3.12 job](https://github.com/RasmusTho/agentic-pkm-mvp/actions/runs/38638069945/job/116106250882)
-  completed all 132 shards and 20,208 reported cases at 35 minutes 6 seconds but timed out at the
-  35-minute ceiling. A [later run](https://github.com/RasmusTho/agentic-pkm-mvp/actions/runs/38649149411)
-  exhausted the 40-minute limit on both versions after their deploy groups took 31m31s and
-  32m46s, leaving the serial phase incomplete. After file grouping,
-  [run 38658078391](https://github.com/RasmusTho/agentic-pkm-mvp/actions/runs/38658078391)
-  completed all 155 shards and 20,343 reported cases on both versions with zero failures, but
-  Python 3.12 still timed out at 40m06s; Python 3.13 completed at 39m34s. The measured envelope
-  allows 20% beyond the slower complete run plus one minute, with separate setup and upload
-  reserves. Prior failed proof and timeout accounting remain unwaived. Neither grouping nor
-  a larger ceiling establishes acceptance: complete current-head inventories, failure-free
-  required targets, no timeout, and successful later checks still qualify the producer.
-- Nightly shard inventory, raw exit statuses, per-shard logs and JUnit results live under
-  `$RUNNER_TEMP/pytest-nightly-shards` and are uploaded with the aggregate log by an `always()`
-  step. A completed phase requires each expected shard exactly once and a JUnit testcase count
-  consistent with its declared result count. A fully deselected shard may report pytest exit 5,
-  but an empty whole selection, missing/duplicate status, terminated process, missing result or
-  failed test makes the producer fail. After a completed launcher wait, ordinary parallel failures
-  remain recorded while the serial boundary still runs; validation then reports both phases and
-  retains the failing result. An incomplete launcher stops before that boundary because child
-  process exit cannot be established. Partial logs survive those failures and step cancellation.
-  The executable nightly workflow fixtures in `tests/ops/test_ci_workflow.py` prove inventory,
-  failure accounting and the serial boundary with finite synthetic populations; those producer
-  proofs do not claim that unexecuted Product tests passed or replace current-head CI.
+- The nightly full suite (`integration-nightly.yaml :: full-suite`, Python 3.12) runs in four
+  parallel jobs (#7098). `shard_group` in the workflow assigns every discovered shard to exactly
+  one group: `builder` (listed Builder System directories), `deploy` (`tests/deploy` by file),
+  `host-sensitive`, and `product`, which also receives every unlisted path. A new test directory
+  therefore cannot fall outside the suite.
+  - `host-sensitive` holds `tests/ops`, `test_vault_multiwriter.py` and
+    `test_deploy_channel_compose_stdin.py`. They inspect host-wide process state or exact
+    descriptor counts, so they run one process at a time on their own runner. The other groups
+    run at most four pytest processes.
+  - `test_deploy_channel_script.py` runs as the exact collected-node units of
+    `scripts/plan_full_suite_node_shards.py`, which also verifies one result for each node.
+  - The selection remains `not pg and not alpha_llm and not eval`, including E2E and the other
+    marker classes omitted on the PR path. Dependencies match the PR unit-test lane. Each
+    process keeps the 120-second thread watchdog.
+  - Each job has a 50-minute step limit and a 60-minute job limit. When a group approaches the
+    limit, move shards between groups; do not only raise the limit. The former single 3.12 job
+    reached the limit in every run from 2026-10-15 to 2026-12-29, which hid real failures.
+  - The experimental Python 3.13 job is removed. No image or channel uses 3.13, and the pinned
+    `faster-whisper` dependency PyAV no longer builds there.
+- Nightly discovery, group shards, raw exit statuses, per-shard logs and JUnit results are uploaded
+  per group by an `always()` step. Every expected shard needs exactly one status and a JUnit
+  testcase count consistent with its declared result count. A fully deselected shard may report
+  pytest exit 5; an empty group, a missing or duplicate status, a terminated process, a missing
+  result or a failed test makes the job red. The fixtures in `tests/ops/test_ci_workflow.py` prove
+  this accounting with synthetic populations; they do not replace a real run.
+- Nightly alert: when any job of a run on `main` is not green, the `alert` job opens one rolling
+  `type:bug` + `prio:high` + `agent:ready` Issue titled "bug: integration-nightly is red on main",
+  or comments on the open one. The next green nightly closes it. It uses the renderer and pattern
+  described under `Post-merge heavy tests`, with its own title so that neither workflow closes the
+  other's alert.
 - A docs-only PR may include a changed `tests/e2e/**` scenario as its executable acceptance companion. That E2E path is scope-neutral for selection and remains deferred; the docs lane still runs its non-E2E contract targets and must not fall through to the unowned/full-suite refusal.
 - The startup-redesign contract owner selects both its static contract suites and the exact docs-index Verify target `tests/architecture/test_docs_index.py::test_all_docs_are_listed_in_docs_index`. Its selector regression must include the mixed shape of startup docs, `docs/DOCS_INDEX.md`, the selector, and governance tests so a docs-index proof cannot disappear behind a green scoped run.
 - A source-only change to `scripts/dev_delivery_liveness.py` explicitly selects

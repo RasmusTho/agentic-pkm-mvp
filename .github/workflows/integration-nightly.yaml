@@ -63,19 +63,15 @@ jobs:
     runs-on: ubuntu-latest
     # Reserve setup and upload time around the measured full-suite envelope.
     timeout-minutes: 60
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python-version: "3.12"
-            experimental: false
-          - python-version: "3.13"
-            experimental: true
+        # shard_group below assigns every discovered shard to exactly one group;
+        # an unlisted directory falls through to product.
+        group: [product, builder, deploy, host-sensitive]
     env:
       PYTHONPATH: ${{ github.workspace }}
-      # Keep nested Make/bootstrap producers on the matrix interpreter.  The
-      # Makefile otherwise prefers a host-installed python3.12 on 3.13 runs.
+      # Keep nested Make/bootstrap producers on the interpreter set up below.
       PYTHON: python
       STORE_BACKEND: memory
       LLM_PROVIDER: mock
@@ -99,29 +95,14 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-
-      # Python 3.13 currently builds the `av` dependency from source. Keep the
-      # runner libraries explicit so the nightly suite reaches pytest instead
-      # of failing during dependency installation.
-      - name: Install media build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config \
-            libavcodec-dev \
-            libavdevice-dev \
-            libavfilter-dev \
-            libavformat-dev \
-            libavutil-dev \
-            libswresample-dev \
-            libswscale-dev
+          python-version: "3.12"
 
       - name: Install Python deps
         run: |
+          # Same test dependencies as the PR unit-test lane.
           python -m pip install -U pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          if [ -f pyproject.toml ]; then pip install -e ".[dev]"; fi
+          pip install -r requirements.txt
+          pip install -r dev-requirements.txt
 
       - name: Install standalone sidecar test dependencies
         run: |
@@ -132,15 +113,14 @@ jobs:
         run: mkdir -p tmp
 
       - name: Full test suite (memory, not pg)
-        # Complete current-source runs take about 40 minutes; retain finite
-        # headroom for runner variability without relaxing the test watchdog.
-        # Timeout or incomplete results remain failed full-suite evidence.
+        # Rebalance the groups when one approaches this limit. A timeout or an
+        # incomplete result remains failed full-suite evidence.
         timeout-minutes: 50
-        continue-on-error: ${{ matrix.experimental }}
         shell: bash
         env:
           PYTEST_ADDOPTS: "--timeout=120 --timeout-method=thread"
           PYTHONUNBUFFERED: "1"
+          SUITE_GROUP: ${{ matrix.group }}
         run: |
           set -euo pipefail
           marker='not pg and not alpha_llm and not eval'
@@ -148,15 +128,30 @@ jobs:
           # its original marker selection. Partial logs outlive a cancelled step.
           shard_root="$RUNNER_TEMP/pytest-nightly-shards"
           log_dir="$shard_root/logs"
+          inventory="$shard_root/inventory"
           shard_list="$shard_root/shards"
           status_file="$shard_root/status"
           mkdir -p "$log_dir"
           : > "$status_file"
           : > tmp/nightly-pytest.log
+          deploy_module=tests/deploy/test_deploy_channel_script.py
+          node_dir="$shard_root/deploy-node-units"
+          shard_group() {
+            case "$1" in
+              # These inspect host-wide process state or exact descriptor
+              # counts, so they need a runner without parallel pytest processes.
+              tests/ops|tests/invariants/test_vault_multiwriter.py|tests/deploy/test_deploy_channel_compose_stdin.py)
+                echo host-sensitive ;;
+              tests/deploy/*) echo deploy ;;
+              tests/builderops|tests/conftest_guards|tests/dispatcher|tests/governance|tests/release_channels|tests/scripts)
+                echo builder ;;
+              *) echo product ;;
+            esac
+          }
           find tests -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print |
             while IFS= read -r path; do
               case "$path" in
-                tests/deploy/*) printf '%s\n' "$path" ;;
+                tests/deploy/*|tests/invariants/test_vault_multiwriter.py) printf '%s\n' "$path" ;;
                 tests/*/*)
                   relative="${path#tests/}"
                   printf 'tests/%s\n' "${relative%%/*}"
@@ -164,47 +159,52 @@ jobs:
                 tests/*) printf '%s\n' "$path" ;;
               esac
             done |
-            LC_ALL=C sort -u |
-            while IFS= read -r shard; do
-              [[ "$shard" == tests/ops ]] || printf '%s\n' "$shard"
-            done |
-            # This measured long-running file starts with the first workers.
-            # It remains in the same discovered inventory as every other file.
-            awk '
-              $0 == "tests/deploy/test_deploy_channel_script.py" { first = $0; next }
-              { remaining[++count] = $0 }
-              END {
-                if (first != "") print first
-                for (i = 1; i <= count; i++) print remaining[i]
-              }
-            ' > "$shard_list"
+            LC_ALL=C sort -u > "$inventory"
+          while IFS= read -r shard; do
+            if [[ "$(shard_group "$shard")" == "$SUITE_GROUP" ]]; then printf '%s\n' "$shard"; fi
+          done < "$inventory" > "$shard_list"
           if [[ ! -s "$shard_list" ]]; then
-            echo "No collectible nightly process shards discovered" >&2
+            echo "No collectible nightly process shards discovered for group $SUITE_GROUP" >&2
             exit 1
           fi
+          echo "Nightly group $SUITE_GROUP: $(wc -l < "$shard_list") of $(wc -l < "$inventory") discovered shards"
+
+          # One process cannot finish the longest deploy module inside the
+          # limit. Reuse the PR lane's exact collected-node units for it.
+          if grep -Fxq "$deploy_module" "$shard_list"; then
+            python -m pytest --collect-only -q -m "$marker" "$deploy_module" > "$shard_root/deploy-collection.log" ||
+              { cat "$shard_root/deploy-collection.log" >&2; exit 1; }
+            python scripts/plan_full_suite_node_shards.py \
+              --collected-output "$shard_root/deploy-collection.log" \
+              --target "$deploy_module" --output-dir "$node_dir"
+          fi
+          # Start the measured long shards with the first workers.
+          {
+            if [[ -d "$node_dir" ]]; then cat "$node_dir/work-items"; fi
+            grep -Fx -e tests/operations -e tests/scripts "$shard_list" || true
+            grep -Fxv -e "$deploy_module" -e tests/operations -e tests/scripts "$shard_list" || true
+          } > "$shard_root/work-items"
 
           # Require one completed status and consistent JUnit result per shard.
           # Exit 5 is valid only for a fully deselected shard; an empty whole
           # selection, missing/duplicate status, or missing result fails closed.
           validate_shards() {
-            python - "$shard_root" "$1" "$2" <<'PY'
+            python - "$shard_root" "$1" <<'PY'
           from pathlib import Path
           import re
           import sys
           import xml.etree.ElementTree as ET
 
           root = Path(sys.argv[1])
-          phase = sys.argv[2]
-          expected = (root / "shards").read_text().splitlines()
-          if phase == "complete":
-              expected.append("host-sensitive")
+          launcher = int(sys.argv[2])
+          expected = (root / "work-items").read_text().splitlines()
           logs = {shard: root / "logs" / (shard.replace("/", "_") + ".log") for shard in expected}
           aggregate = "".join(path.read_text() for path in logs.values() if path.exists())
           Path("tmp/nightly-pytest.log").write_text(aggregate)
           rows = [line.split(" ", 1) for line in (root / "status").read_text().splitlines()]
-          if (int(sys.argv[3]) != 0 or any(len(row) != 2 for row in rows)
+          if (launcher != 0 or any(len(row) != 2 for row in rows)
                   or len(rows) != len(expected) or {row[1] for row in rows} != set(expected)):
-              raise SystemExit(f"Nightly process runner incomplete: expected={len(expected)} actual={len(rows)} launcher={sys.argv[3]}")
+              raise SystemExit(f"Nightly process runner incomplete: expected={len(expected)} actual={len(rows)} launcher={launcher}")
           failed = False
           selected = 0
           for raw_rc, shard in rows:
@@ -230,26 +230,33 @@ jobs:
                   if log.exists():
                       print(log.read_text(), file=sys.stderr)
                   failed = True
-          if phase == "complete" and selected == 0:
+          if selected == 0:
               print("Nightly selection executed no test results", file=sys.stderr)
               failed = True
-          print(f"Nightly {phase}: shards={len(rows)} reported_tests={selected}")
+          print(f"Nightly complete: shards={len(rows)} reported_tests={selected}")
           raise SystemExit(1 if failed else 0)
           PY
           }
 
-          export marker log_dir status_file
+          workers=4
+          if [[ "$SUITE_GROUP" == host-sensitive ]]; then workers=1; fi
+          export marker log_dir status_file node_dir
           set +e
-          while IFS= read -r shard; do printf '%s\0' "$shard"; done < "$shard_list" |
-            xargs -0 -r -n 1 -P 4 bash -c '
+          while IFS= read -r shard; do printf '%s\0' "$shard"; done < "$shard_root/work-items" |
+            xargs -0 -r -n 1 -P "$workers" bash -c '
               shard="$1"
               safe="${shard//\//_}"
+              target="$shard"
+              if [[ "$shard" == deploy-node-unit-* ]]; then target="@$node_dir/$shard.targets"; fi
+              ignore=()
+              if [[ "$shard" == tests/invariants ]]; then
+                ignore=(--ignore=tests/invariants/test_vault_multiwriter.py)
+              fi
               started=$SECONDS
               echo "SHARD START: $shard"
-              python -u -m pytest -v -m "$marker" "$shard" \
+              python -u -m pytest -v -m "$marker" "$target" \
                 --import-mode=importlib --durations=30 --tb=short \
-                --junitxml="$log_dir/$safe.xml" \
-                --ignore=tests/invariants/test_vault_multiwriter.py > "$log_dir/$safe.log" 2>&1
+                --junitxml="$log_dir/$safe.xml" "${ignore[@]}" > "$log_dir/$safe.log" 2>&1
               rc=$?
               echo "SHARD FINISHED ($rc): $shard in $((SECONDS - started))s"
               printf "%s %s\n" "$rc" "$shard" >> "$status_file"
@@ -257,45 +264,14 @@ jobs:
             ' _
           xargs_status=$?
           set -e
-          if (( xargs_status != 0 )); then
-            # An interrupted launcher cannot prove that its pytest children
-            # exited. Retain incomplete evidence without starting the serial lane.
-            validate_shards parallel "$xargs_status"
-            exit 1
+          validate_shards "$xargs_status"
+          if [[ -d "$node_dir" ]]; then
+            python scripts/plan_full_suite_node_shards.py \
+              --verify-coverage "$node_dir/coverage.json" --logs-dir "$log_dir"
           fi
 
-          # xargs has waited for every parallel process. Only now run tests
-          # that inspect host/process-global state or exact descriptor counts.
-          # Ordinary parallel failures remain in status; run the serial coverage
-          # before validating both phases together, as the original nightly did.
-          started=$SECONDS
-          set +e
-          python -u -m pytest -v -m "$marker" \
-            tests/ops tests/invariants/test_vault_multiwriter.py \
-            --import-mode=importlib --durations=30 --tb=short \
-            --junitxml="$log_dir/host-sensitive.xml" > "$log_dir/host-sensitive.log" 2>&1
-          rc=$?
-          set -e
-          echo "SHARD FINISHED ($rc): host-sensitive in $((SECONDS - started))s"
-          printf "%s host-sensitive\n" "$rc" >> "$status_file"
-          validate_shards complete 0
-
-      - name: Report canary runtime
-        run: |
-          python - <<'PY'
-          import platform
-          print(f"runtime={platform.python_version()} experimental=${{ matrix.experimental }}")
-          PY
-
-      - name: Runtime contract regressions
-        run: |
-          pytest -q \
-            tests/e2e/test_runtime_contract_regressions.py \
-            tests/cli/test_uat_run_cli.py \
-            tests/test_alpha_e2e_invariants.py \
-            tests/fitness/test_runtime_contract.py
-
       - name: Fitness report
+        if: matrix.group == 'product'
         shell: bash
         run: |
           set -euo pipefail
@@ -304,6 +280,7 @@ jobs:
             2>&1 | tee tmp/ci_summary.log
 
       - name: Verify CI gates
+        if: matrix.group == 'product'
         run: |
           python - <<'PY'
           from pathlib import Path
@@ -323,7 +300,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-pytest-log-py${{ matrix.python-version }}
+          name: nightly-pytest-log-${{ matrix.group }}
           path: |
             tmp/nightly-pytest.log
             tmp/ci_summary.log
@@ -470,3 +447,48 @@ jobs:
       - name: Run k6 smoke
         run: |
           k6 run scripts/k6_search.js
+
+  alert:
+    # Same rolling-Issue pattern as post-merge-heavy-tests.yml. Only main owns
+    # the alert; a manually cancelled run reports nothing.
+    needs: [quality-wave-acceptance, full-suite, pg-contracts, k6-search]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Open, update, or close the nightly alert Issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NEEDS: ${{ toJSON(needs) }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          red="$(jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(", ")' <<<"$NEEDS")"
+          title="$(python -c 'import sys; sys.path.insert(0, "scripts"); import post_merge_heavy_tests_alert as a; print(a.NIGHTLY_ALERT_TITLE)')"
+          export ALERT_TITLE="$title"
+          existing="$(gh issue list --repo "$REPO" --state open --label type:bug --limit 200 \
+            --json number,title --jq '[.[] | select(.title == env.ALERT_TITLE) | .number][0] // empty')"
+          if [[ -z "$red" ]]; then
+            if [[ -n "$existing" ]]; then
+              gh issue close "$existing" --repo "$REPO" --comment "The nightly is green again at \`$SHA\`: $RUN_URL"
+            fi
+            exit 0
+          fi
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "$REPO" --body "Still red at \`$SHA\` ($red): $RUN_URL"
+          else
+            python scripts/post_merge_heavy_tests_alert.py --nightly --sha "$SHA" --run-url "$RUN_URL" \
+              --targets "$red" --output alert.md
+            labels="$(python -c 'import sys; sys.path.insert(0, "scripts"); import post_merge_heavy_tests_alert as a; print(",".join(a.ALERT_LABELS))')"
+            gh issue create --repo "$REPO" --title "$title" --body-file alert.md --label "$labels"
+          fi
