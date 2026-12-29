@@ -1616,6 +1616,22 @@ transaction backs up, installs and verifies changed readers through the same han
 with the same compensation rules. It omits unchanged readers and refuses missing,
 unsafe or wrong-mode readers before backup or service effects.
 
+The launcher, admission check and transaction require a clean Git checkout for
+the base Compose file and all three channel overlays. The full-source manifest
+can replace only the base file and the selected channel's overlay, alongside
+the common tooling. Both Compose targets must already be regular, singly linked,
+root-owned files at `0644`. The installer rechecks their identities before replacement.
+The generic installer has no permission to replace `docker-compose.prod.yml`.
+
+The internal read-only source preflight also supports PROD. It checks the retained
+[host configuration](../runbooks/RUNBOOK_TARS_PLATFORM.md#native-channel-host-configuration),
+terminal journal and bound request, writer census and Compose inputs. The current
+pin must match the last good deployment receipt. For a committed deployment both
+must also match the journal's revision and image digest. After a failed or aborted
+deployment an advanced pin must first be reconciled through the deployment recovery
+procedure. The proposed source revision and image are checked separately.
+This path grants no image pull, service change or source activation.
+
 All three channels take the global shared lock before importing replaceable code.
 Ordinary startup checks the persistent owners and keeps that lock until the listener
 is ready. Ordinary calls, including deployment recovery, hold shared reservations

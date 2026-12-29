@@ -157,6 +157,7 @@ _DEPLOY_TOOLING_MODES: Mapping[str, int] = {
     "docker-compose.yaml": 0o644,
     "docker-compose.dev.yml": 0o644,
     "docker-compose.test.yml": 0o644,
+    "docker-compose.prod.yml": 0o644,
     "scripts/deploy_channel.sh": 0o755,
     "scripts/lib/deploy_channel_compose.sh": 0o644,
     "scripts/lib/instance_state_deployment.sh": 0o644,
@@ -220,7 +221,8 @@ def _path(value: str, *, absolute: bool = False) -> tuple[str, ...]:
 def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
                        payloads: Mapping[tuple[str, str], bytes], backup: Root, *,
                        change_limit: int, total_payload_limit: int | None = None,
-                       allow_retirement: bool = False) -> None:
+                       allow_retirement: bool = False,
+                       overlays: tuple[str, ...] = ("docker-compose.dev.yml", "docker-compose.test.yml")) -> None:
     if any(not isinstance(c, Change) or not isinstance(c.root, str)
            or not isinstance(c.path, str) for c in changes):
         _refuse("manifest_refused")
@@ -263,7 +265,9 @@ def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
                         if change.root == "application" else None)
         if tooling_mode is not None:
             # These files only ever replace an existing, backed-up original.
-            allowed = change.before_sha256 is not None
+            allowed = change.before_sha256 is not None and change.before_mode == tooling_mode
+            if change.path.endswith(".yml"):
+                allowed = allowed and change.path in overlays
         mode_ok = (
             change.mode == tooling_mode if tooling_mode is not None else
             change.mode == 0o755 if change.root == "launcher" else
@@ -302,11 +306,15 @@ def _manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
 
 
 def _source_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
-                     payloads: Mapping[tuple[str, str], bytes], backup: Root) -> None:
-    """Validate a full-source manifest selected only by its production caller."""
+                     payloads: Mapping[tuple[str, str], bytes], backup: Root, *,
+                     channel: str | None = None) -> None:
+    """Only the bound channel can add its overlay to a full-source manifest."""
+    if channel is not None and channel not in {"dev", "test", "prod"}:
+        _refuse("manifest_refused")
     _validate_manifest(roots, changes, payloads, backup,
                        change_limit=_MAX_SOURCE_MANIFEST_CHANGES,
-                       total_payload_limit=_MAX_TOTAL_SOURCE_BYTES, allow_retirement=True)
+                       total_payload_limit=_MAX_TOTAL_SOURCE_BYTES, allow_retirement=True,
+                       overlays=(f"docker-compose.{channel}.yml",) if channel else ())
 
 
 def _source_descriptor_capacity_snapshot() -> tuple[int, int, int] | None:
@@ -824,7 +832,7 @@ def install_public_files(*, roots: Mapping[str, Root], changes: tuple[Change, ..
 
 def _prepare_public_files(*, roots: Mapping[str, Root], changes: tuple[Change, ...],
                           payloads: Mapping[tuple[str, str], bytes], backup_root: Root,
-                          bundle_name: str, full_source_manifest: bool,
+                          bundle_name: str, full_source_manifest: bool, channel: str | None = None,
                           source_inventory_fd_peak: int = 0,
                           runtime_fd_already_open: bool = False,
                           control_path_fds_already_open: int = 0) -> Installation:
@@ -836,8 +844,10 @@ def _prepare_public_files(*, roots: Mapping[str, Root], changes: tuple[Change, .
     preparation preserves any allocated backup bundle and never authorizes replay.
     """
     roots, changes, payloads = dict(roots), tuple(changes), dict(payloads)
-    validate = _source_manifest if full_source_manifest else _manifest
-    validate(roots, changes, payloads, backup_root)
+    if full_source_manifest:
+        _source_manifest(roots, changes, payloads, backup_root, channel=channel)
+    else:
+        _manifest(roots, changes, payloads, backup_root)
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", bundle_name) is None:
         _refuse("bundle_name_refused")
     if full_source_manifest:
@@ -910,11 +920,12 @@ def _prepare_full_source_files(*, roots: Mapping[str, Root], changes: tuple[Chan
                                payloads: Mapping[tuple[str, str], bytes], backup_root: Root,
                                bundle_name: str, source_inventory_fd_peak: int = 0,
                                runtime_fd_already_open: bool = False,
-                          control_path_fds_already_open: int = 0) -> Installation:
+                               control_path_fds_already_open: int = 0,
+                               channel: str | None = None) -> Installation:
     """Prepare the internal full-source path with its derived source manifest budget."""
     return _prepare_public_files(roots=roots, changes=changes, payloads=payloads,
                                   backup_root=backup_root, bundle_name=bundle_name,
-                                  full_source_manifest=True,
+                                  full_source_manifest=True, channel=channel,
                                   source_inventory_fd_peak=source_inventory_fd_peak,
                                   runtime_fd_already_open=runtime_fd_already_open,
                                   control_path_fds_already_open=control_path_fds_already_open)

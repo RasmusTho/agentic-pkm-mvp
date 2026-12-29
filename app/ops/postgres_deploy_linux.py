@@ -1706,7 +1706,7 @@ class LinuxEffects:
             fields.setdefault('user', 'app')
             fields.setdefault('port', '5432')
             fields.setdefault(
-                'dbname', {'dev': 'app_dev', 'test': 'app_test'}[cfg.channel],
+                'dbname', {'dev': 'app_dev', 'test': 'app_test', 'prod': 'app'}[cfg.channel],
             )
         else:
             fields = effective_database_fields(cfg, env)
@@ -1738,6 +1738,13 @@ class LinuxEffects:
         stdin_compose_file: bool = False,
         helper_image_pull: bool = False,
     ) -> str:
+        # A PROD source snapshot only supports reading the retained Compose
+        # configuration. It cannot authorize a pull or a helper invocation.
+        if self.config.channel == 'prod' and source_snapshot is not None and (
+            args != ('config', '--format', 'json') or cutover is not None
+            or candidate is not None or helper_image_pull
+        ):
+            raise PostgresDeployError()
         argv, env = self.source_compose_invocation(
             cutover=cutover, candidate=candidate, source_snapshot=source_snapshot,
         )
@@ -1802,7 +1809,9 @@ class LinuxEffects:
             '-f', str(cfg.root / 'docker-compose.yaml'), '-f', str(cfg.root / ('docker-compose.' + cfg.channel + '.yml')),
             *overlays, '-p', 'pkm-' + cfg.channel], env)
 
-    def require_native_host_configuration(self, target_revision: str, target_digest: str | None, target_scope: str) -> None:
+    def require_native_host_configuration(
+        self, target_revision: str, target_digest: str | None, target_scope: str, *, source_installation: bool = False,
+    ) -> None:
         from app.ops.native_host_configuration import (
             NativeHostConfigurationError, configured_watcher_path, require_deploy_runtime_dependencies,
             require_ownership_ledger, require_retained_channel_state,
@@ -1826,7 +1835,10 @@ class LinuxEffects:
             else:
                 root = Path(configured)
             require_ownership_ledger(root, cfg.uid, cfg.gid)
-            require_retained_channel_state(cfg.root, cfg.channel, target_revision, target_digest, target_scope)
+            require_retained_channel_state(
+                cfg.root, cfg.channel, target_revision, target_digest, target_scope,
+                source_installation=source_installation,
+            )
             require_deploy_runtime_dependencies()
         except NativeHostConfigurationError as exc:
             # Only the finite reason is emitted. Paths and connection values remain private.
@@ -2701,8 +2713,10 @@ class LinuxEffects:
     ) -> SourceIdentityRuntimeSnapshot:
         """Bind installed writers and the exact candidate-child configuration."""
         cfg = self.config
+        if cfg.channel == 'prod' and (source_installation is not True or selected is not None):
+            raise PostgresDeployError()
         if selected is None and (
-            cfg.channel not in {'dev', 'test'} or not current_state or require_running_capture
+            cfg.channel not in {'dev', 'test', 'prod'} or not current_state or require_running_capture
             or allow_legacy_mount_order or transitioning_writers
             or type(cfg).load(cfg.channel) != cfg
         ):

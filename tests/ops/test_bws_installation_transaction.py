@@ -527,6 +527,7 @@ _DEPLOY_TOOLING = {
     "docker-compose.yaml": (b"services: {}\n", 0o644),
     "docker-compose.dev.yml": (b"services: {dev: {}}\n", 0o644),
     "docker-compose.test.yml": (b"services: {test: {}}\n", 0o644),
+    "docker-compose.prod.yml": (b"services: {prod: {}}\n", 0o644),
     "scripts/deploy_channel.sh": (b"#!/usr/bin/env bash\nset -euo pipefail\n", 0o755),
     "scripts/lib/deploy_channel_compose.sh": (b"# old compose reader\n", 0o644),
     "scripts/lib/instance_state_deployment.sh": (b"# old state reader\n", 0o644),
@@ -734,7 +735,7 @@ def _full_source_manifest_case(
     _write_deploy_tooling(checkout)
     _write_deploy_tooling(app_root)
     subprocess.run(["git", "-C", str(checkout), "add", "app", "scripts", "config",
-                    "docker-compose.yaml", "docker-compose.dev.yml", "docker-compose.test.yml"],
+                    "docker-compose.yaml", "docker-compose.dev.yml", "docker-compose.test.yml", "docker-compose.prod.yml"],
                    check=True, env=git_env)
     subprocess.run(["git", "-C", str(checkout), "commit", "-q", "-m", "generated source candidate"],
                    check=True, env=git_env)
@@ -1151,6 +1152,106 @@ def test_first_install_manifest_accepts_empty_control_source_root(monkeypatch, t
     assert "control" not in proof["changed_roots"]
     assert all(change.root != "control" for change in changes)
     assert all(root_name != "control" for root_name, _path in payloads)
+
+
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+def test_channel_source_tooling_manifest_parity(monkeypatch, secure_tmp_path, channel):
+    from app.ops import bws_control_installation as control, bws_installation_admission as admission
+    from scripts import postgres_deploy_service as launcher
+
+    case = _full_source_manifest_case(monkeypatch, secure_tmp_path, channel=channel, generated_count=0)
+    revision = case.request["candidate_sha"]
+    overlay = f"docker-compose.{channel}.yml"
+    for module in (admission, launcher):
+        monkeypatch.setattr(module, "_OWNER_UID", os.geteuid())
+        monkeypatch.setattr(module, "_OWNER_GID", os.getegid())
+    monkeypatch.setattr(launcher, "__file__", str(case.checkout / "scripts/postgres_deploy_service.py"))
+    binding = admission._checkout_binding(case.checkout, revision)
+    caller = {"source_checkout": binding, "candidate_sha": revision}
+    assert launcher._candidate_checkout_root(revision) == case.checkout
+    assert launcher._verify_caller_checkout(caller) == launcher.__file__
+    transaction._verify_candidate_checkout(case.checkout, revision)
+    candidate = case.checkout / overlay
+    candidate.write_bytes(b"# dirty candidate\n")
+    with pytest.raises(RuntimeError, match="bws_candidate_checkout_refused"):
+        launcher._candidate_checkout_root(revision)
+    with pytest.raises(RuntimeError, match="bws_preimport_reservation_refused"):
+        launcher._verify_caller_checkout(caller)
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        admission._checkout_binding(case.checkout, revision)
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        transaction._verify_candidate_checkout(case.checkout, revision)
+    candidate.write_bytes(_DEPLOY_TOOLING[overlay][0])
+
+    def manifest():
+        return case.ports.source_manifest(case.profile, case.config, case.request, case.roots, case.backup)
+
+    assert transaction._DEPLOY_TOOLING_MODES == control._DEPLOY_TOOLING_MODES == {
+        name: mode for name, (_, mode) in _DEPLOY_TOOLING.items()
+    }
+    assert not set(_DEPLOY_TOOLING).intersection(change.path for change in manifest()[0])
+    # Make all overlays differ. Only the selected channel can enter the file handle.
+    for name in _DEPLOY_TOOLING:
+        (case.app_root / name).write_bytes(b"# installed\n")
+    changes, payloads, proof = manifest()
+    tooling = {change.path: change for change in changes if change.path in _DEPLOY_TOOLING}
+    assert set(tooling) == {"docker-compose.yaml", overlay, "scripts/deploy_channel.sh", *_CHANNEL_READERS}
+    for path, change in tooling.items():
+        raw, mode = _DEPLOY_TOOLING[path]
+        assert payloads["application", path] == raw
+        assert change.mode == change.before_mode == mode
+    roots = {name: case.roots[name] for name in proof["changed_roots"]}
+    control._source_manifest(roots, changes, payloads, case.backup, channel=channel)
+    other = "dev" if channel != "dev" else "test"
+    with pytest.raises(control.InstallationRefused, match="manifest_refused"):
+        control._source_manifest(roots, changes, payloads, case.backup, channel=other)
+    if channel == "prod":
+        with pytest.raises(control.InstallationRefused, match="manifest_refused"):
+            control._manifest(roots, changes, payloads, case.backup)
+    case.ports.effects(case.config)
+    with case.ports.prepare(roots, changes, payloads, case.backup, "tooling",
+                            source_inventory_fd_peak=proof["source_inventory_fd_peak"]) as handle:
+        assert handle.state == "prepared"
+        control.apply_public_files(handle)
+        for name, (raw, mode) in _DEPLOY_TOOLING.items():
+            path = case.app_root / name
+            assert path.read_bytes() == (raw if name in tooling else b"# installed\n")
+            assert stat.S_IMODE(path.stat().st_mode) == mode
+        control.compensate_public_files(handle)
+        assert all((case.app_root / name).read_bytes() == b"# installed\n" for name in _DEPLOY_TOOLING)
+
+    target = case.app_root / overlay
+    with case.ports.prepare(roots, changes, payloads, case.backup, "substitution",
+                            source_inventory_fd_peak=proof["source_inventory_fd_peak"]) as handle:
+        replacement = case.app_root / "replacement"
+        replacement.write_bytes(target.read_bytes())
+        replacement.chmod(0o644)
+        replacement.replace(target)
+        with pytest.raises(control.InstallationRefused):
+            control.apply_public_files(handle)
+        assert all((case.app_root / name).read_bytes() == b"# installed\n" for name in _DEPLOY_TOOLING)
+
+    target.chmod(0o755)
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        manifest()
+    target.chmod(0o644)
+    original = target.rename(case.app_root / "saved")
+    target.symlink_to(original)
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        manifest()
+    target.unlink()
+    target.hardlink_to(original)
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        manifest()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+@pytest.mark.parametrize("invalid", [(b"", 0o644), (b"# invalid\x00", 0o644), (b"data", 0o755)])
+def test_channel_overlay_requires_valid_candidate(monkeypatch, tmp_path, channel, invalid):
+    case = _empty_control_manifest_case(monkeypatch, tmp_path, channel=channel)
+    case.candidate_tooling[f"docker-compose.{channel}.yml"] = invalid
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        case.invoke()
 
 
 def test_manifest_carries_changed_deploy_tooling(monkeypatch, tmp_path):
@@ -2579,7 +2680,7 @@ def _ordinary_terminal_installation_fixture(
     vault_root = str(tmp_path.resolve() / "existing-vault")
     container_root = "/app/vault" if legacy else vault_root
     vault_overlay = ("docker-compose.legacy-vault.yml" if legacy else "docker-compose.full-host-vault.yml")
-    database = "postgresql+psycopg://app@db:5432/app_" + channel
+    database = "postgresql+psycopg://app@db:5432/app" + ("" if channel == "prod" else "_" + channel)
     pin_path = root / "config/deploy" / (channel + ".env")
     pin_path.write_text("VAULT_HOST_ROOT=" + vault_root + "\n")
     runtime_path.write_text("LLM_PROVIDER=ollama\nDATABASE_URL=" + database + "\n")
@@ -2692,6 +2793,106 @@ def _ordinary_terminal_installation_fixture(
         runtime=runtime_path, native_config=native_config, preflights=preflights,
         compose_calls=compose_calls, old_state=old_state, candidate=candidate,
     )
+
+
+@pytest.mark.parametrize("fault", [
+    None, "aborted", "nonterminal", "missing_request", "missing_ledger", "missing_receipt", "pin",
+    "journal_identity", "interrupted", "candidate", "digest", "writer", "overlay", "context", "channel",
+])
+def test_prod_source_installation_preflight(tmp_path, monkeypatch, fault):
+    from app.ops import native_host_configuration as native, postgres_deploy_linux as linux
+    from app.ops.postgres_deploy import PostgresDeployError
+
+    fixture = _ordinary_terminal_installation_fixture(
+        tmp_path, monkeypatch, "prod", terminal=fault not in {"nonterminal", "aborted"},
+    )
+    if fault == "aborted":
+        fixture.journal.write(fixture.terminal_id, "aborted")
+    ports = transaction._NativePorts()
+    effects = ports.effects(ports.configuration("prod"))
+    request = {**fixture.request, "channel": "prod"}
+    root = effects.config.root
+    ledger = tmp_path.resolve() / "ownership"
+    ledger.mkdir(mode=0o700)
+    for name in ("ownership-ledger.json", "ownership-key.json"):
+        (ledger / name).touch(mode=0o600)
+    monkeypatch.delenv("WATCHER_RUNTIME_ENV_FILE", raising=False)
+    monkeypatch.setattr(native, "metadata", SimpleNamespace(version=native._RUNTIME_PACKAGES.__getitem__))
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", lambda _payload: None)
+    if not os.geteuid() or not os.getegid():
+        # The native config requires a non-root identity. Check the synthetic
+        # ledger under the test process identity even in root-run CI.
+        check_ledger = native.require_ownership_ledger
+        monkeypatch.setattr(native, "require_ownership_ledger",
+                            lambda path, uid, gid: check_ledger(path, os.geteuid(), os.getegid()))
+    sha = "e" * 40 if fault in {"journal_identity", "aborted"} else fixture.plan.revision
+    digest = fixture.plan.image_digest
+    fixture.pin.write_text(fixture.pin.read_text() + f"APP_IMAGE_TAG={sha}\nAPP_IMAGE_DIGEST_SUFFIX=@{digest}\n")
+    receipt = root / "ops/deployments/prod-latest.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps({
+        "channel": "prod", "sha": sha, "image_digest": digest,
+        "fleet_model_fitness": {"guard": "fleet_model_fitness.v1", "channel": "prod",
+                                "model": "pinned-image", "ok": True},
+    }))
+    overlay = root / "docker-compose.prod.yml"
+    if fault == "missing_request":
+        (fixture.journal.directory / "prod.request.json").unlink()
+    elif fault == "missing_ledger":
+        (ledger / "ownership-key.json").unlink()
+    elif fault == "missing_receipt":
+        receipt.unlink()
+    elif fault == "pin":
+        fixture.pin.write_text(fixture.pin.read_text().replace(digest, "sha256:" + "f" * 64))
+    elif fault == "interrupted":
+        previous = "f" * 40
+        fixture.pin.with_name("prod.previous.env").write_text(fixture.pin.read_text().replace(sha, previous))
+        receipt.write_text(receipt.read_text().replace(sha, previous))
+        # A deploy retry can resume with this pin. Source maintenance cannot.
+        effects.require_native_host_configuration(sha, digest, "full")
+    elif fault == "channel":
+        fixture.rows[0]["Config"]["Labels"]["com.docker.compose.project"] = "pkm-test"
+    elif fault == "candidate":
+        request["candidate_sha"] = "invalid"
+    elif fault == "digest":
+        request["image_digest"] = "invalid"
+    elif fault == "writer":
+        fixture.rows[0]["State"]["Restarting"] = True
+    elif fault == "overlay":
+        overlay.unlink()
+    elif fault == "context":
+        fixture.native_config["project_id"] = str(uuid.uuid4())
+
+    def evidence():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = evidence()
+    if fault not in {None, "aborted"}:
+        with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+            ports.preflight(effects, request)
+    else:
+        snapshot = transaction._require_writer_snapshot(ports.preflight(effects, request), request)
+        assert snapshot.terminal_revision == fixture.plan.revision != request["candidate_sha"]
+        assert snapshot.terminal_stage == ("aborted" if fault else "committed")
+        assert snapshot.terminal_image_digest == digest != request["image_digest"]
+        assert snapshot.running_writers == snapshot.existing_writers == ("api", "watcher", "worker")
+        assert dict(snapshot.compose_files) == {
+            name: transaction._sha((root / name).read_bytes())
+            for name in ("docker-compose.yaml", "docker-compose.prod.yml")
+        }
+        assert all(str(overlay) in argv and env["BWS_DATABASE_NAME"] == "app"
+                   for argv, env in fixture.compose_calls)
+        for options in ({"current_state": True}, {"source_installation": True},
+                        {"current_state": True, "source_installation": True, "transitioning_writers": ("api",)}):
+            with pytest.raises(PostgresDeployError):
+                effects.source_identity_runtime_snapshot(None, require_running_capture=False, **options)
+        observed = effects.source_identity_runtime_snapshot(
+            None, require_running_capture=False, current_state=True, source_installation=True,
+        )
+        with pytest.raises(PostgresDeployError):
+            effects.compose("pull", "api", source_snapshot=observed, helper_image_pull=True)
+        assert ports.preflight(effects, request) == snapshot
+    assert evidence() == before
 
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
