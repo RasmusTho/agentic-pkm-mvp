@@ -761,7 +761,7 @@ def _public_launcher_bytes() -> bytes:
 
 def require_no_cleanup_callers(channel: str, *, caller_pid: int | None = None) -> None:
     """Refuse old cleanup and request processes across the caller replacement window."""
-    if channel not in {'dev', 'test'}:
+    if channel not in {'dev', 'test', 'prod'}:
         _refuse()
     proc_fd: int | None = None
     try:
@@ -1116,10 +1116,16 @@ def _pid_token(
 
 
 class FixedBwsService:
-    def __init__(self, *, unit: str, channel: str) -> None:
-        if (channel not in {'dev', 'test'} or type(unit) is not str
+    def __init__(self, *, unit: str, channel: str, source_admission: Any = None) -> None:
+        if (channel not in {'dev', 'test', 'prod'} or type(unit) is not str
                 or unit != f'yggdrasil-bws-deploy@{channel}.service'):
             _refuse('setup')
+        if channel == 'prod':
+            from app.ops.bws_installation_admission import InstallationAdmission
+            if type(source_admission) is not InstallationAdmission:
+                _refuse('setup')
+            source_admission.require_prod_owner()
+        self.source_admission = source_admission
         self.unit, self.channel = unit, channel
         self.object: str | None = None
         self.phase = 'unqualified'
@@ -1576,6 +1582,8 @@ class FixedBwsService:
             _refuse('root_control')
 
     def stop_old(self) -> None:
+        if self.channel == 'prod':
+            self.source_admission.require_prod_owner(check_window=True)
         if (self.phase != 'qualified' or self.launcher_after is None
                 or self._launcher_bytes() != self.launcher_after):
             _refuse()
@@ -1641,6 +1649,8 @@ class FixedBwsService:
         self.require_stopped()
         if self._launcher_bytes() != self.launcher_after:
             _refuse()
+        if self.channel == 'prod':
+            self.source_admission.require_prod_start("candidate")
         self.phase = 'start_requested'
         _run(['systemctl', '--system', '--no-pager', '--no-ask-password',
               '--job-mode=ignore-dependencies', 'start', self.unit])
@@ -1723,6 +1733,8 @@ class FixedBwsService:
         self._stopped(restored=True)
         if self._launcher_bytes() != self.launcher_before:
             _refuse()
+        if self.channel == 'prod':
+            self.source_admission.require_prod_start("restored-old")
         self.phase = 'restore_start_requested'
         _run(['systemctl', '--system', '--no-pager', '--no-ask-password',
               '--job-mode=ignore-dependencies', 'start', self.unit])

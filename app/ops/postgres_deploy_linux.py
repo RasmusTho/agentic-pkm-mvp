@@ -4471,7 +4471,7 @@ class LinuxEffects:
     @contextmanager
     def channel_lock(self, *, journal: DeployJournal | None = None,
                      owner_marker: dict[str, str] | None = None,
-                     retire_terminal: bool = True) -> Iterator[None]:
+                     retire_terminal: bool = True, source_admission: Any = None) -> Iterator[None]:
         import fcntl
         path = self.config.root / 'config/deploy' / (self.config.channel + '.env.lock')
         if owner_marker is not None:
@@ -4505,9 +4505,19 @@ class LinuxEffects:
                 and re.fullmatch(r'[0-9a-f]{40}', owner_marker.get('candidate_sha', '')) is not None
                 and re.fullmatch(r'sha256:[0-9a-f]{64}', owner_marker.get('image_digest', '')) is not None
             )
+            if self.config.channel == 'prod' and bws_source_installation:
+                from app.ops.bws_installation_admission import InstallationAdmission
+                if (type(source_admission) is not InstallationAdmission or retire_terminal
+                        or self.config != LinuxConfig.load('prod')
+                        or journal is None or journal.directory != self.config.journal.directory
+                        or source_admission.operation_id != self.operation_id
+                        or source_admission.candidate_sha != owner_marker['candidate_sha']
+                        or source_admission.image_digest != owner_marker['image_digest']):
+                    raise PostgresDeployError()
+                source_admission.require_prod_owner()
             if (journal is None or journal.channel != self.config.channel
                 or (self.config.channel not in {'dev', 'test'}
-                    and not (self.config.channel == 'prod' and karakeep))
+                    and not (self.config.channel == 'prod' and (karakeep or bws_source_installation)))
                 or not (
                     qualification or karakeep or source_persistence or source_diagnostic
                     or operator_identity_restoration or bws_source_installation
@@ -5657,15 +5667,18 @@ def _value_free_failure_location(exc: BaseException) -> str:
 def rpc(channel: str, request: dict[str, Any]) -> dict[str, Any]:
     if channel not in {'dev', 'test', 'prod'} or os.geteuid() != 0:
         raise PostgresDeployError()
-    if isinstance(request, dict) and request.get('action') == 'source-installation':
-        if channel not in {'dev', 'test'}:
+    if channel == 'prod' and isinstance(request, dict) and request.get('action') in _SOURCE_INSTALLATION_RPC_ACTIONS:
+        from app.ops.bws_installation_admission import require_verified_candidate_entrypoint
+
+        checkout = getattr(sys, '_yggdrasil_bws_candidate_checkout', None)
+        if type(checkout) is not str or type(request.get('candidate_sha')) is not str:
             raise PostgresDeployError()
+        require_verified_candidate_entrypoint(Path(checkout), request['candidate_sha'])
+    if isinstance(request, dict) and request.get('action') == 'source-installation':
         from app.ops.bws_installation_transaction import run_source_installation
 
         return run_source_installation(channel, request)
     if isinstance(request, dict) and request.get('action') == 'source-installation-reconcile':
-        if channel not in {'dev', 'test'}:
-            raise PostgresDeployError()
         from app.ops.bws_installation_transaction import reconcile_source_installation
 
         return reconcile_source_installation(channel, request)

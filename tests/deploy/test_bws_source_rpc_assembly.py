@@ -8,6 +8,8 @@ import subprocess
 import sys
 import traceback
 
+import pytest
+
 
 _RPC_EXCEPTION_CLASSES = frozenset({
     'AssertionError', 'CalledProcessError', 'FileNotFoundError', 'KeyError',
@@ -468,7 +470,7 @@ def _exercise_prod_launcher():
         patches.setattr(linux, "_rpc_via_supervisor", supervisor)
         return finder
 
-    launcher._candidate_checkout_root = lambda _sha: pytest.fail("PROD source checkout")
+    launcher._candidate_checkout_root = lambda _sha: root
     launcher._recovery_checkout_root = lambda _sha: pytest.fail("PROD source recovery")
     launcher._consume_start_authorization = lambda *_args: pytest.fail("PROD start grant")
     launcher._install_source_loader = lambda _root: pytest.fail("import during installation")
@@ -495,7 +497,8 @@ def _exercise_prod_launcher():
         for entrypoint in ("run_source_installation", "reconcile_source_installation"):
             patches.setattr(transaction, entrypoint, lambda *_args: pytest.fail("PROD source transaction"))
         for action in ("source-installation", "source-installation-reconcile"):
-            assert dispatch("rpc", action) == 78
+            with pytest.raises(RuntimeError, match="bws_candidate_checkout_refused"):
+                dispatch("rpc", action)
             assert events[-1] == "import"
 
         from app.ops import bws_installation_admission as admission
@@ -506,3 +509,119 @@ def _exercise_prod_launcher():
             with pytest.raises(admission.InstallationAdmissionRefused):
                 dispatch(action, "reconcile-unknown")
             assert events[-1] == "import"
+
+
+def test_prod_source_installation_requires_bound_approval(tmp_path, monkeypatch, capsys):
+    import io
+    from types import SimpleNamespace
+    from tests.deploy.bws_fixture_support import _protected_temp_path
+    from tests.deploy.bws_prod_fixture import prod_case, _write
+    from app.ops import bws_source_image_cache
+    from app.ops import bws_installation_transaction as transaction
+    from app.ops import postgres_deploy_linux as linux
+    from scripts import postgres_deploy_service as launcher
+
+    with _protected_temp_path(tmp_path, repository_root=Path(__file__).resolve().parents[2]) as work:
+        case = prod_case(work, monkeypatch)
+        capsys.readouterr()
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        from app.ops import bws_control_installation, bws_installation_lifecycle, native_journaling_acceptance, pg_acceptance  # noqa: F401
+        monkeypatch.setattr(launcher, "__file__", str(case.script))
+        monkeypatch.setattr(launcher, "__name__", "__main__")
+        calls = []
+
+        def census(_ports, channel):
+            assert channel == "prod"
+            assert case.owner.stat().st_size and (case.config.root / "config/deploy/prod.env.lock/bws-owner").exists()
+            calls.append("admitted")
+            raise RuntimeError("synthetic busy host")
+
+        monkeypatch.setattr(transaction._NativePorts, "cleanup_callers", census)
+        real_os = linux.os
+        root_os = SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})
+
+        def load(channel):
+            assert channel == "prod"
+            linux.os = real_os
+            return case.config
+
+        monkeypatch.setattr(linux.LinuxConfig, "load", load)
+
+        def dispatch():
+            monkeypatch.setattr(linux, "os", root_os)
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(case.request)))
+            code = launcher._dispatch(case.root, "prod", ["rpc", "prod"], caller_checkout=case.root)
+            reply = capsys.readouterr()
+            assert "Installer operator" not in reply.err + reply.out and str(work) not in reply.err + reply.out
+            return code, reply
+
+        def refused():
+            code, reply = dispatch()
+            assert code == 78 and not reply.out and not calls, (key, reply)
+            assert not case.owner.exists() and not case.receipt.exists()
+            assert not (case.config.root / "config/deploy/prod.env.lock").exists()
+
+        key = "missing"
+        case.grant.unlink()
+        refused()
+        for key, wrong in (
+            ("operation_id", "11111111-2222-4333-8444-555555555555"), ("candidate_sha", "a" * 40),
+            ("image_digest", "sha256:" + "f" * 64), ("bundle_name", "wrong"), ("valid_until", 1),
+            ("approved_plan_digest", "sha256:" + "b" * 64), ("stable_sha", "e" * 40),
+            ("qualification_sha256", "d" * 64), ("functional_receipt_id", "sha256:" + "c" * 64),
+        ):
+            original = case.approval[key]
+            case.approval[key] = wrong
+            case.save_approval()
+            refused()
+            case.approval[key] = original
+        case.save_approval()
+        key = "missing cached image"
+        with monkeypatch.context() as absent:
+            absent.setattr(linux, "_command", lambda *a, **kw: "[]")
+            absent.setattr(bws_source_image_cache, "require_capacity_guard",
+                           lambda: pytest.fail("unavailable image reached pull path"))
+            refused()
+        deployment = case.config.root / "app/ops/postgres_deploy_linux.py"
+        installed = deployment.read_bytes()
+        key = "unfenced predecessor"
+        deployment.write_bytes(installed.replace(b"if args.channel in {'dev', 'test', 'prod'}:",
+                                                 b"if args.channel in {'dev', 'test'}:"))
+        refused()
+        deployment.write_bytes(installed)
+        for key, wrong in (("operator", ""), ("valid_until", 1), ("procedure", "deploy"),
+                           ("host", "foreign"), ("config_sha256", "d" * 64), ("launcher_sha256", "e" * 64)):
+            case.approval["qualification_sha256"] = _write(case.proof, {**case.qualification, key: wrong})
+            case.save_approval()
+            refused()
+        case.approval["qualification_sha256"] = _write(case.proof, case.qualification)
+        case.save_approval()
+        case.grant.chmod(0o644)
+        refused()
+        case.grant.chmod(0o600)
+        case.proof.rename(case.proof.with_suffix(".original"))
+        case.proof.symlink_to(case.proof.with_suffix(".original"))
+        refused()
+        case.proof.unlink()
+        case.proof.with_suffix(".original").rename(case.proof)
+        case.release["github"].refs["stable"] = case.release["baseline"]
+        refused()
+        case.release["github"].refs["stable"] = case.release["merged"]
+        case.release["github"].refs["test"] = case.release["baseline"]
+        refused()
+        case.release["github"].refs["test"] = case.request["candidate_sha"]
+        receipt = Path(case.release["evidence"]["functional_evidence"]["receipt"])
+        signed = receipt.read_bytes()
+        receipt.write_bytes(b"{}")
+        refused()
+        receipt.write_bytes(signed)
+        original = case.plan.read_bytes()
+        case.plan.write_bytes(original.replace(b"- [x]", b"- [ ]"))
+        refused()
+        case.plan.write_bytes(original)
+        code, reply = dispatch()
+        assert code == 0, reply.err
+        result = json.loads(reply.out)["source_installation"]
+        assert calls == ["admitted"]
+        assert result["status"] == "refused_before_backup" and result["prebackup_gate"] == "caller_census"
+        assert json.loads(case.receipt.read_bytes()) == result

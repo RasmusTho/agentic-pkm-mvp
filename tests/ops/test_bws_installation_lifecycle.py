@@ -143,7 +143,7 @@ def test_config_authenticates_fixed_control_root_without_launcher_or_unit_hint(m
         service._config()
 
 
-def test_unit_selection_is_fixed_to_dev_or_test():
+def test_unit_selection_refuses_unowned_prod_and_arbitrary_services():
     with pytest.raises(RuntimeError, match="bws_lifecycle_unproven"):
         lifecycle.FixedBwsService(unit="yggdrasil-bws-deploy@prod.service", channel="prod")
     with pytest.raises(RuntimeError, match="bws_lifecycle_unproven"):
@@ -219,6 +219,8 @@ def test_cleanup_caller_census_ignores_fixed_non_cleanup_and_other_channel_proce
         (lifecycle.RUNTIME + "\0" + lifecycle.LAUNCHER + "\0cleanup\0prod\0").encode()
     )
     lifecycle.require_no_cleanup_callers("dev")
+    with pytest.raises(RuntimeError, match="bws_lifecycle_unproven"):
+        lifecycle.require_no_cleanup_callers("prod")
 
 
 def test_cleanup_caller_census_refuses_other_dev_rpc_and_allows_current_transaction(monkeypatch, tmp_path):

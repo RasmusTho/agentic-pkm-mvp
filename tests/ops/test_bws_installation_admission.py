@@ -685,7 +685,7 @@ def test_prod_shared_caller_fences_source_installation(monkeypatch, tmp_path, in
     for image_pull in (False, True):
         with pytest.raises(admission.InstallationAdmissionRefused):
             with admission.installation_admission(**{**request, "channel": "prod"}, image_pull=image_pull):
-                pytest.fail("PROD must never own an installation")
+                pytest.fail("an ordinary caller must never own a PROD installation")
 
     with admission.installation_admission(**request) as owner:
         with pytest.raises(admission.InstallationAdmissionRefused):

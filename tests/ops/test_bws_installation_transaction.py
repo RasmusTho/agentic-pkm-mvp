@@ -2112,7 +2112,8 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
 
 
 def _transaction_fixture(
-    *, channel="dev", config_override=None,
+    *, channel="dev", config_override=None, request_override=None,
+    source_raw=b"candidate deployment bytes", launcher_payload=b"new launcher",
     preflight_error=False, preflight_gate_error: str | None = None,
     descriptor_capacity_error=False,
     terminal_identity_drift: str | None = None, apply_error=False,
@@ -2129,6 +2130,8 @@ def _transaction_fixture(
         "image_digest": "sha256:" + "b" * 64,
         "bundle_name": "transaction-test",
     }
+    if request_override is not None:
+        request = request_override
     terminal_operation_id = str(uuid.uuid4())
     preflight_calls = 0
     profile_calls = 0
@@ -2149,7 +2152,6 @@ def _transaction_fixture(
         "launcher_sha256": "4" * 64,
         "disk_state_sha256": "5" * 64,
     }
-    source_raw = b"candidate deployment bytes"
     script_raw = b"candidate launcher source bytes"
     candidate_files = [
         {"root": "application", "path": "app/ops/postgres_deploy_linux.py",
@@ -2166,12 +2168,12 @@ def _transaction_fixture(
         SimpleNamespace(root="application", path="config/secrets/host_secret_contract.json",
                         after_sha256=transaction._sha(b"new contract"), mode=0o644),
         SimpleNamespace(root="launcher", path="yggdrasil-bws-deploy",
-                        after_sha256=transaction._sha(b"new launcher"), mode=0o755),
+                        after_sha256=transaction._sha(launcher_payload), mode=0o755),
     )
     payloads = {
         ("application", "app/ops/postgres_deploy_linux.py"): source_raw,
         ("application", "config/secrets/host_secret_contract.json"): b"new contract",
-        ("launcher", "yggdrasil-bws-deploy"): b"new launcher",
+        ("launcher", "yggdrasil-bws-deploy"): launcher_payload,
     }
     proof = {"candidate_files": candidate_files, "candidate_modules": [], "contract_mode": 0o644,
              "new_generation_sha256": "8" * 64,
@@ -2274,7 +2276,7 @@ def _transaction_fixture(
         old_token = "5" * 64
         contract = {"unit": "fixed-test-contract"}
         launcher_before = b"legacy launcher bytes"
-        launcher_after = b"new launcher"
+        launcher_after = launcher_payload
         old_pid = 123
 
         @contextmanager
@@ -4515,7 +4517,8 @@ def test_receipt_refuses_prepare_refusal_outside_refused_before_stop():
                              prepare_refusal="raw exception text")
 
 
-def test_idle_supervisor_profile_loads_every_lazy_journal_module():
+@pytest.mark.parametrize("channel", ["dev", "prod"])
+def test_idle_supervisor_profile_loads_every_lazy_journal_module(channel):
     """The caller reads the deploy journal before its profile request; an idle supervisor has not.
 
     Caller provenance refuses any caller module the supervisor lacks, so the
@@ -4533,7 +4536,7 @@ def test_idle_supervisor_profile_loads_every_lazy_journal_module():
         "def stop(*args, **kwargs): raise Loaded\n"
         "transaction._source_modules = stop\n"
         "try:\n"
-        "    transaction.loaded_source_profile(SimpleNamespace(channel='dev', root='/nonexistent'),\n"
+        f"    transaction.loaded_source_profile(SimpleNamespace(channel={channel!r}, root='/nonexistent'),\n"
         "        operation_id='00000000-0000-4000-8000-000000000000', candidate_sha='a' * 40,\n"
         "        image_digest='sha256:' + 'b' * 64)\n"
         "except Loaded: pass\n"
@@ -4545,6 +4548,8 @@ def test_idle_supervisor_profile_loads_every_lazy_journal_module():
         "          for node in ast.walk(owner) if isinstance(node, ast.ImportFrom)\n"
         "          and node.module.split('.')[0] in {'app', 'scripts'}}\n"
         "assert 'app.config.activation_scope' in wanted\n"
+        f"if {channel!r} == 'prod':\n"
+        "    wanted.update({'app.release_channels.stable_promotion', 'app.release_channels.promotion_receipt'})\n"
         "print(sorted(wanted - loaded))\n"
     )
     result = subprocess.run(
@@ -4844,3 +4849,171 @@ def test_source_installation_compose_evidence_is_exact(tmp_path, monkeypatch, ch
     expected_gate = "qualified_writer_snapshot" if fault == "early" else "source_manifest"
     assert result["source_installation"]["prebackup_gate"] == expected_gate
     assert "prepare" not in fixture.events and "stop_old" not in fixture.events
+
+
+@pytest.mark.parametrize("fault", [None, "final_drift", "profile_mismatch", "authority_changed"])
+def test_approved_prod_source_installation_transaction(monkeypatch, secure_tmp_path, fault):
+    from app.ops import bws_control_installation as files
+    from app.ops import bws_installation_admission as owners
+    from scripts import postgres_deploy_service as launcher
+    from tests.deploy.bws_prod_fixture import prod_case
+
+    case = prod_case(secure_tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, "_yggdrasil_bws_source_rpc_process", os.getpid(), raising=False)
+    monkeypatch.setattr(sys, "_yggdrasil_bws_candidate_checkout", str(case.root), raising=False)
+    monkeypatch.setattr(files, "_source_descriptor_capacity_snapshot", lambda: (0, 10000, 10000))
+    request, ports, trace, service, events, old_state, _ = _transaction_fixture(
+        channel="prod", config_override=case.config, request_override=case.request,
+        source_raw=(case.root / "app/ops/postgres_deploy_linux.py").read_bytes(),
+        launcher_payload=case.script.read_bytes(),
+        preflight_drift_at=4 if fault == "final_drift" else None, profile_mismatch=fault == "profile_mismatch",
+    )
+    native = transaction._NativePorts()
+    native.configuration("prod")
+    ports.verify_caller_checkout = native.verify_caller_checkout
+    ports.preflight_source_image = native.preflight_source_image
+    ports.verify_candidate = native.verify_candidate
+    ports.effects = native.effects
+    ports.retire = native.retire
+    old_state["launcher_sha256"] = case.qualification["launcher_sha256"]
+    service.launcher_before = case.old.read_bytes()
+    service.start_restored_old = lambda: pytest.fail("unqualified old supervisor started")
+    backup = secure_tmp_path / "backup"
+    backup.mkdir(mode=0o700)
+
+    def root(path):
+        return Root(str(path), **transaction._root_identity(path))
+
+    roots = {"application": root(case.config.root), "launcher": root(case.old.parent)}
+    ports.roots = lambda *_: (roots, root(backup))
+    _, payloads, proof = ports.source_manifest()
+    changes = []
+    for (name, relative), payload in payloads.items():
+        path = Path(roots[name].path) / relative
+        if name != "launcher":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_bytes(b"old")
+            path.chmod(0o644)
+        mode = stat.S_IMODE(path.stat().st_mode)
+        changes.append(Change(name, relative, transaction._sha(path.read_bytes()), mode,
+                              transaction._sha(payload), mode))
+    ports.source_manifest = lambda *_: (tuple(changes), payloads, proof)
+    ports.prepare = native.prepare
+    ports.compensate = native.compensate
+
+    @contextmanager
+    def owned(channel, selected):
+        with trace, native.admission(channel, selected) as lease:
+            events.append("owned")
+            assert owners.cleanup_must_skip("prod")
+            with pytest.raises(owners.InstallationAdmissionRefused):
+                with owners.shared_caller_reservation("test"):
+                    pytest.fail("mixed-channel overlap")
+            yield lease
+
+    def apply(handle, keys):
+        assert (backup / request["bundle_name"] / "manifest.json").is_file()
+        if keys[0][0] == "launcher":
+            assert service.phase == "qualified"
+            events.append("apply_launcher")
+        else:
+            assert service.phase == "stopped_checked"
+            events.append("apply_source")
+        native.apply_targets(handle, keys)
+
+    def select_service(channel, *, source_admission):
+        fixed = native.service(channel, source_admission=source_admission)
+        assert fixed.unit == "yggdrasil-bws-deploy@prod.service"
+        fixed.require_stopped = service.require_stopped
+        fixed._launcher_bytes = case.old.read_bytes
+        fixed.launcher_after = service.launcher_after
+
+        def start():
+            fixed.start_new()
+            service.phase = fixed.phase
+            events.append("start_new")
+
+        service.start_new = start
+        if fault == "authority_changed":
+            case.approval["operator"] = "Substitute"
+            case.save_approval()
+        return service
+
+    def run(argv):
+        assert argv[-2:] == ["start", "yggdrasil-bws-deploy@prod.service"]
+        assert launcher._preimport_reservation("prod", "cleanup").skip_cleanup
+        permit = case.runtime / "prod.source-installation-start.json"
+        original = permit.read_bytes()
+        permit.write_text(json.dumps({**json.loads(original), "owner_sha256": "0" * 64}))
+        with pytest.raises(RuntimeError, match="bws_preimport_reservation_refused"):
+            launcher._preimport_reservation("prod", "serve")
+        permit.write_bytes(original)
+        assert launcher._preimport_reservation("prod", "serve").authorized_start
+        with pytest.raises(RuntimeError, match="bws_preimport_reservation_refused"):
+            launcher._preimport_reservation("prod", "serve")
+        events.append("one_use")
+
+    # Give the synthetic service its own PID. It must still authenticate the real caller binding
+    # against the temporary process tree, candidate checkout, owner and one-use permit.
+    monkeypatch.setattr(bws_installation_lifecycle, "_run", run)
+    monkeypatch.setattr(launcher, "os", SimpleNamespace(**{**vars(os), "getpid": lambda: os.getpid() + 1}))
+    ports.service = select_service
+    ports.admission = owned
+    ports.apply_targets = apply
+    original_profile = ports.profile
+
+    def profile(channel, selected):
+        owners.require_active_installation_owner(
+            channel, selected["operation_id"], selected["candidate_sha"], selected["image_digest"],
+            peer_credentials=(os.getpid(), os.geteuid(), os.getegid()),
+        )
+        return original_profile(channel, selected)
+
+    # Observe the applied synthetic files through the same candidate profile builder.
+    def observe(channel, selected):
+        actual = profile(channel, selected)
+        rows = proof["candidate_files"]
+        module = next(row for row in rows if row["path"] == "app/ops/postgres_deploy_linux.py")
+        assert transaction._sha((case.config.root / module["path"]).read_bytes()) == module["sha256"]
+        if fault == "profile_mismatch":
+            return actual
+        return transaction._candidate_profile(old_state, payloads, {
+            **proof, "candidate_modules": [dict(
+                {k: module[k] for k in ("path", "root", "mode", "sha256")}, module="app.ops.postgres_deploy_linux",
+            )],
+        })
+
+    ports.profile = observe
+    result = transaction._execute_source_installation("prod", request, ports)["source_installation"]
+    assert result == json.loads(case.receipt.read_bytes())
+    assert result["operation_id"] == request["operation_id"]
+    assert "operator" not in str(result) and str(secure_tmp_path) not in str(result)
+    if fault == "authority_changed":
+        assert result["status"] == "refused_before_backup" and "apply_launcher" not in events
+        assert not list(backup.iterdir())
+        return
+    assert result["backup_manifest_sha256"] and result["new_generation_sha256"], (events, result)
+    assert events.index("apply_launcher") < events.index("stop_old") < events.index("apply_source")
+    assert events.index("apply_source") < events.index("one_use") < events.index("start_new")
+    if fault:
+        assert result["status"] == ("unknown" if fault == "final_drift" else "compensated_stopped")
+        assert "stop_new" in events and owners.cleanup_must_skip("prod")
+        if fault == "profile_mismatch":
+            assert case.old.read_bytes() == service.launcher_before
+        with pytest.raises(owners.InstallationAdmissionRefused):
+            with owners.shared_caller_reservation("prod"):
+                pytest.fail("unresolved installation admitted a caller")
+    else:
+        assert result["status"] == "installed" and events.count("profile_candidate") == 3
+        assert events.index("runtime_close") < events.index("same_new_kernel")
+        assert not (case.config.root / "config/deploy/prod.env.lock").exists()
+        with owners.shared_caller_reservation("prod"):
+            pass
+        assert not owners.cleanup_must_skip("prod")
+        assert case.owner.read_bytes() == b""
+        recovery = {**request, "action": "source-installation-reconcile"}
+        assert transaction.reconcile_source_installation("prod", recovery)["source_installation"] == result
+    with pytest.raises(owners.InstallationAdmissionRefused):
+        with native.admission("prod", request):
+            pytest.fail("replayed production approval")
