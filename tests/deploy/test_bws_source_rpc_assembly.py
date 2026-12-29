@@ -672,3 +672,29 @@ def test_prod_source_installation_requires_bound_approval(tmp_path, monkeypatch,
         assert calls == ["admitted"]
         assert result["status"] == "refused_before_backup" and result["prebackup_gate"] == "caller_census"
         assert json.loads(case.receipt.read_bytes()) == result
+
+
+def _prod_rehearsal(tmp_path, fault, generation):
+    from tests.deploy.bws_fixture_support import _protected_temp_path
+
+    with _protected_temp_path(tmp_path, repository_root=Path(__file__).resolve().parents[2]) as work:
+        subprocess.run(
+            [sys.executable, "-I", "-B", str(Path(__file__).with_name("bws_prod_rehearsal.py")), fault, generation],
+            cwd=work, env={"PATH": os.defpath, "HOME": str(work)}, check=True, timeout=100,
+        )
+
+
+@pytest.mark.parametrize("generation", ["legacy", "shared"])
+def test_prod_shared_installer_transition_rehearsal(tmp_path, generation):
+    _prod_rehearsal(tmp_path, "none", generation)
+
+
+@pytest.mark.parametrize("fault", [
+    "ownership", "template", "duplicate", "database", "grant", "dropin", "stop", "replace", "final", "receipt",
+    "shared-restore",
+])
+def test_prod_shared_installer_failure_rehearsal(tmp_path, fault):
+    if fault == "shared-restore":
+        _prod_rehearsal(tmp_path, "replace", "shared")
+    else:
+        _prod_rehearsal(tmp_path, fault, "legacy")

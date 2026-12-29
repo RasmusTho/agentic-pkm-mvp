@@ -1,4 +1,4 @@
-"""Synthetic boundary tests for the fixed DEV/TEST BWS unit lifecycle."""
+"""Synthetic boundary tests for the fixed BWS unit lifecycle."""
 from __future__ import annotations
 
 import base64
@@ -26,6 +26,25 @@ def _root(path: str, inode: int) -> dict[str, int | str]:
         "gid": 0,
         "mode": 0o755,
     }
+
+
+def test_prod_ownership_assignment_requires_one_exact_canonical_directory(monkeypatch):
+    key = 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'
+    path = '/var/lib/synthetic'
+    assignment = f'{key}={path}'
+    monkeypatch.delenv(key, raising=False)
+    assert lifecycle._prod_ownership_assignment([]) is None
+    with pytest.raises(lifecycle._OldQualificationRefusal):
+        lifecycle._prod_ownership_assignment([assignment])
+    monkeypatch.setenv(key, path)
+    assert lifecycle._prod_ownership_assignment([assignment]) == assignment
+    for loaded in ([], [assignment, assignment], [assignment + '-other']):
+        with pytest.raises(lifecycle._OldQualificationRefusal):
+            lifecycle._prod_ownership_assignment(loaded)
+    for invalid in ('', '/', 'relative', '/a/../b', '/a/.', '//a', '/a/', '/a b', '/a/%i', '/a/$HOME'):
+        monkeypatch.setenv(key, invalid)
+        with pytest.raises(lifecycle._OldQualificationRefusal):
+            lifecycle._prod_ownership_assignment([f'{key}={invalid}'])
 
 
 def _qualified_service(monkeypatch, *, token: str | None = None):

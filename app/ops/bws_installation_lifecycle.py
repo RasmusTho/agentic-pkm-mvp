@@ -179,6 +179,20 @@ def _dropin_selector_refuse(category: str) -> NoReturn:
     ) from None
 
 
+def _prod_ownership_assignment(environment: list[str]) -> str | None:
+    """Bind the service override to the ledger checked by native host preflight."""
+    key = 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'
+    loaded = [entry for entry in environment if entry.startswith(key + '=')]
+    directory = os.environ.get(key)
+    if directory is None and not loaded:
+        return None
+    if (directory is None or loaded != [key + '=' + directory]
+            or re.fullmatch(r'(?:/[A-Za-z0-9_.+-]+)+', directory) is None
+            or any(part in {'.', '..'} for part in directory.split('/'))):
+        _refuse('root_control')
+    return loaded[0]
+
+
 def _preserved_path_assignment(raw: bytes) -> str:
     # One existing regex, not a second syntax classifier.
     match = re.fullmatch(rb'\[Service\]\nEnvironment=(PATH=[A-Za-z0-9_./:+-]+|"PATH=[A-Za-z0-9_./:+-]+")\n', raw)
@@ -264,7 +278,8 @@ class _ControlPathBinding:
 
     def __init__(self, control: dict[str, Any], slots: tuple[str, ...],
                  footprint: tuple[dict[str, Any], ...], effect_parents: tuple[str, ...],
-                 selected_dropins: tuple[str, ...] = ()) -> None:
+                 selected_dropins: tuple[str, ...] = (), *, ownership: str | None = None) -> None:
+        self.ownership = ownership
         self.control, self.slots, self.footprint = control, slots, footprint
         self.effect_parents = effect_parents
         self.selected_dropins = selected_dropins
@@ -489,6 +504,7 @@ class _ControlPathBinding:
             selected_projection: list[tuple[str, str, str]] = []
             remaining = _DROPIN_MAX_BYTES
             assignment: str | None = None
+            ownership_seen = False
             for path, fd, identity in selected_files:
                 # One shared budget and one sentinel for the entire walk,
                 # including growth/short-read/grammar failures.
@@ -500,11 +516,23 @@ class _ControlPathBinding:
                     refuse('returned_length', 'selected_content')
                 if self._input_identity(path, fd, mode=mode, role='content') != identity:
                     refuse('post_read_version', 'selected_content')
+                if self.ownership is not None and raw in (
+                    f'[Service]\nEnvironment={self.ownership}\n'.encode('ascii'),
+                    f'[Service]\nEnvironment="{self.ownership}"\n'.encode('ascii'),
+                ):
+                    if (ownership_seen or path.rpartition('/')[0] !=
+                            f'{_SYSTEMD_DIRECTORY}/yggdrasil-bws-deploy@prod.service.d'):
+                        refuse('assignment_disagreement', 'selected_content')
+                    ownership_seen = True
+                    selected_projection.append((path, hashlib.sha256(raw).hexdigest(), self.ownership))
+                    continue
                 current_assignment = _preserved_path_assignment(raw)
                 if assignment is not None and current_assignment != assignment:
                     refuse('assignment_disagreement', 'selected_content')
                 assignment = current_assignment
                 selected_projection.append((path, hashlib.sha256(raw).hexdigest(), assignment))
+            if self.ownership is not None and not ownership_seen:
+                refuse('assignment_disagreement', 'selected_content')
             control_fd = opened[self.control['path']][0]
             for name in ('app', 'scripts'):
                 site = ('loader_' + name, 'stat_unknown')
@@ -1368,6 +1396,7 @@ class FixedBwsService:
         expected_empty_control_root = (
             self.control if self.control_inventory_empty else None
         )
+        ownership = _prod_ownership_assignment(environment) if self.channel == 'prod' else None
         if (self.control_inventory_empty
                 and any(value.startswith('PATH=') and CONTROL_DIRECTORY in value for value in environment)
                 and not any(not value.startswith('PATH=') and CONTROL_DIRECTORY in value
@@ -1453,14 +1482,15 @@ class FixedBwsService:
                 try:
                     self.control_path_binding = _ControlPathBinding(
                         self.control, slots, self.installation_footprint, self.installation_effect_parents,
-                        selected_dropins,
+                        selected_dropins, ownership=ownership,
                     )
                 except Exception:
                     _root_control_refuse('construction_unknown', mode=mode, role='binding')
             else:
                 if self.control_path_binding.slots != slots:
                     _root_control_refuse('slots_changed', mode=mode, role='binding')
-                if self.control_path_binding.selected_dropins != selected_dropins:
+                if (self.control_path_binding.selected_dropins != selected_dropins
+                        or self.control_path_binding.ownership != ownership):
                     _root_control_refuse('selection_changed', mode=mode, role='binding')
             projection = self.control_path_binding.revalidate()
             if selected_dropins:
@@ -1469,6 +1499,9 @@ class FixedBwsService:
                 projection += (loaded_projection,)
             # Keep exact typed bytes and ordering private, bound into generations.
             return start[:3], cleanup[:3], tuple(environment), tuple(tuple(row) for row in files), projection
+        if ownership is not None:
+            # No retained file proof is available outside the captured PATH profile.
+            _refuse('root_control')
         if self.control_path_binding is not None:
             _root_control_refuse('branch_changed', mode='path_environment', role='binding')
         for side, raw in (('old', launcher), ('proposed', self.launcher_after)):
@@ -1724,13 +1757,16 @@ class FixedBwsService:
         self.phase = 'new_kernel_checked'
         self.stop_new()
 
-    def start_restored_old(self) -> None:
-        """Start the exact old source only after the caller proved same-handle restore."""
+    def require_restored_stopped(self) -> None:
         # The restored launcher is no longer the candidate that the ordinary
         # stopped phases require, so re-prove the stop against the old one.
         if self.phase not in {'stopped_checked', 'new_stopped_checked'}:
             _refuse()
         self._stopped(restored=True)
+
+    def start_restored_old(self) -> None:
+        """Start the exact old source only after the caller proved same-handle restore."""
+        self.require_restored_stopped()
         if self._launcher_bytes() != self.launcher_before:
             _refuse()
         if self.channel == 'prod':
