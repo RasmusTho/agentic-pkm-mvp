@@ -62,7 +62,7 @@ def test_devui_gateway_admission_owner_docs_preserve_security_and_topology() -> 
     for fragment in (
         "tests/ops/test_prod_devui_gateway_config.py",
         "tests/companion_ui/test_devui_gateway_admission.py",
-        "tests/builderops/test_devui_runtime.py",
+        "tests/api/test_devui_api.py",
         "exact-head CI",
     ):
         assert fragment in strategy, fragment

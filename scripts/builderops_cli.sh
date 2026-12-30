@@ -13,7 +13,8 @@
 #     --source-ref github_issue:#1234 --json
 #   scripts/builderops_cli.sh builderops append-receipt ...
 #
-# The ``builderops`` subcommand name must be the first argument.
+# The ``builderops`` subcommand name must be the first argument so that the
+# invocation mirrors ``python3 -m app.cli builderops ...``.
 #
 # Environment:
 #   BUILDEROPS_DB_PATH   — override the SQLite DB path (optional)

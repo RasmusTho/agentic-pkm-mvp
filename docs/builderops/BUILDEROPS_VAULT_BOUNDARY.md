@@ -4,7 +4,7 @@ Authority: Documents the #1503 controlled boundary over the BuilderOps store. St
 Owner: BuilderOps governance
 Temporal class: operational
 Review cadence: event-driven
-Source of truth: app/builderops/boundary.py, app/planner/tools.py, docs/settings/tools/mcp.builderops.*.yaml
+Source of truth: app/builderops/boundary.py, app/api/routes/builderops.py, app/planner/tools.py, docs/settings/tools/mcp.builderops.*.yaml
 Last reviewed: 2026-06-01
 Last verified against: issue #1503
 
@@ -14,9 +14,15 @@ Last verified against: issue #1503
 
 #1503 exposes a controlled local boundary over BuilderOps Vault records for agent use.
 
-The Product-hosted HTTP API (`/api/builderops/*`) was removed in #7097. Local use goes through
-`python -m app.builderops builderops ...`; remote use goes through the authenticated control-plane
-service (`docs/BUILDEROPS_CONTROL_PLANE/README.md`).
+The HTTP API is mounted under `/api/builderops/*`:
+
+- `GET /api/builderops/health`
+- `GET /api/builderops/records?type=<object_type>`
+- `GET /api/builderops/records/{record_id}`
+- `POST /api/builderops/worklogs`
+- `POST /api/builderops/learning-signals`
+- `POST /api/builderops/promotion-intents`
+- `POST /api/builderops/receipts`
 
 The MCP-style tool boundary exposes these descriptor IDs:
 
@@ -27,8 +33,8 @@ The MCP-style tool boundary exposes these descriptor IDs:
 - `mcp.builderops.create_promotion_intent`
 - `mcp.builderops.append_receipt`
 
-The tool boundary uses the `BuilderOpsBoundary` facade and delegates persistence/validation to the
-BuilderOps store. It preserves actor identity, idempotency keys, source refs, and receipt fields
+Both routes use the same `BuilderOpsBoundary` facade and delegate persistence/validation to the
+BuilderOps store. They preserve actor identity, idempotency keys, source refs, and receipt fields
 instead of bypassing the store layer.
 
 ## Agent Safety
@@ -57,8 +63,8 @@ work is handled by the separate promotion gateway, not by autonomous MCP/API cal
 
 ## Tool Execution
 
-No Product entrypoint supplies `BuilderOpsMCPBinding`: `python -m app.cli ask` refuses a Builder tool
-call. A Builder consumer must supply the binding explicitly. Real `mcp.builderops.*` execution requires `mcp_builderops_enable` and an
+The CLI composes the orchestrator with `BuilderOpsMCPBinding`. Other consumers must supply the
+binding explicitly. Real `mcp.builderops.*` execution requires `mcp_builderops_enable` and an
 `allowed_mcp_tools` list containing the exact tool ID. If `builderops_db_path` is set in tool
 settings, the boundary uses that database. Otherwise normal BuilderOps path resolution applies.
 

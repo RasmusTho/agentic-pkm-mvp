@@ -915,7 +915,7 @@ def build_registry(
     GitHub plane (BOPS-COCKPIT-03, #4450): tests pass a fake ``github_reader``
     so no test performs network I/O; ``github_repo`` carries no fallback to
     an ambient env var here (mirroring ``deploy_receipt_dir`` — the caller,
-    ``app/builderops/devui_sources.py``, is solely responsible for resolving
+    ``app/api/routes/cockpit.py``, is solely responsible for resolving
     ``COCKPIT_GITHUB_REPO``), so a direct call with ``github_repo=None``
     always refuses, deterministically, with no environment dependence.
     ``docs_root``/``capabilities_yaml_path``/``matrix_path`` are the same kind
@@ -1079,7 +1079,7 @@ def compose_registry(
         # watermark at the instant it reads, so `dispatcher-store` is either
         # fresh or unavailable and can never be stale. That matters beyond
         # bookkeeping — `countable: false` already means "no cards either" to
-        # consumers of this payload (no body is rendered
+        # the delivered surface (`app/web/static/cockpit.js` renders no body
         # for an uncountable band), so emitting an uncountable band that still
         # carries items would hide cards, which is exactly what "withdraw the
         # count, never the card" forbids. Withdrawal therefore applies only to

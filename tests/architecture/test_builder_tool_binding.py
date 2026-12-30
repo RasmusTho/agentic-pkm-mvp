@@ -99,25 +99,21 @@ assert not any(n == "app.builderops" or n.startswith("app.builderops.") for n in
     )
     assert result.returncode == 0, result.stderr
 
-    # Compose the real Builder binding explicitly; the Product CLI no longer supplies one.
+    # Exercise the actual CLI composition, including the real store and orchestration.
     import app.cli as cli_module
     import app.orchestrator.handler as handler_module
 
     db = tmp_path / "builder.sqlite3"
     plan = _plan(db)
-    Orchestrator(executor=MockPlanExecutor(mcp_tool_binding=BuilderOpsMCPBinding())).run_plan(plan)
-    records = SqliteBuilderOpsStore(db).list_records("AgentWorklog")
-    assert len(records) == 1
-    assert records[0]["created_by"] == _args()["created_by"]
-    assert records[0]["source_refs"] == _args()["source_refs"]
-
-    # The same Builder call planned through the Product CLI is refused and writes nothing.
     store = MemoryPlanStore()
     monkeypatch.setattr(handler_module, "plan_for_event", lambda event, ctx: plan)
     monkeypatch.setattr(handler_module, "get_plan_store", lambda: store)
     cli_result = CliRunner().invoke(cli_module.cli, ["ask", "synthetic question"])
-    assert "MCP tool binding unavailable" in f"{cli_result.output}{cli_result.exception}"
-    assert SqliteBuilderOpsStore(db).list_records("AgentWorklog") == records
+    assert cli_result.exit_code == 0, (cli_result.output, cli_result.exception)
+    records = SqliteBuilderOpsStore(db).list_records("AgentWorklog")
+    assert len(records) == 1
+    assert records[0]["created_by"] == _args()["created_by"]
+    assert records[0]["source_refs"] == _args()["source_refs"]
 
     # Swap the implementation while retaining the same consumer and plan.
     class Substitute:

@@ -4,13 +4,8 @@ Doc role: Capability specification directory README and owner doc for the cockpi
 
 # BuilderOps Cockpit
 
-> **Current surface (#7097):** the Product-hosted `/cockpit` page and `GET /api/cockpit/registry`
-> route were removed when Builder code left the Product application. The join itself
-> (`app/builderops/cockpit_registry.py`) is unchanged and is read by the managed DevUI through
-> `app/builderops/devui_sources.py`. Route, static-page, and page-test references in this directory
-> describe the delivered v1 surface and are kept as its specification history.
-
-A **read-time join** over existing builder authorities. The surface owns no plane, no queue, no register, and no decision
+A **read-time join** over existing builder authorities, served at `/cockpit` with its payload at
+`GET /api/cockpit/registry`. The surface owns no plane, no queue, no register, and no decision
 right. Every row it shows has a named source and a read time, and nothing it renders survives a
 reload.
 

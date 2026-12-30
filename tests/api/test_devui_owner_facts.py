@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import copy
-import json
 from datetime import datetime, timezone
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.app import app
+from app.api.routes import devui
 from app.builderops.control_plane.client import BuilderOpsControlPlaneClient
-from app.builderops.devui_focus import compose_focus_view
 from app.builderops.devui_focus_inputs import read_focus_inputs
-from app.builderops.devui_overview import compose_overview_view
-from app.builderops.devui_overview_inputs import bind_visual_focus_targets, derive_overview_inputs
-from app.builderops.devui_owner_facts import owner_fact_trust, read_owner_fact_transport
 from app.builderops.control_plane import service as control_service
 from app.builderops import devui_sources
 from tests.builderops import inquiry_operation_fixture
@@ -24,23 +20,6 @@ from tests.builderops.test_owner_fact_producers import REPO, SUBJECT, owner_writ
 from tests.builderops.test_devui_overview import _composition
 
 pytestmark = pytest.mark.pg
-
-
-def _overview() -> tuple[dict[str, Any], str]:
-    """Compose Overview as the managed DevUI does; only the unrelated planes are fixed."""
-    snapshot = copy.deepcopy(_composition())
-    owner_facts = read_owner_fact_transport()
-    snapshot["providers"]["owner_facts"] = owner_fact_trust(owner_facts, snapshot["captured_at"])
-    view = compose_overview_view(composition=snapshot, candidates=bind_visual_focus_targets(derive_overview_inputs(
-        work_provider=snapshot["providers"].get("work"),
-        receipt_provider=snapshot["providers"].get("vm102_evidence"),
-        owner_fact_provider=owner_facts)))
-    return view, json.dumps(view, separators=(",", ":"), ensure_ascii=False)
-
-
-def _focus(issue: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    view = compose_focus_view(**read_focus_inputs(SUBJECT, repository=REPO, issue_reader=lambda repo, number: issue))
-    return view, json.dumps(view, separators=(",", ":"), ensure_ascii=False)
 
 
 def test_production_reads_use_source_facts_without_label_or_model_inference(owner_writer, monkeypatch):  # noqa: F811
@@ -55,18 +34,22 @@ def test_production_reads_use_source_facts_without_label_or_model_inference(owne
     monkeypatch.setenv("BUILDEROPS_API_TOKEN", "owner-test-only-key")
     monkeypatch.setenv("DEVUI_REPOSITORY", REPO)
     monkeypatch.setenv("DEVUI_BUILDEROPS_AUTHORITY_EPOCH", str(w.authority_epoch))
-    _, overview_text = _overview()
-    assert accepted["hash"] in overview_text
-    assert '"outcome":"accepted"' in overview_text
-    assert "owner_trial" in overview_text
+    monkeypatch.setattr(devui, "compose_owner_snapshot", lambda **kwargs: copy.deepcopy(_composition()))
+    response = TestClient(app).get("/api/devui/overview")
+    assert response.status_code == 200, response.text
+    assert accepted["hash"] in response.text
+    assert '"outcome":"accepted"' in response.text
+    assert "owner_trial" in response.text
     issue = {"number": 5404, "title": "Source subject", "body": "## Context\nDeclared only.\n\n## Acceptance Criteria\n- [ ] Exact source only. Verify: owner source\n",
              "state": "open", "updated_at": w.binding()["observed_at"],
              "html_url": "https://github.com/example/fixture/issues/5404",
              "labels": [{"name": "agent:needs-human"}]}
-    focus, focus_text = _focus(issue)
-    assert accepted["hash"] in focus_text
-    assert "Owner decision: accepted" in focus_text
-    assert focus["next_legal_step"]["legality"] == "unavailable"
+    monkeypatch.setattr(devui, "read_focus_inputs", lambda subject: read_focus_inputs(subject, repository=REPO, issue_reader=lambda repo, number: issue))
+    focus = TestClient(app).get("/api/devui/focus", params={"subject": SUBJECT})
+    assert focus.status_code == 200, focus.text
+    assert accepted["hash"] in focus.text
+    assert "Owner decision: accepted" in focus.text
+    assert focus.json()["next_legal_step"]["legality"] == "unavailable"
     # Publish a real source-validated inquiry ask through the existing action
     # boundary. The finite graph fakes only host/provider I/O; no inquiry starts.
     monkeypatch.setattr(inquiry_operation_fixture, "REPOSITORY", REPO)
@@ -88,10 +71,10 @@ def test_production_reads_use_source_facts_without_label_or_model_inference(owne
     assert published.json()["action_effects"] == [] and graph.launches == 0
     monkeypatch.setattr(BuilderOpsControlPlaneClient, "__init__", lambda self, config, **kwargs: original_init(self, config, http_client=graph.http, max_retries=0))
     monkeypatch.setenv("BUILDEROPS_API_TOKEN", "owner-fixture")
-    asks, asks_text = _overview()
-    assert len(asks["needs_you"]) == 1, asks_text
-    assert preview["proposal"]["proposal_hash"] in asks_text
-    assert "Canonical owner ask: Start or Hold" in asks_text
+    asks = TestClient(app).get("/api/devui/overview")
+    assert asks.status_code == 200 and len(asks.json()["needs_you"]) == 1, asks.text
+    assert preview["proposal"]["proposal_hash"] in asks.text
+    assert "Canonical owner ask: Start or Hold" in asks.text
     config = devui_sources.load_source_configuration({"DEVUI_REPOSITORY": REPO, "DEVUI_GITHUB_ENABLED": "true", "GH_CONFIG_DIR": str(graph_root),
         "BUILDEROPS_API_URL": "http://127.0.0.1:8131", "BUILDEROPS_API_TOKEN": "owner-fixture", "DEVUI_BUILDEROPS_AUTHORITY_EPOCH": str(w.authority_epoch)},
         candidate_root=graph_root / "candidate", source_sha="1" * 40)
@@ -101,25 +84,27 @@ def test_production_reads_use_source_facts_without_label_or_model_inference(owne
     profile_path = w.root / "devui-runtime-prerequisites.json"
     profile_bytes = profile_path.read_bytes()
     profile_path.unlink()
-    partial, partial_text = _overview()
-    assert len(partial["needs_you"]) == 1, partial_text
-    assert "owner_outcomes_source_unavailable" in partial_text
-    assert '"outcome":"accepted"' not in partial_text
+    partial = TestClient(app).get("/api/devui/overview")
+    assert len(partial.json()["needs_you"]) == 1, partial.text
+    assert "owner_outcomes_source_unavailable" in partial.text
+    assert '"outcome":"accepted"' not in partial.text
     partial_focus = devui_sources.read_managed_focus(config, SUBJECT)
     assert any(row["kind"] == "owner_facts_unavailable" for row in partial_focus["limitations"])
     profile_path.write_bytes(profile_bytes)
     issue["updated_at"] = datetime.now(timezone.utc).isoformat()
-    stale_ask, stale_ask_text = _overview()
-    assert stale_ask["needs_you"] == []
-    assert '"outcome":"accepted"' in stale_ask_text
+    stale_ask = TestClient(app).get("/api/devui/overview")
+    assert stale_ask.json()["needs_you"] == []
+    assert '"outcome":"accepted"' in stale_ask.text
     assert graph.launches == 0
     w.profile["version"] = "2"
     w.write_sources()
-    _, changed_text = _overview()
-    assert '"outcome":"accepted"' not in changed_text
+    changed = TestClient(app).get("/api/devui/overview")
+    assert '"outcome":"accepted"' not in changed.text
     (w.root / "devui-runtime-prerequisites.json").unlink()
-    _, unavailable_text = _focus(issue)
-    assert "owner_facts_unavailable" in unavailable_text
-    assert "Owner decision: accepted" not in unavailable_text
-    _, unavailable_overview_text = _overview()
-    assert "owner_facts_source_unavailable" in unavailable_overview_text
+    unavailable = TestClient(app).get("/api/devui/focus", params={"subject": SUBJECT})
+    assert unavailable.status_code == 200
+    assert "owner_facts_unavailable" in unavailable.text
+    assert "Owner decision: accepted" not in unavailable.text
+    unavailable_overview = TestClient(app).get("/api/devui/overview")
+    assert unavailable_overview.status_code == 200
+    assert "owner_facts_source_unavailable" in unavailable_overview.text

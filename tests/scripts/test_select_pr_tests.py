@@ -401,7 +401,7 @@ def test_governed_effect_spine_paths_select_orchestration_targets(
 
 
 def test_static_web_surface_is_owned_by_builder_system_and_companion_ui() -> None:
-    selection = select_tests(["app/web/static/index.html", "app/web/static/colors_and_type.css"])
+    selection = select_tests(["app/web/static/cockpit.html", "app/web/static/signboard.js"])
 
     assert selection.full_suite is False
     assert selection.unowned_paths == ()
@@ -2169,13 +2169,15 @@ def test_bundle_schema_and_invariant_change_selects_episodes_coverage() -> None:
 def test_api_served_static_page_change_selects_api_coverage() -> None:
     """The pages the API serves are co-owned surface, not an unowned app/ path.
 
-    `app/api/app.py` mounts `app/web/static`, so a UI-copy change must select
-    tests/api instead of failing closed (exit 2) as unowned runtime code.
-    builder_system co-owns the prefix because tests/builderops asserts token
-    adoption of the static pages (#4439 + #4406 both declare this co-ownership
-    in the subsystem map).
+    `app/api/app.py` mounts `app/web/static`, and tests/api asserts on the
+    served HTML/JS directly, so a Signboard UI-copy change must select that
+    coverage instead of failing closed (exit 2) as unowned runtime code.
+    builder_system co-owns the prefix because the static pages (signboard,
+    cockpit) render dispatcher/BuilderOps state whose regressions live in
+    tests/dispatcher and tests/builderops (#4439 + #4406 both declare this
+    co-ownership in the subsystem map).
     """
-    selection = select_tests(["app/web/static/index.html"])
+    selection = select_tests(["app/web/static/signboard.js"])
 
     assert selection.full_suite is False
     assert selection.subsystems == ("builder_system", "companion_ui")

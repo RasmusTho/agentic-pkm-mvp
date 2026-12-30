@@ -1,6 +1,6 @@
 """YDS-04 (#5630): the web Builder surfaces consume the generated Yggdrasil tokens.
 
-Covers the legacy dashboard and the CKM overview, plus the
+Covers Signboard, the legacy dashboard, the Cockpit, and the CKM overview, plus the
 managed DevUI (#5637), which loads a CSP-compatible generated token asset. Print styles
 are a deliberate exception: they switch to black-on-white for paper and are excluded
 from the hex ceiling.
@@ -29,12 +29,21 @@ DEVUI_PAGES = [DEVUI_CANDIDATE / "overview.html", DEVUI_CANDIDATE / "focus.html"
 DEVUI_LOCAL_FONT_TOKENS = {"font-ui", "font-display", "font-mono"}
 
 BUILDER_SURFACES = [
+    STATIC / "signboard.css",
+    STATIC / "signboard.html",
+    STATIC / "signboard.js",
     STATIC / "index.html",
+    STATIC / "cockpit.css",
+    STATIC / "cockpit.js",
+    STATIC / "cockpit.html",
     REPO_ROOT / "app" / "builderops" / "ckm" / "overview_html.py",
 ]
-# Pages own their base styles and load the tokens-only sheet.
+# Pages and the sheet each one loads. The Cockpit keeps the full binding sheet it
+# already used; the others own their base styles and load the tokens-only sheet.
 PAGES = {
+    STATIC / "signboard.html": "/static/yggdrasil-tokens.css",
     STATIC / "index.html": "/static/yggdrasil-tokens.css",
+    STATIC / "cockpit.html": "/static/colors_and_type.css",
 }
 
 _HEX = re.compile(r"(?<![&\w])#[0-9a-fA-F]{6}\b|(?<![&\w])#[0-9a-fA-F]{3}\b(?![0-9a-fA-F])")

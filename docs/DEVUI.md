@@ -956,9 +956,8 @@ Delivered now:
   qualification, VM102 deployment, owner pilot or acceptance;
 - CKM core, query/snapshot contracts, and generated Development Overview;
 - static, inert CKM Cockpit Direction B;
-- the BuilderOps Cockpit join as a fresh, read-only work register behind Overview (its Product page
-  `/cockpit` was removed in #7097);
-- `devui.composition.v1`, a per-request projection that preserves
+- BuilderOps Cockpit `/cockpit` as a fresh, read-only work register;
+- `devui.composition.v1` at GET `/api/devui/composition`, a per-request projection that preserves
   independent Cockpit and CKM authority, snapshots, completeness, and typed refusals without
   persistence or mutation;
 - `devui.discovery-projection.v1`, a pure source-declared discovery composer over the existing
@@ -1027,11 +1026,6 @@ Delivered now:
   repository evidence only and adds no source, schema, API, persistence, deployment, or owner-
   acceptance authority; and
 - the BuilderOps API/PostgreSQL control-plane implementation and independent package boot.
-
-> **#7097:** the Product API no longer serves `/api/devui/*`; the managed DevUI on its own Builder
-> image is the only API. The Companion gateway described below still exists but has no Product
-> upstream, so its DevUI pages report an upstream error until the gateway is removed
-> (#7104, required before the next PROD deploy).
 
 The production Companion transport prerequisite for the existing Overview and Focus reads is
 delivered by #4841: `127.0.0.1:8113` loopback host publication, local-Host/no-forwarded admission,
