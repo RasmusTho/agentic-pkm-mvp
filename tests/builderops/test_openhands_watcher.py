@@ -714,28 +714,44 @@ def test_lease_keeper_renews_real_sqlite_and_worktree_registration(tmp_path, mon
 
 def test_heartbeat_failure_during_finish_fences_publication(authorized_run, monkeypatch):
     directory, worktree, state, _, _, calls = authorized_run
-    heartbeat_failed = threading.Event()
+    renewed_before_commit = threading.Event()
+    finish_started = threading.Event()
+    guard_reached = threading.Event()
     renewals = []
+    original_commit = watcher._commit
     monkeypatch.setattr(watcher, "_LeaseKeeper", REAL_KEEPER)
 
     def renew(self):
         renewals.append(True)
-        if len(renewals) > 1:
-            heartbeat_failed.set()
-            raise ValueError("lease expired")
-        return 0.01
+        if len(renewals) == 1:
+            return 0
+        if len(renewals) == 2:
+            renewed_before_commit.set()
+            return 0
+        assert finish_started.wait(5)
+        raise ValueError("lease expired")
+
+    def commit(*args, **kwargs):
+        assert renewed_before_commit.wait(5)
+        return original_commit(*args, **kwargs)
 
     def finish(*args, **kwargs):
-        assert heartbeat_failed.wait(2)
-        with kwargs["executor"].keeper.lock:
+        finish_started.set()
+        keeper = kwargs["executor"].keeper
+        keeper.thread.join(5)
+        assert not keeper.thread.is_alive() and keeper.error == "lease expired"
+        with keeper.lock:
+            guard_reached.set()
             kwargs["guard"]()
-        pytest.fail("publication continued after lease failure")
+            pytest.fail("publication continued after lease failure")
 
     monkeypatch.setattr(REAL_KEEPER, "renew", renew)
+    monkeypatch.setattr(watcher, "_commit", commit)
     monkeypatch.setattr(factory, "_finish", finish)
     watcher.run(Path("/install"), directory, state["issue"], factory.FACTORY_ROOT, worktree.parent)
     result = watcher.status(directory)
-    assert len(renewals) >= 2 and result["status"] == "pending"
+    assert renewed_before_commit.is_set() and finish_started.is_set() and guard_reached.is_set()
+    assert len(renewals) == 3 and result["status"] == "pending"
     assert result["heartbeat"]["status"] == "failed" and "lease expired" in result["heartbeat"]["reason"]
     assert sum("commit" in call for call in calls) == 1
 
