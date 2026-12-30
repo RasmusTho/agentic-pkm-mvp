@@ -1838,6 +1838,7 @@ alerted state pending the one-time key setup and the prod restore (#4282).
 
 ## Runtime health: watcher → DB outbox → worker
 - Watcher heartbeat: `WATCHER_HEARTBEAT_PATH` (default `/app/tmp/watcher_heartbeat.json` in containers, `tmp/watcher_heartbeat.json` on host).
+- On the shared runtime volume, the root instance initializer migrates a stale root-owned watcher heartbeat to the runtime identity. Unsafe entries are refused. See `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Root-owned image bake vs. host-uid-remapped runtime user` for the ownership boundary.
 - Worker heartbeat: `WORKER_HEARTBEAT_PATH` (default `/app/tmp/worker_heartbeat.json`).
 - DB outbox: check the `outbox` table for recent `ingest.vault.changed` and `panel.*` events; the worker should mark `delivered_at`.
 - JSONL audit: `INDEX_OUTBOX_PATH` should append lines, but it is not the worker queue.

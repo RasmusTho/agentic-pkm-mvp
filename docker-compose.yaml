@@ -176,10 +176,13 @@ services:
       - "./scripts/export_runtime_env.sh:/run/principal-fence-native-producers/scripts/export_runtime_env.sh:ro"
     command:
       - /bin/bash
+      - -p
       - -c
       - >-
-        bash /app/scripts/prepare_instance_state_permissions.sh
+        export PATH=/usr/local/bin:/usr/bin:/bin;
+        /bin/bash -p /app/scripts/prepare_instance_state_permissions.sh
         /app/instance-state /app/instance-ownership
+        && /usr/local/bin/python -I -S /app/app/watcher/prepare_heartbeat_ownership.py
     environment:
       LOCAL_UID: ${LOCAL_UID:-0}
       LOCAL_GID: ${LOCAL_GID:-0}
