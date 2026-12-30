@@ -294,7 +294,7 @@ def test_concurrent_heartbeat_initializers_do_not_overwrite_each_other(
         assert replacing.wait(5)
         second = pool.submit(migrate)
         first.result(timeout=10)
-        with pytest.raises(ValueError, match="changed before migration"):
+        with pytest.raises(BlockingIOError):
             second.result(timeout=10)
     assert target.read_bytes() == b'{"ts": 123.0}'
     assert list(directory.iterdir()) == [target]

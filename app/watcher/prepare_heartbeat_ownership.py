@@ -64,7 +64,7 @@ def _migrate_heartbeat(directory_fd: int, uid: int, gid: int) -> None:
     try:
         # Serialize simultaneous initializers on the old inode. A waiter must
         # recheck the name after acquiring the lock because it may be replaced.
-        fcntl.flock(source_fd, fcntl.LOCK_EX)
+        fcntl.flock(source_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = os.stat(_HEARTBEAT, dir_fd=directory_fd, follow_symlinks=False)
         if _fingerprint(current) != _fingerprint(initial):
             raise ValueError("watcher heartbeat changed before migration")
