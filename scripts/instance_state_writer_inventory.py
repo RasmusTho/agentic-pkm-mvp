@@ -960,6 +960,38 @@ def _canonical_mounts(mounts: object) -> object:
     return sorted(mounts, key=lambda entry: json.dumps(entry, sort_keys=True))
 
 
+def _app_local_store_mount(store_path: str, mounts: object, container_id: str) -> str:
+    """Identify the backing mount, or keep the store private to this container."""
+    if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
+        raise InventoryError("docker legacy owner source inventory is malformed")
+    # Match the most specific destination first. A nested mount (even a tmpfs
+    # without a host Source) hides the shared runtime volume below it.
+    if not store_path.startswith("/") or posixpath.normpath(store_path) != store_path:
+        return container_id
+    path = Path(store_path)
+    covering = [
+        mount
+        for mount in mounts
+        if isinstance(mount.get("Destination"), str)
+        and mount["Destination"].startswith("/")
+        and path.is_relative_to(mount["Destination"])
+    ]
+    if not covering:
+        return container_id
+    mount = max(covering, key=lambda item: len(item["Destination"]))
+    source = mount.get("Source")
+    if (
+        mount.get("Type") not in ("volume", "bind")
+        or not isinstance(source, str)
+        or not source.startswith("/")
+    ):
+        return container_id
+    return json.dumps(
+        {key: mount.get(key) for key in ("Type", "Name", "Driver", "Source", "Destination", "Subpath")},
+        sort_keys=True,
+    )
+
+
 def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
     ids_output = _run_checked(
         ["docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}}"],
@@ -983,15 +1015,14 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
         raise InventoryError("docker legacy owner source inventory is malformed")
     owners: list[LegacyOwnerRecord] = []
     fingerprints: list[str] = []
-    stores: dict[tuple[str, str, str], bytes | None] = {}
     inspected_ids: set[str] = set()
     # One app-local store is shared by every writer that mounts the same runtime
     # tmp volume, but not every writer mounts the legacy /app/vault alias (the
     # PROD watcher mounts the vault at its host path only). Such a writer cannot
     # reach that root; it must still resolve through some writer reading the same
     # store, so an alias no writer mounts stays fail-closed (#6964).
-    app_local_resolved: set[tuple[str, str, str]] = set()
-    app_local_unresolved: set[tuple[str, str, str]] = set()
+    app_local_resolved: set[tuple[str, str, str, str, str]] = set()
+    app_local_unresolved: set[tuple[str, str, str, str, str]] = set()
     for item in payload:
         if not isinstance(item, dict):
             raise InventoryError("docker legacy owner source inventory is malformed")
@@ -1022,18 +1053,17 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
                 else "/app/tmp/agentic-pkm/app-local.md"
             )
         canonical_mounts = _canonical_mounts(mounts)
-        store_key = (channel, store_path, json.dumps(canonical_mounts, sort_keys=True))
-        if store_key not in stores:
-            stores[store_key] = _docker_copy_file(container_id, store_path)
-        raw_store = stores[store_key]
+        raw_store = _docker_copy_file(container_id, store_path)
         if raw_store is not None:
+            backing = _app_local_store_mount(store_path, mounts, container_id)
             store_digest = hashlib.sha256(raw_store).hexdigest()
             for root in _parse_app_local_roots(raw_store, domain=channel, source="docker_app_local"):
+                key = (channel, backing, store_path, store_digest, str(root))
                 translated = _translate_container_root(root, mounts)
                 if translated is None:
-                    app_local_unresolved.add((channel, store_digest, str(root)))
+                    app_local_unresolved.add(key)
                     continue
-                app_local_resolved.add((channel, store_digest, str(root)))
+                app_local_resolved.add(key)
                 owners.append(LegacyOwnerRecord(channel, str(translated), source="docker_app_local"))
         fingerprints.append(
             hashlib.sha256(

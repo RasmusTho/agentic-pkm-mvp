@@ -1,4 +1,4 @@
-"""Synthetic boundary tests for the fixed DEV/TEST BWS unit lifecycle."""
+"""Synthetic boundary tests for the fixed BWS unit lifecycle."""
 from __future__ import annotations
 
 import base64
@@ -26,6 +26,25 @@ def _root(path: str, inode: int) -> dict[str, int | str]:
         "gid": 0,
         "mode": 0o755,
     }
+
+
+def test_prod_ownership_assignment_requires_one_exact_canonical_directory(monkeypatch):
+    key = 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'
+    path = '/var/lib/synthetic'
+    assignment = f'{key}={path}'
+    monkeypatch.delenv(key, raising=False)
+    assert lifecycle._prod_ownership_assignment([]) is None
+    with pytest.raises(lifecycle._OldQualificationRefusal):
+        lifecycle._prod_ownership_assignment([assignment])
+    monkeypatch.setenv(key, path)
+    assert lifecycle._prod_ownership_assignment([assignment]) == assignment
+    for loaded in ([], [assignment, assignment], [assignment + '-other']):
+        with pytest.raises(lifecycle._OldQualificationRefusal):
+            lifecycle._prod_ownership_assignment(loaded)
+    for invalid in ('', '/', 'relative', '/a/../b', '/a/.', '//a', '/a/', '/a b', '/a/%i', '/a/$HOME'):
+        monkeypatch.setenv(key, invalid)
+        with pytest.raises(lifecycle._OldQualificationRefusal):
+            lifecycle._prod_ownership_assignment([f'{key}={invalid}'])
 
 
 def _qualified_service(monkeypatch, *, token: str | None = None):
@@ -143,7 +162,7 @@ def test_config_authenticates_fixed_control_root_without_launcher_or_unit_hint(m
         service._config()
 
 
-def test_unit_selection_is_fixed_to_dev_or_test():
+def test_unit_selection_refuses_unowned_prod_and_arbitrary_services():
     with pytest.raises(RuntimeError, match="bws_lifecycle_unproven"):
         lifecycle.FixedBwsService(unit="yggdrasil-bws-deploy@prod.service", channel="prod")
     with pytest.raises(RuntimeError, match="bws_lifecycle_unproven"):
@@ -219,6 +238,8 @@ def test_cleanup_caller_census_ignores_fixed_non_cleanup_and_other_channel_proce
         (lifecycle.RUNTIME + "\0" + lifecycle.LAUNCHER + "\0cleanup\0prod\0").encode()
     )
     lifecycle.require_no_cleanup_callers("dev")
+    with pytest.raises(RuntimeError, match="bws_lifecycle_unproven"):
+        lifecycle.require_no_cleanup_callers("prod")
 
 
 def test_cleanup_caller_census_refuses_other_dev_rpc_and_allows_current_transaction(monkeypatch, tmp_path):

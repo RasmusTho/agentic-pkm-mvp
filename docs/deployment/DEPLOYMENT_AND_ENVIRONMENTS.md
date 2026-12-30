@@ -603,6 +603,12 @@ a private receipt bound to the deployment/quiescence proof. The Docker deploymen
 that bound result and its opaque identity evidence; it does not directly resolve host-only paths or
 re-run `root.is_dir()` inside `instance-state-init`.
 
+A writer missing the legacy `/app/vault` alias can rely on another writer's mapping only
+when both read the same settings path and contents on the same backing mount in the same
+channel. The most specific mount covering the file determines which store the writer reads.
+If Docker cannot establish sharing, each writer must resolve its own roots. Identical settings
+in separate stores do not establish shared ownership.
+
 After finalization, an API, worker, watcher, or Heimdal capture watcher whose selected canonical
 root is visible through a container remount but has a different local inode may admit the already
 registered active binding only by loading that same private receipt, validating its digest, channel,
@@ -1481,6 +1487,12 @@ This is a structural mismatch: any code path that lazily creates a directory und
 - **`/app/tmp`** — the shared scratch/heartbeat/outbox surface (#2991), also backed at runtime by the `runtime-tmp` named volume mounted into api/worker/watcher (mount does not imply ownership by itself; the Dockerfile still pre-creates and chmods the mount point so a fresh, unmounted `/app/tmp` — e.g. bare-metal or a container without the volume — is also writable).
 - **`/app/runtime`** — the parent of every `runtime/<subdir>/...` receipt/state path defaulted by `app/**` modules (ask synthesis, expansion-gate, agent-memory, relevance, builderops, dispatcher, orientation, panel, proposals — `git grep 'Path("runtime/'`). None of these subdirectories are tracked in git (`.gitignore` lines 51-65), so `/app/runtime` does not exist in the image at all until first write; without the fix it fails the **first** `POST /api/ask` (or any other receipt-emitting request) on every freshly recreated container with `PermissionError: runtime/activation/ask_synthesis_receipts.jsonl` (#3047).
 
+The root `instance-state-init` one-shot also migrates a stale root-owned regular
+`/app/tmp/watcher_heartbeat.json` on the shared runtime volume to the declared runtime
+UID/GID. It atomically publishes a preserved copy from private staging and refuses
+unsafe links, unexpected owners, or a source detected changing. The test overlay mounts the
+same volume at `/app/tmp-test`. Custom heartbeat paths are outside this migration.
+
 **Contract:** the `Dockerfile` bakes each such surface with `RUN mkdir -p /app/<path> && chmod 1777 /app/<path>` immediately after `COPY . .`. `chmod 1777` (world rwx + sticky bit) makes the directory writable and traversable by any uid while still preventing one uid from deleting another's files — the same property `/tmp` relies on system-wide. This is the general chokepoint for the defect class: a new root-owned runtime-writable path gets its own `mkdir -p && chmod 1777` line at that Dockerfile location rather than a bespoke per-module workaround. It applies identically to `dev`/`test`/`prod` because the image is byte-identical across channels (see the identity invariant above) — there is no per-channel variant of this fix.
 
 ## Gateways as managed units
@@ -1611,10 +1623,26 @@ and security exposure boundaries remain in force.
 DEV, TEST and PROD use the same root-owned files and modes. The fixed BWS launcher
 and `scripts/deploy_channel.sh` are executable at `0755`. The two sourced readers,
 `scripts/lib/deploy_channel_compose.sh` and `scripts/lib/instance_state_deployment.sh`,
-are existing application-root files at `0644`. The authenticated DEV/TEST source
+are existing application-root files at `0644`. The authenticated source
 transaction backs up, installs and verifies changed readers through the same handle
 with the same compensation rules. It omits unchanged readers and refuses missing,
 unsafe or wrong-mode readers before backup or service effects.
+
+The launcher, admission check and transaction require a clean Git checkout for
+the base Compose file and all three channel overlays. The full-source manifest
+can replace only the base file and the selected channel's overlay, alongside
+the common tooling. Both Compose targets must already be regular, singly linked,
+root-owned files at `0644`. The installer rechecks their identities before replacement.
+The generic installer has no permission to replace `docker-compose.prod.yml`.
+
+The internal read-only source preflight also supports PROD. It checks the retained
+[host configuration](../runbooks/RUNBOOK_TARS_PLATFORM.md#native-channel-host-configuration),
+terminal journal and bound request, writer census and Compose inputs. The current
+pin must match the last good deployment receipt. For a committed deployment both
+must also match the journal's revision and image digest. After a failed or aborted
+deployment an advanced pin must first be reconciled through the deployment recovery
+procedure. The proposed source revision and image are checked separately.
+This path grants no image pull, service change or source activation.
 
 All three channels take the global shared lock before importing replaceable code.
 Ordinary startup checks the persistent owners and keeps that lock until the listener
@@ -1622,8 +1650,9 @@ is ready. Ordinary calls, including deployment recovery, hold shared reservation
 through their work. Karakeep deploy and boot workers take their own reservation
 before starting and keep it through channel lock cleanup, even after a pending
 reply. An exclusive installer or an unresolved owner blocks admission.
-Only a DEV/TEST installer can grant a one-use start for its own operation. A nonempty
-PROD owner marker always fails admission.
+Only the live exclusive installer can grant a one-use start for its own operation.
+In PROD the permit binds the complete owner, including its approval digest, and the
+launcher checks the candidate caller and consumes that permit before importing code.
 
 During source replacement, `ExecStopPost` exits before importing application code.
 For ordinary cleanup it releases the import lock, probes for other holders, then
@@ -1634,12 +1663,59 @@ installation. A busy lock, missing or untrusted state, or an unresolved operatio
 makes the hook skip cleanup without creating lock files. A later stop can clean up once the locks
 and terminal evidence pass and the usual consumer and quiescence checks succeed.
 
-The source installation and installation reconciliation RPCs remain DEV/TEST-only.
-Using this installer in PROD still requires independent qualification of the
-production host, supervisor replacement and recovery, plus explicit operator approval.
-The [production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
-still require the TEST-qualified revision and immutable image, signed functional PASS,
-migration checks and human approval of the concrete plan.
+The direct PROD `source-installation` RPC requires a verified launcher from the
+exact clean candidate checkout and an already cached, revision-matched image.
+The installed generation must already protect startup and stop-hook cleanup
+across all three channels (#7032). The installer checks the deployed startup and
+cleanup handlers. It recognizes the paired launcher and admission module from
+#7032 or #7059, or the approved candidate's launcher behavior and admission
+module bytes. An unmatched bootstrap requires independent qualification.
+The caller checks the
+[production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
+through `authorize_promotion` in the deploy phase before creating an owner and
+again before backup. This verifies the approved plan, stable merge, TEST
+qualification and signed functional PASS for the exact revision and image.
+Deployment still runs its own promotion and migration checks. Release approval
+alone grants no permission to replace a service. Under the exclusive global lock
+the installer checks that no earlier deployment still holds the channel. If it
+does, ordinary deployment recovery remains available and no source owner is created.
+
+The host operator supplies two separate private records under
+`/etc/yggdrasil/bws-deploy`. Both require `channel` set to `prod`, a named
+`operator` and an active validity interval from `valid_from` (inclusive) to
+`valid_until` (exclusive) in integer Unix seconds. The records, `prod.json`
+and the plan must be root-owned, singly linked regular files at `0600` under
+protected directories. The installer refuses symlinks. No RPC field supplies
+these permissions.
+
+- `prod.source-qualification.json` uses schema `bws-prod-source-qualification.v1`.
+  It identifies the qualified `source-installation-and-recovery.v1` procedure,
+  host node name, candidate SHA and SHA-256 digests of the channel configuration
+  and currently installed launcher.
+- `prod.source-installation.json` uses schema `bws-prod-source-installation.v1`.
+  It approves the action, unique operation ID, candidate SHA, image digest and
+  bundle name. It binds the qualification bytes, absolute promotion plan path
+  and bytes, approved plan digest, release operator, stable SHA and functional
+  receipt ID. The installer rechecks the local records before staging, stopping,
+  applying source and starting. Replacing an approval cannot extend an operation.
+
+The terminal receipt binds the exact PROD owner, including the host name,
+configuration digest and identities of the application root and deployment lock
+parent. Recovery must verify that same location even after the operator records
+expire or are removed. A missing lock in a different root cannot release a hold.
+After a successful installation,
+verified restoration or proven pre-stop refusal, the installer retires the channel
+lock and saves the private owner alongside the receipt before emptying the active
+slot. Both launcher generations can then resume ordinary calls. An unproved stop or
+restoration retains the hold. A restored launcher with different bytes cannot
+authorize an old PROD restart. Use `source-installation-reconcile` only from
+the exact verified checkout and for the original operation, revision, digest and
+bundle. A missing PROD receipt remains unresolved. Recovery never reuses a grant
+to repeat an installation, start a service or apply files.
+
+Repository tests use synthetic approvals and temporary roots. Live host,
+supervisor replacement and recovery qualification and explicit operator approval
+remain separate prerequisites. No live PROD qualification is claimed.
 
 The native deployment request supports an explicit DEV/TEST-only
 `--activation-scope text-capture` on the existing automatic, existing-secrets-only
@@ -1683,12 +1759,12 @@ independently mandatory. Complete Environment bytes and ordering are bound into
 the private lifecycle/generation projection; child runtime-bin prepending is unchanged.
 
 The captured-empty PATH branch also accepts up to four ordered selected `.conf` files in
-`/etc/systemd/system/yggdrasil-bws-deploy@<dev|test>.service.d/` or the corresponding
+`/etc/systemd/system/yggdrasil-bws-deploy@<dev|test|prod>.service.d/` or the corresponding
 `yggdrasil-bws-deploy@.service.d/` template directory. Each non-hidden ASCII basename
 is selected by grammar (at most 80 characters), with no guessed name or historical
 author requirement. The protected root-owned no-follow chain must end in a regular,
 singly linked, non-executable file of at most 4096 bytes; the whole vector has one
-4096-byte accepted ceiling. Each file's entire syntax is two
+4096-byte accepted ceiling. Each PATH file's entire syntax is two
 newline-terminated lines: `[Service]` and `Environment=PATH=<value>`, optionally with
 one pair of double quotes around the complete assignment. PATH retains the above
 component bounds and admits only ASCII letters, digits, underscore, dot, slash,
@@ -1700,8 +1776,18 @@ or subsets refuse. All metadata and declared sizes are validated before content 
 one remaining-total budget plus a sentinel bounds returned bytes to 4097 per walk,
 including refusal.
 
-Every parsed assignment must exactly equal the sole typed loaded Environment PATH
-value. The existing namespace, exec, environment-import, root and trigger guards
+Every parsed PATH assignment must exactly equal the sole typed loaded Environment PATH
+value. For PROD only, the same vector may additionally contain one protected
+instance file with the same two-line syntax assigning `INSTANCE_OWNERSHIP_HOST_STATE_DIR`
+instead of PATH. An explicit override requires this file, a PATH file and exact agreement
+with both the single typed loaded assignment and the installer's environment used for
+native ledger checks. The directory must be absolute with nonempty ASCII components
+using letters, digits, dot, underscore, plus or hyphen, excluding `.` and `..`.
+The override is refused in a shared template, on another topology or when duplicated.
+All original file, count, byte and revalidation limits include this input. The unit
+and these drop-ins are never edited. See [controlled PROD adoption](../runbooks/RUNBOOK_TARS_PLATFORM.md#adopting-the-shared-prod-source-installer).
+
+The existing namespace, exec, environment-import, root and trigger guards
 remain mandatory. Additional typed evidence must show `NeedDaemonReload=false`,
 `StandardOutput=StandardError=null`, `UMask=0077`, empty `LoadCredential`, and the
 canonical encrypted-credential metadata pair `bws-machine-account-token` to
@@ -2064,7 +2150,7 @@ roots or allocating the bundle, using the same inventory peak and accounting for
 runtime descriptor. The 8194-entry manifest ceiling does not promise capacity under arbitrary
 process limits.
 
-Only the exact verified launcher's one-shot `__main__` DEV/TEST source RPC can establish a
+Only the exact verified launcher's one-shot `__main__` source RPC can establish a
 temporary soft descriptor envelope. The current kernel task census and Python thread identity must
 prove that this is the sole thread in that same process. Adequate soft capacity is a no-op. Otherwise,
 the source process raises only its own soft limit to the finite minimum of its trusted current count
@@ -2084,12 +2170,12 @@ descriptors; it does not authorize adopting an unfinished operation. No shared o
 inherit a changed envelope. This enabling support neither identifies Source19's unknown inner
 predicate nor establishes native capacity, installation or parent acceptance.
 
-The fixed DEV/TEST caller in `app.ops.bws_installation_transaction` composes those file mechanics
+The fixed source caller in `app.ops.bws_installation_transaction` composes those file mechanics
 with the existing BWS operation reservation, current writer/caller census, authenticated public
-roots, and fixed unit lifecycle. Its first-call route is a direct `rpc dev|test` invocation from a
+roots, and fixed unit lifecycle. Its first-call route is a direct `rpc dev|test|prod` invocation from a
 clean candidate checkout whose `HEAD` equals the requested revision. The request binds that checkout
 and the live RPC process, including the checkout identity and launcher-script digest. The old
-supervisor may use the legacy launcher and may not support a source-profile RPC or source-byte
+DEV/TEST supervisor may use the legacy launcher and may not support a source-profile RPC or source-byte
 loader; the transaction does not query one. It records the old process/kernel token, unit
 configuration, public-root identities, complete on-disk Python inventory under `app/` and
 `scripts/`, the old JSON contract bytes, and fixed launcher bytes. This is old-state disk evidence;
@@ -2105,7 +2191,7 @@ selected checkout and source/control roots, plus required in-root anchors, retai
 `0700`/`0755` checks. Sticky/shared or writable ancestors, symlinks, foreign owners, and a `0750`
 selected root still refuse; no-follow identity and file-mode checks are unchanged.
 
-The DEV/TEST full-source transaction permits one specific retirement (#7033). The files present
+The full-source transaction permits one specific retirement (#7033). The files present
 only in the old application Python inventory must match all 17 Python files removed by #6862.
 The installer checks their exact paths and SHA-256 digests from Git parent
 `7efe12f4ea4dc79b10e1183cc243b58271141293`, single-link regular file identities, root ownership and
@@ -2131,12 +2217,13 @@ from the remaining execution inputs, using the same reads. Before backup it veri
 against the original hashes and candidate payloads for `docker-compose.yaml` and the selected
 channel's `docker-compose.<channel>.yml`. Pre-stop checks and recovery still require the original
 snapshot. Only the successful installation's final check expects the exact planned hashes for
-changed files. Only for the pinned base-file hashes from `5a4c647bb` to `a28247820` (#7045),
-the installer also predicts the complete final census from the original observations with
-`app.workers.outbox_worker` replaced by `app.cli.outbox_worker` at the end of the rendered worker
-command. It requires this exact change. Other hash pairs require an unchanged rendered configuration.
-The worker preflight, all other rendered fields, unchanged files, other overlays, resolved
-environment, mounts and all other protected inputs must still match. Unexpected drift stops the new
+changed files. When a planned Compose file changes, the installer renders the planned contents with
+`docker compose config` before backup. It uses the installed project directory, environment files and
+overlays, and requires the rest of the snapshot to equal the original. From this it predicts the
+complete final census and execution context. The final check requires exactly that prediction, so any
+other rendered field, overlay, mount or protected input must still match. A planned change to the API
+container's resolved environment is refused before backup at `planned_writer_snapshot`, because the
+running container cannot match it. Unexpected drift stops the new
 generation and retains ownership evidence. Ordinary source operations retain the complete
 execution fingerprint. The terminal deployment's revision and image may differ from the separately
 verified requested candidate. An ordinary existing-secrets terminal plan may omit authority cutover.
@@ -2149,7 +2236,7 @@ transitioning writers, and changed configuration or census refuse before backup 
 later drift retains the existing exact-generation stop and unresolved-owner behavior. These
 repository checks do not qualify live installation or parent acceptance.
 
-The DEV/TEST source installer also counts the separately rendered ADR-0070 services
+The source installer also counts the separately rendered ADR-0070 services
 (`remote-ingress`, `remote-mcp`, `remote-consent`) in the channel's Compose project.
 It leaves running and stopped containers in place and compares their identity, image,
 configuration, mounts and runtime state at every recheck. A changed or missing container
@@ -2174,8 +2261,10 @@ rechecks, and the redacted terminal receipt. It never repeats a service start or
 unresolved owner.
 
 If candidate installation fails after the old service is verified stopped, compensation restores
-only exact writes from the original handle. The prior service is restarted only if its restored
-runtime can also be qualified. The legacy supervisor in this first-call path has no loaded-source
+only exact writes from the original handle. When the file mechanism has already completed
+that compensation after a failed PROD replacement, the transaction rechecks the verified
+stop against the restored launcher before recording the outcome. The prior service is
+restarted only if its restored runtime can also be qualified. The legacy supervisor in this first-call path has no loaded-source
 profile, so after a post-stop failure the transaction leaves the service stopped and retains
 ownership evidence; it does not claim a verified old-runtime restart. Unknown cleanup or drift also
 leaves it stopped and keeps the owner unresolved. A failure before requesting the old service stop
@@ -2183,8 +2272,8 @@ can compensate the staged launcher through the same handle. If the stop was requ
 outcome cannot be verified, the transaction preserves the owner and backup evidence without
 retrying the stop, compensating the launcher, publishing a terminal receipt, or continuing with
 source/JSON installation. An unfinished owner marker survives process loss and is never adopted or
-replayed. This is repository support for one DEV/TEST `source-installation` RPC, not a CLI, general
-installer, PROD path, native host transaction, or DEV/TEST acceptance receipt.
+replayed. This repository support covers a single `source-installation` RPC under the channel's
+admission rules.
 
 These checks establish repository support only. They do not establish that the actual native
 owner, complete caller census, whole `ExecStopPost` no-write path, old/new generations, final
@@ -2194,7 +2283,7 @@ acceptance. Synthetic transaction tests and repository delivery are not an assem
 installation packet or permission to operate it; #3347 remains open.
 
 If the source-installation RPC caller loses its response, the owner may issue one
-DEV/TEST-only `source-installation-reconcile` request for the same operation. The request must
+`source-installation-reconcile` request for the same operation. The request must
 bind the exact operation ID, candidate SHA, image digest and bundle name from the retained owner
 marker. Recovery acquires both persistent source-installation locks exclusively, validates the
 authenticated owner marker and operation receipt, and proves the transaction-side source lock is

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -33,81 +34,56 @@ def resolve_heartbeat_path(env_get: Callable[[str], str | None] | None = None) -
 
 
 def _write_payload(path: Path, payload: dict[str, object]) -> None:
-    """Write the heartbeat JSON payload, self-healing past a stale root-owned file.
+    """Publish a complete heartbeat by replacing a same-directory temporary file.
 
-    Background (#3118): a shared `runtime-tmp` volume file can end up owned by
-    a different uid than the current writer (e.g. an earlier container run
-    under `LOCAL_UID=0`/root before host-uid remapping was wired, or any
-    out-of-band root write). `Path.write_text` opens the existing file
-    O_TRUNC, which is governed by the FILE's own permission bits versus the
-    caller's uid/gid — the parent directory's `chmod 1777` has no bearing on
-    an in-place open-for-write, only on creating a NEW directory entry. When
-    the existing file is not writable by this process, plain truncate-write
-    raises `PermissionError` every tick, forever, with the previous (stale)
-    content left on disk — the exact silent, permanently-stale failure mode
-    from the issue.
+    Each writer owns a unique temporary file. Readers opening the destination
+    see the old or the new inode, including while another writer publishes.
+    The replacement is world-writable for shared runtime volumes (#3118).
 
-    Self-heal strategy: on `PermissionError`, try to remove the stale file and
-    recreate it fresh. This succeeds whenever this process owns the file, owns
-    the parent directory, or the parent directory is not sticky (POSIX
-    `unlink(2)`/`rename(2)` "restricted deletion" rules: sticky-bit dirs only
-    allow the file owner, directory owner, or root/CAP_FOWNER to unlink or
-    rename over an existing entry). It cannot succeed against a file that is
-    root-owned inside a sticky (mode 1777) directory while this process is a
-    non-root, non-owning uid — that specific combination has no unprivileged
-    fix (verified against `unlink(2)`/`rename(2)` restricted-deletion
-    semantics) and requires an out-of-band chown or a privileged container
-    init step, which is out of scope here (see "Out of Scope" on #3118). In
-    that unrecoverable case, the failure is logged loudly instead of silently
-    discarded, so `/api/health` staleness is diagnosable instead of a silent
-    mystery.
+    Replacement can repair a restrictive old file when directory permissions
+    permit it. In a sticky directory a foreign-owned destination cannot be
+    replaced by an unprivileged non-owner, even if its mode is 0666. Preserve
+    the old file and report that case; an operator must repair ownership or
+    directory permissions. Never unlink the destination or truncate it as a
+    fallback, since either would break atomic publication.
     """
+    temporary: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        logger.error("heartbeat write failed: could not create parent dir %s", path.parent, exc_info=True)
-        return
-
-    encoded = json.dumps(payload, ensure_ascii=False)
-
-    def _write_fresh() -> None:
-        path.write_text(encoded, encoding="utf-8")
         try:
-            os.chmod(path, _HEARTBEAT_FILE_MODE)
+            restrictive = not (path.stat().st_mode & 0o222)
         except OSError:
-            # Best-effort: chmod failing (e.g. we don't own the file we just
-            # wrote, on a filesystem with unusual semantics) does not mean the
-            # write itself failed.
-            logger.warning("heartbeat chmod failed for %s", path, exc_info=True)
+            restrictive = False
 
-    try:
-        _write_fresh()
-        return
+        encoded = json.dumps(payload, ensure_ascii=False)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fchmod(handle.fileno(), _HEARTBEAT_FILE_MODE)
+
+        os.replace(temporary, path)
+        temporary = None
+        if restrictive:
+            logger.info("heartbeat self-heal succeeded for %s", path)
     except PermissionError:
-        logger.warning(
-            "heartbeat write hit PermissionError on %s (likely stale root-owned "
-            "file from an earlier write context, #3118) — attempting self-heal "
-            "by removing and recreating the file",
-            path,
-        )
-    except Exception:
-        logger.error("heartbeat write failed for %s", path, exc_info=True)
-        return
-
-    try:
-        path.unlink(missing_ok=True)
-        _write_fresh()
-        logger.info("heartbeat self-heal succeeded for %s", path)
-    except Exception:
         logger.error(
-            "heartbeat self-heal FAILED for %s — file is likely owned by a "
-            "different uid inside a sticky-bit directory and cannot be "
-            "recovered without an out-of-band chown (manual remedy: "
-            "`chown <runtime-uid> %s`, or delete it as root/owner)",
-            path,
+            "heartbeat self-heal FAILED for %s — check directory permissions and "
+            "ownership (a foreign-owned file in a sticky directory requires "
+            "an out-of-band ownership or directory repair, #3118)",
             path,
             exc_info=True,
         )
+    except Exception:
+        logger.error("heartbeat write failed for %s", path, exc_info=True)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("heartbeat temporary file cleanup failed for %s", temporary, exc_info=True)
 
 
 def read_stop_reason(stop_file: Path) -> str | None:

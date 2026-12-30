@@ -38,7 +38,7 @@ for root in "$@"; do
   }
 
   preflight_rc=0
-  python - "${LOCAL_UID}" "${LOCAL_GID}" "${root}" <<'PY' || preflight_rc=$?
+  python -I -S - "${LOCAL_UID}" "${LOCAL_GID}" "${root}" <<'PY' || preflight_rc=$?
 import os
 import stat
 import sys

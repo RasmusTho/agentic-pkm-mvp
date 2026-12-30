@@ -123,9 +123,16 @@ lock. A stop hook skips cleanup if it cannot prove the installation state safe.
 Do not clear an unresolved marker or repeat the operation. The
 [native source preflight and recovery rules](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery)
 describe the common file modes and the separate PROD qualification and approval gates.
+The internal PROD preflight compares the current pin with the last good deployment
+receipt and checks the retained writers and Compose inputs. An interrupted deployment
+requires its own recovery if the pin has advanced. Keep the candidate's base file and
+all three channel overlays clean. The direct PROD source installer requires the
+approved release and signed TEST evidence, a separate operation grant and a
+qualified host and recovery procedure. It uses only an already cached image.
+An ordinary deployment or a release approval alone cannot replace the supervisor.
 
-The repository also supports one new, single-use DEV/TEST BWS source-installation transaction through
-`app.ops.bws_installation_transaction`. Its direct `rpc dev|test` caller must come from the exact
+The repository supports a single-use BWS source-installation transaction through
+`app.ops.bws_installation_transaction`. Its direct `rpc dev|test|prod` caller must come from the exact
 clean candidate checkout. It binds a fresh operation reservation, the complete current writer/caller
 census, source roots, unit configuration, and old/new generations; it records old on-disk state but
 does not infer which source bytes a legacy service loaded. The fixed candidate launcher is installed
@@ -135,10 +142,9 @@ files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml`,
 `scripts/lib/instance_state_deployment.sh`, replaced through the same prepared
 handle when changed. Both readers are existing application-root files at
 `0644`. The final writer check expects the exact manifest hashes of the base and channel Compose
-files after installation. Only the exact base-file pair in #7045 also requires the planned
-worker module rename in the rendered command. The rest of the rendered configuration, resolved
-environment and installed containers must still match. Pre-stop checks and compensation require
-the original snapshot.
+files after installation, and the exact rendered configuration that those planned files gave
+before the stop. The API container's resolved environment and the installed containers must not
+change. Pre-stop checks and compensation require the original snapshot.
 
 The full-source installer can also retire the exact 17 application Python files removed
 by #6862. All must match the pinned original paths, hashes, owner and `0644` mode and be absent
@@ -147,11 +153,11 @@ each original in the verified backup bundle before stopping the service. It remo
 after verified stop. Compensation restores the originals only at vacant names. Preserve the
 backup and reconcile unresolved ownership if a name or the backup has changed.
 
-The current RPC is DEV/TEST-only and cannot install to PROD. Success requires final exact-generation checks and
+Success requires final exact-generation checks and
 a redacted terminal receipt. If installation fails after stop and the old runtime cannot be
 qualified, the transaction leaves the service stopped and its owner unresolved. It never adopts or
-replays an earlier operation, retries an unknown outcome, or routes to PROD. This repository support
-does not authorize a live call or prove DEV/TEST acceptance; #3347 remains the owner gate. See the
+replays an earlier operation or retries an unknown outcome. Live PROD qualification and approval
+remain separate. The #3347 owner gate still controls DEV/TEST acceptance. See the
 [detailed deployment contract](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery).
 The fixed full-source path also checks combined application/control inventory, prospective additions
 against the existing directory-entry ceiling, and the current process's descriptor headroom for
@@ -180,7 +186,9 @@ combinations in the table below. The diagnostic contains no exception
 text or operation input; it identifies the producer gate for that caught refusal. The
 `authority_cutover` value names a real current-writer predicate after the bound plan is read, but
 does not establish that it caused any previously observed refusal. Legacy receipts without this
-field remain valid. Same-operation reconciliation of a cached-image source owner that lost its
+field remain valid. PROD reconciliation requires the exact verified candidate checkout and
+the original operation binding. A missing receipt leaves the owner unresolved.
+In DEV/TEST, same-operation reconciliation of a cached-image source owner that lost its
 transaction before any receipt records `source_transaction_unrecorded`. That reconcile may be
 launched from the exact owner candidate checkout or from a clean descendant of it, so a recovery
 fix that ships later can close an older owner; source installation itself stays exact-candidate
@@ -201,6 +209,14 @@ finite `InstallationRefused` reason from preparing the backup and target handle 
 `manifest_refused`, `path_refused`, `root_alias_refused`, `root_refused`, `short_write`,
 `temporary_drift`), or `unclassified` for any other failure. It never appears on another status,
 contains no path, value or exception text, and no stop or apply has run. Receipts without it
+remain valid.
+
+An `unknown` receipt caused by a check after the new supervisor started carries `final_check`:
+`final_profile_unreadable`, `final_profile_mismatch`, `final_census_unreadable`,
+`final_census_drift` or `new_kernel_changed`. For `final_census_drift`, `final_census_drift` also
+lists the names of the snapshot fields that differ. The journal entry `source installation final
+check failed` repeats these names. Neither contains a path, value or exception text. The new
+supervisor is stopped and ownership is retained as before. Older receipts without the fields
 remain valid.
 
 A candidate may add files below directories the installed generation lacks (a new package).
@@ -256,12 +272,15 @@ valid. Source26's public result identifies the selector family but leaves its ac
 failed predicate unknown; it establishes neither a source defect nor native
 acceptance.
 
-The captured-empty control-PATH configuration supports the finite preserved PATH-only
-drop-in profile documented in [Native source preflight and recovery](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery):
+The captured-empty control-PATH configuration supports the finite preserved PATH
+drop-in profile and the PROD-only ownership-directory input documented in [Native source preflight and recovery](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery):
 up to four ordered protected `.conf` files in the fixed instance/template `/etc` unit
-directories, each with bounded two-line syntax and exact agreement with the sole typed
-loaded PATH assignment. Empty/singleton behavior is preserved. The entire vector is
-validated before content reads, rejects duplicate paths/names and aliased identities,
+directories, each with bounded two-line syntax. PATH files must agree with the sole
+typed loaded PATH assignment. An explicit PROD ownership override must also match
+the installer and loaded service exactly. Follow the [controlled adoption and recovery
+procedure](runbooks/RUNBOOK_TARS_PLATFORM.md#adopting-the-shared-prod-source-installer).
+The entire vector is validated before content reads, rejects duplicate paths/names and
+aliased identities,
 and shares one 4096-byte accepted /4097-byte returned-content budget per walk,
 including failures. Complete Environment bytes/order remain bound. Null output streams,
 UMask 0077, canonical encrypted-credential metadata and empty plain credentials are
@@ -1301,6 +1320,15 @@ remote continuation/transport, recovery control action, live Start or human acce
 See [FCA-ID-HOST-CANDIDATE](BUILDER_FACTORY_ACCEPTANCE/README.md#fca-id-host-candidate--protected-candidate-and-continuation-contract).
 Repository-only proof does not update the live-runtime verification date or close parent #5399.
 
+### DevUI source checks on BOB-1
+
+Use **Builder System Control → Assurance** to inspect the image document timestamp,
+repository verification inventory and installed DevUI identity. An empty inventory is a successful
+read with zero native runs. Check [managed source observations](BUILDEROPS_CONTROL_PLANE/README.md#managed-devui-source-observations)
+for the scope of each claim. If the component row is unavailable after promotion, compare the
+operator readback and listener version through the [component procedure](BUILDEROPS_CONTROL_PLANE/INDEPENDENT_AUTHENTICATED_DEPLOYMENT.md#bounded-manual-devui-component-promotion)
+before another operation. Keep private attempts and rollback material under operator control.
+
 ### DevUI GitHub token rotation on BOB-1
 
 Use `scripts/secrets devui rotate` from an up-to-date checkout on Demerzel to
@@ -1810,6 +1838,7 @@ alerted state pending the one-time key setup and the prod restore (#4282).
 
 ## Runtime health: watcher → DB outbox → worker
 - Watcher heartbeat: `WATCHER_HEARTBEAT_PATH` (default `/app/tmp/watcher_heartbeat.json` in containers, `tmp/watcher_heartbeat.json` on host).
+- On the shared runtime volume, the root instance initializer migrates a stale root-owned watcher heartbeat to the runtime identity. Unsafe entries are refused. See `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Root-owned image bake vs. host-uid-remapped runtime user` for the ownership boundary.
 - Worker heartbeat: `WORKER_HEARTBEAT_PATH` (default `/app/tmp/worker_heartbeat.json`).
 - DB outbox: check the `outbox` table for recent `ingest.vault.changed` and `panel.*` events; the worker should mark `delivered_at`.
 - JSONL audit: `INDEX_OUTBOX_PATH` should append lines, but it is not the worker queue.

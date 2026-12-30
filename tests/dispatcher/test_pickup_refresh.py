@@ -694,3 +694,171 @@ def test_blocked_open_scan_cannot_restore_released_task_readiness(
     assert after_refresh is not None and after_refresh.sync_state is not None
     assert "last_pull_at" not in after_refresh.sync_state
     assert "ready_scan_invalidated_at" in after_refresh.sync_state
+
+
+def _refresh_with_overlap(
+    store: SqliteStore, number: int, overlap: Any
+) -> tuple[int, dict[str, Any]]:
+    """Run one refresh and call *overlap* while it pulls the next repository."""
+    from unittest.mock import MagicMock, patch
+
+    target_repo, other_repo = DEFAULT_REPOS[0], DEFAULT_REPOS[1]
+    source = MagicMock(spec=GitHubIssueSource)
+    source.get_rate_limit.return_value = {"remaining": 5000, "reset": None}
+    source.list_open_issues.return_value = []
+    overlapped = []
+
+    def list_issues(repo: str, **_kwargs: Any) -> list[dict[str, Any]]:
+        if repo == other_repo and not overlapped:
+            overlapped.append(True)
+            overlap()
+        return [_ready_issue(number)] if repo == target_repo else []
+
+    source.list_issues.side_effect = list_issues
+    task_id = github_issue_task_id(target_repo, number)
+    with patch("app.dispatcher.cli.GhCliIssueSource", return_value=source):
+        result = _run(["pickup-refresh", task_id, "--repo", target_repo, "--json"])
+    assert overlapped
+    return result
+
+
+def _concurrent_source(ready: list[dict[str, Any]], open_issues: list[dict[str, Any]]) -> Any:
+    from unittest.mock import MagicMock
+
+    source = MagicMock(spec=GitHubIssueSource)
+    source.get_rate_limit.return_value = {"remaining": 5000, "reset": None}
+    source.list_issues.return_value = ready
+    source.list_open_issues.return_value = open_issues
+    return source
+
+
+def test_concurrent_ready_pull_restamp_still_claimable(pickup_store: SqliteStore) -> None:
+    target_repo = DEFAULT_REPOS[0]
+    task_id = github_issue_task_id(target_repo, 5491)
+
+    def concurrent_pull() -> None:
+        PullSyncAdapter(
+            store=pickup_store, source=_concurrent_source([_ready_issue(5491)], [])
+        ).pull(target_repo)
+
+    code, data = _refresh_with_overlap(pickup_store, 5491, concurrent_pull)
+
+    task = pickup_store.get_task(task_id)
+    assert task is not None and task.sync_state is not None
+    assert task.sync_state["last_pull_at"] > data["repository_sync"]["last_pull_at"]
+    assert code == 0, data
+    assert data["ready"] is True and data["reason"] == "refreshed_and_observed_ready"
+
+
+@pytest.mark.parametrize("newer", ["blocker_scan_then_unblock", "unmarked", "released", "claimed"])
+def test_newer_non_ready_stamp_still_refused(pickup_store: SqliteStore, newer: str) -> None:
+    from app.dispatcher.leases import claim, release
+    from app.dispatcher.queue import unblock
+
+    target_repo = DEFAULT_REPOS[0]
+    task_id = github_issue_task_id(target_repo, 5491)
+
+    def concurrent_write() -> None:
+        if newer == "blocker_scan_then_unblock":
+            blocked = {**_ready_issue(5491), "labels": [{"name": "agent:blocked"}]}
+            PullSyncAdapter(
+                store=pickup_store, source=_concurrent_source([], [blocked])
+            ).pull(target_repo)
+            unblock(pickup_store, task_id, "operator")
+        elif newer == "unmarked":
+            task = pickup_store.get_task(task_id)
+            assert task is not None
+            task.sync_state = {"last_pull_at": datetime.now(timezone.utc).isoformat()}
+            pickup_store.upsert_task(task)
+        else:
+            claim(pickup_store, task_id, "other-agent")
+            if newer == "released":
+                release(pickup_store, task_id, "other-agent")
+
+    code, data = _refresh_with_overlap(pickup_store, 5491, concurrent_write)
+
+    task = pickup_store.get_task(task_id)
+    assert task is not None and task.status == ("claimed" if newer == "claimed" else "ready")
+    assert code == 1, data
+    assert data["observed_ready"] is True
+    assert data["reason"] == "task_not_ready_after_refresh"
+
+
+def test_task_absent_from_own_ready_set_is_refused_despite_newer_stamp(
+    pickup_store: SqliteStore,
+) -> None:
+    target_repo = DEFAULT_REPOS[0]
+
+    def concurrent_pull() -> None:
+        PullSyncAdapter(
+            store=pickup_store, source=_concurrent_source([_ready_issue(5491)], [])
+        ).pull(target_repo)
+
+    from unittest.mock import patch
+
+    source = _concurrent_source([], [])
+    source.list_issues.side_effect = lambda repo, **_kwargs: (
+        concurrent_pull() or [] if repo == DEFAULT_REPOS[1] else []
+    )
+    task_id = github_issue_task_id(target_repo, 5491)
+    with patch("app.dispatcher.cli.GhCliIssueSource", return_value=source):
+        code, data = _run(["pickup-refresh", task_id, "--repo", target_repo, "--json"])
+    assert code == 1
+    assert data["reason"] == "task_not_in_observed_ready_set"
+
+
+def test_older_overlapping_pull_does_not_move_ready_observation_back(
+    pickup_store: SqliteStore,
+) -> None:
+    """The pull that started first can write last."""
+    target_repo = DEFAULT_REPOS[0]
+    task_id = github_issue_task_id(target_repo, 5491)
+    newer_stamp = []
+
+    def list_issues(repo: str, **_kwargs: Any) -> list[dict[str, Any]]:
+        PullSyncAdapter(
+            store=pickup_store, source=_concurrent_source([_ready_issue(5491)], [])
+        ).pull(repo)
+        task = pickup_store.get_task(task_id)
+        assert task is not None and task.sync_state is not None
+        newer_stamp.append(task.sync_state["last_pull_at"])
+        return [_ready_issue(5491)]
+
+    slow = _concurrent_source([], [])
+    slow.list_issues.side_effect = list_issues
+    PullSyncAdapter(store=pickup_store, source=slow).pull(target_repo)
+
+    task = pickup_store.get_task(task_id)
+    assert task is not None and task.sync_state is not None
+    assert task.sync_state["last_pull_at"] == newer_stamp[0]
+    assert task.sync_state["ready_observed_at"] == newer_stamp[0]
+
+
+def test_batch_reports_its_own_pull_when_shared_metadata_is_overwritten(
+    pickup_store: SqliteStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.dispatcher import pull_batch
+    from app.dispatcher.sync_github import record_sync_failure
+
+    target_repo = DEFAULT_REPOS[0]
+    original = PullSyncAdapter.pull
+
+    def overwritten(self: PullSyncAdapter, repo: str, **kwargs: Any) -> list[TaskRecord]:
+        tasks = original(self, repo, **kwargs)
+        record_sync_failure(
+            pickup_store, PROVIDER_IDENTITY, datetime.now(timezone.utc).isoformat(), "other session"
+        )
+        return tasks
+
+    monkeypatch.setattr(PullSyncAdapter, "pull", overwritten)
+    batch = pull_batch.pull_repositories(
+        pickup_store,
+        (target_repo,),
+        configured_repositories=(target_repo,),
+        source=_concurrent_source([_ready_issue(5491)], []),
+    )
+    entry = batch.payload["repos"][target_repo]
+    task = pickup_store.get_task(github_issue_task_id(target_repo, 5491))
+    assert entry["sync_result"] == "ok"
+    assert task is not None and task.sync_state is not None
+    assert entry["last_pull_at"] == task.sync_state["last_pull_at"]

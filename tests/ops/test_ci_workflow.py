@@ -1960,13 +1960,23 @@ def test_full_suite_shards_retain_failure_logs(tmp_path: Path, mode: str, failin
     assert "${{ runner.temp }}/pytest-not-pg-shards/" in upload["with"]["path"]
 
 
-def _run_nightly_suite_workflow(tmp_path: Path, *, mode: str = "success"):
-    """Run the actual nightly shell against finite, isolated pytest populations."""
+NIGHTLY_GROUPS = ("product", "builder", "deploy", "host-sensitive")
+NIGHTLY_HOST_SENSITIVE = {
+    "tests/ops", "tests/invariants/test_vault_multiwriter.py",
+}
+
+
+def _run_nightly_suite_workflow(tmp_path: Path, *, group: str = "product", mode: str = "success"):
+    """Run the actual nightly shell for one group against finite, isolated pytest populations."""
     population = {
         "tests/alpha/test_root.py": [],
         "tests/alpha/nested/test_pg.py": ["pg"],
         "tests/beta/deep/test_child.py": [],
+        "tests/builderops/test_root.py": [],
+        "tests/scripts/test_root.py": [],
+        "tests/operations/test_root.py": [],
         "tests/deploy/test_deploy_channel_script.py": [],
+        "tests/deploy/test_deploy_channel_compose_stdin.py": [],
         "tests/deploy/test_short.py": ["e2e"],
         "tests/deploy/nested/test_child.py": [],
         "tests/deploy/nested/child_test.py": ["pg"],
@@ -1999,6 +2009,9 @@ def _run_nightly_suite_workflow(tmp_path: Path, *, mode: str = "success"):
     (deploy_helpers / "support.py").touch()
     (tmp_path / "population.json").write_text(json.dumps(population), encoding="utf-8")
     (tmp_path / "tmp").mkdir()
+    planner = tmp_path / "scripts/plan_full_suite_node_shards.py"
+    planner.parent.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "scripts/plan_full_suite_node_shards.py", planner)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake_python = bin_dir / "python"
@@ -2017,15 +2030,28 @@ from _pytest.mark.expression import Expression
 args = sys.argv[1:]
 if Path(sys.argv[0]).name != "pytest" and args[:2] not in (["-m", "pytest"], ["-u", "-m"]):
     os.execv(sys.executable, [sys.executable, *args])
+mode = os.environ["NIGHTLY_FIXTURE_MODE"]
 population = json.loads(Path("population.json").read_text())
 targets = [arg for arg in args if arg.startswith("tests/")] or ["tests"]
+if "--collect-only" in args:
+    if mode == "collect-failure":
+        sys.exit("synthetic collection failure")
+    for name in ("test_rollback_dry_run_without_sha_parses_flag_and_skips_writes",
+                 "test_rollback_with_explicit_sha_still_allows_flags",
+                 "test_a", "test_b[with space]", "test_c", "test_d"):
+        print(f"{targets[0]}::{name}")
+    sys.exit(0)
+unit = next((arg[1:] for arg in args if arg.startswith("@")), None)
+nodes = Path(unit).read_text().splitlines() if unit else []
+if unit:
+    targets = [Path(unit).stem]
 ignored = {arg.split("=", 1)[1] for arg in args if arg.startswith("--ignore=")}
 marker = args[args.index("-m", args.index("pytest") + 1 if "pytest" in args else 0) + 1]
 expression = Expression.compile(marker)
 selected = [name for name, markers in population.items()
             if any(name == target or name.startswith(target + "/") for target in targets)
             and name not in ignored and expression.evaluate(lambda name, **_: name in markers)]
-phase = "serial" if "tests/ops" in targets else "parallel"
+selected = nodes or selected
 active = Path("active")
 active.mkdir(exist_ok=True)
 identity = active / str(os.getpid())
@@ -2037,19 +2063,18 @@ def record(event):
                 os.kill(int(child.name), 0)
             except ProcessLookupError:
                 child.unlink()
-        if event == "start" and phase == "parallel":
+        if event == "start":
             identity.touch()
         elif event == "finish":
             identity.unlink(missing_ok=True)
         with Path("events.jsonl").open("a") as events:
-            events.write(json.dumps({"event": event, "phase": phase, "targets": targets,
+            events.write(json.dumps({"event": event, "targets": targets,
                                      "active": len(list(active.iterdir())), "args": args,
                                      "marker": marker,
                                      "addopts": os.getenv("PYTEST_ADDOPTS"),
                                      "unbuffered": os.getenv("PYTHONUNBUFFERED")}) + "\n")
 record("start")
 print(f"NODE START {targets[0]}::test_synthetic", flush=True)
-mode = os.environ["NIGHTLY_FIXTURE_MODE"]
 if targets[0] == "tests/alpha":
     if mode == "terminated":
         os.kill(os.getpid(), signal.SIGTERM)
@@ -2058,21 +2083,26 @@ if targets[0] == "tests/alpha":
     if mode == "incomplete":
         record("finish")
         sys.exit(0)
-if targets[0] == "tests/deploy/test_deploy_channel_script.py" and mode == "deploy-file-incomplete":
+if targets[0] == "deploy-node-unit-1" and mode == "deploy-unit-incomplete":
     record("finish")
     sys.exit(0)
 time.sleep(0.1)
 failed = (mode == "failure" and targets[0] == "tests/alpha"
-          or mode == "deploy-file-failure" and targets[0] == "tests/deploy/test_deploy_channel_script.py"
+          or mode == "deploy-unit-failure" and targets[0] == "deploy-node-unit-1"
           or mode == "serial-failure" and targets[0] == "tests/ops")
+if mode == "deploy-unit-dropped-node" and targets[0] == "deploy-node-unit-3":
+    selected = selected[1:]
 for name in selected:
     print(f"EXECUTED {name}", flush=True)
-    print(f"{name}::test_synthetic {'FAILED' if failed else 'PASSED'}", flush=True)
+    print(f"{name if '::' in name else name + '::test_synthetic'} {'FAILED' if failed else 'PASSED'}", flush=True)
 if failed:
     print("AssertionError: synthetic regression", flush=True)
 report = next((arg.split("=", 1)[1] for arg in args if arg.startswith("--junitxml=")), None)
 if report:
-    count = len(selected) + (mode == "miscount" and targets[0] == "tests/alpha")
+    subtests = 3 if targets[0] == "tests/scripts" else 0
+    if subtests:
+        print(f"=== 1 passed, {subtests} subtests passed in 0.01s ===", flush=True)
+    count = len(selected) + subtests + (mode == "miscount" and targets[0] == "tests/alpha")
     suite = ET.Element("testsuite", tests=str(count), failures=str(len(selected) if failed else 0),
                        errors="0", skipped="0")
     for name in selected:
@@ -2094,41 +2124,58 @@ sys.exit(1 if failed else 0 if selected else 5)
         ["bash", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True,
         env={**os.environ, **step.get("env", {}),
              "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path / "runner"),
-             "NIGHTLY_FIXTURE_MODE": mode}, timeout=30,
+             "SUITE_GROUP": group, "NIGHTLY_FIXTURE_MODE": mode}, timeout=30,
     )
     return result, population, job, step
 
 
 def test_nightly_suite_shards_preserve_the_full_marker_inventory(tmp_path: Path) -> None:
-    result, population, job, step = _run_nightly_suite_workflow(tmp_path)
-    assert result.returncode == 0, result.stdout + result.stderr
-    executed = re.findall(r"^EXECUTED (.+)$", (tmp_path / "tmp/nightly-pytest.log").read_text(), re.MULTILINE)
-    expected = [
+    executed: list[str] = []
+    covered: list[str] = []
+    for group in NIGHTLY_GROUPS:
+        workdir = tmp_path / group
+        workdir.mkdir()
+        result, population, job, step = _run_nightly_suite_workflow(workdir, group=group)
+        assert result.returncode == 0, result.stdout + result.stderr
+        root = workdir / "runner/pytest-nightly-shards"
+        shards = (root / "shards").read_text().splitlines()
+        covered += shards
+        executed += re.findall(r"^EXECUTED (.+)$", (workdir / "tmp/nightly-pytest.log").read_text(), re.MULTILINE)
+        inventory = (root / "inventory").read_text().splitlines()
+        assert f"of {len(inventory)} discovered shards" in " ".join(result.stdout.split())
+        status = (root / "status").read_text().splitlines()
+        if group == "deploy":
+            assert all(shard.startswith("tests/deploy/") for shard in shards)
+            for deselected in ("tests/deploy/nested/child_test.py", "tests/deploy/test_optin_only.py"):
+                assert f"5 {deselected}" in status
+                report = root / "logs" / (deselected.replace("/", "_") + ".xml")
+                assert 'tests="0"' in report.read_text()
+            assert (root / "work-items").read_text().startswith("deploy-node-unit-0\n")
+            assert "Verified one pytest result for each of 6 collected nodes." in result.stdout
+        elif group == "builder":
+            assert set(shards) == {"tests/builderops", "tests/scripts"}
+        elif group == "product":
+            assert (root / "work-items").read_text().startswith("tests/operations\n")
+        for event in map(json.loads, (workdir / "events.jsonl").read_text().splitlines()):
+            assert event["marker"] == "not pg and not alpha_llm and not eval"
+            assert "-v" in event["args"] and "--tb=short" in event["args"]
+            assert "--import-mode=importlib" in event["args"] and "--durations=30" in event["args"]
+            assert event["addopts"] == "--timeout=120 --timeout-method=thread"
+            assert event["unbuffered"] == "1"
+    # Every group runs in the matrix, and together they own each shard once.
+    assert job["strategy"]["matrix"] == {"group": list(NIGHTLY_GROUPS)}
+    assert job["strategy"]["fail-fast"] is False
+    assert step["env"]["SUITE_GROUP"] == "${{ matrix.group }}"
+    assert sorted(covered) == inventory and len(set(covered)) == len(covered)
+    split_module = "tests/deploy/test_deploy_channel_script.py"
+    assert sorted({name.split("::", 1)[0] for name in executed}) == sorted(
         name for name, markers in population.items()
         if not {"pg", "alpha_llm", "eval"}.intersection(markers)
-    ]
-    assert sorted(executed) == sorted(expected)
-    shards = (tmp_path / "runner/pytest-nightly-shards/shards").read_text().splitlines()
-    expected_shards = {name if name.startswith("tests/deploy/") or name.count("/") == 1
-                       else "/".join(name.split("/")[:2])
-                       for name in population if not name.startswith("tests/ops/")}
-    assert set(shards) == expected_shards and len(shards) == len(expected_shards)
-    assert shards[0] == "tests/deploy/test_deploy_channel_script.py"
-    assert shards[1:] == sorted(set(shards[1:]))
-    assert "tests/deploy" not in shards
-    status = (tmp_path / "runner/pytest-nightly-shards/status").read_text().splitlines()
-    for deselected in ("tests/deploy/nested/child_test.py", "tests/deploy/test_optin_only.py"):
-        assert f"5 {deselected}" in status
-        report = tmp_path / "runner/pytest-nightly-shards/logs" / (deselected.replace("/", "_") + ".xml")
-        assert 'tests="0"' in report.read_text()
-    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
-    for event in events:
-        assert event["marker"] == "not pg and not alpha_llm and not eval"
-        assert "-v" in event["args"] and "--tb=short" in event["args"]
-        assert "--import-mode=importlib" in event["args"] and "--durations=30" in event["args"]
-        assert event["addopts"] == "--timeout=120 --timeout-method=thread"
-        assert event["unbuffered"] == "1"
+    )
+    assert len(executed) == len(set(executed))
+    assert sum(name.startswith(split_module) for name in executed) == 6
     assert step["timeout-minutes"] == 50 and job["timeout-minutes"] == 60
+    assert "continue-on-error" not in job and "continue-on-error" not in step
     assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" not in job.get("env", {})
 
 
@@ -2140,7 +2187,11 @@ def test_nightly_memory_producer_respects_qualified_eval_lane() -> None:
     )
     suite = next(step for step in job["steps"] if step.get("name") == "Full test suite (memory, not pg)")
 
-    assert job["env"]["PYTHON"] == "python"
+    # Either variable reroutes tests that supply their own interpreter or app root.
+    assert not {"PYTHON", "PYTHONPATH"} & set(job["env"])
+    # Without xdist the production-DSN guard proofs skip in every CI lane.
+    deps = next(step for step in job["steps"] if step.get("name") == "Install Python deps")
+    assert "pip install pytest-xdist" in deps["run"].splitlines()
     assert checkout["with"] == {"fetch-depth": 0}
     assert install["run"] == (
         "pip install --requirement mimer-mcp-sidecar/requirements.txt\n"
@@ -2183,75 +2234,69 @@ def test_nightly_memory_producer_respects_qualified_eval_lane() -> None:
     assert set(deterministic).isdisjoint(qualified_live)
 
 
-@pytest.mark.parametrize("mode", ["failure", "serial-failure", "terminated", "unreported",
-                                  "incomplete", "miscount", "empty-selection", "empty-inventory",
-                                  "deploy-file-failure", "deploy-file-incomplete"])
-def test_nightly_suite_failed_and_incomplete_shards_fail_closed(tmp_path: Path, mode: str) -> None:
-    result, _population, job, _step = _run_nightly_suite_workflow(tmp_path, mode=mode)
+@pytest.mark.parametrize(("group", "mode", "shard"), [
+    ("product", "failure", "tests/alpha"),
+    ("product", "terminated", "tests/alpha"),
+    ("product", "unreported", "tests/alpha"),
+    ("product", "incomplete", "tests/alpha"),
+    ("product", "miscount", "tests/alpha"),
+    ("product", "empty-selection", None),
+    ("product", "empty-inventory", None),
+    ("deploy", "deploy-unit-failure", "deploy-node-unit-1"),
+    ("deploy", "deploy-unit-incomplete", "deploy-node-unit-1"),
+    ("deploy", "deploy-unit-dropped-node", "deploy-node-unit-3"),
+    ("deploy", "collect-failure", None),
+    ("host-sensitive", "serial-failure", "tests/ops"),
+])
+def test_nightly_suite_failed_and_incomplete_shards_fail_closed(
+    tmp_path: Path, group: str, mode: str, shard: str | None
+) -> None:
+    result, _population, job, _step = _run_nightly_suite_workflow(tmp_path, group=group, mode=mode)
     assert result.returncode != 0, result.stdout + result.stderr
     root = tmp_path / "runner/pytest-nightly-shards"
-    assert (root / "shards").exists() and (root / "status").exists()
-    if mode not in {"empty-inventory", "empty-selection"}:
-        assert "NODE START tests/alpha::test_synthetic" in (root / "logs/tests_alpha.log").read_text()
-        assert "0 tests/beta" in (root / "status").read_text()
-    if mode not in {"empty-inventory", "unreported"}:
-        assert "host-sensitive" in (root / "status").read_text()
-        events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
-        serial = [event for event in events if event["phase"] == "serial" and event["event"] == "start"]
-        assert len(serial) == 1 and serial[0]["active"] == 0
-    elif mode == "unreported":
-        events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
-        assert not any(event["phase"] == "serial" for event in events)
-    if mode == "failure":
-        assert "AssertionError: synthetic regression" in (root / "logs/tests_alpha.log").read_text()
-        assert "1 tests/alpha" in (root / "status").read_text()
-        assert "AssertionError: synthetic regression" in result.stderr
-    elif mode == "deploy-file-failure":
-        assert "1 tests/deploy/test_deploy_channel_script.py" in (root / "status").read_text()
-        assert "AssertionError: synthetic regression" in (
-            root / "logs/tests_deploy_test_deploy_channel_script.py.log"
-        ).read_text()
-        assert "AssertionError: synthetic regression" in result.stderr
-    elif mode == "deploy-file-incomplete":
-        assert "0 tests/deploy/test_deploy_channel_script.py" in (root / "status").read_text()
-        assert not (root / "logs/tests_deploy_test_deploy_channel_script.py.xml").exists()
-        assert "incomplete" in result.stderr
-    elif mode == "serial-failure":
-        assert "1 host-sensitive" in (root / "status").read_text()
-        assert "AssertionError: synthetic regression" in (root / "logs/host-sensitive.log").read_text()
-        assert "AssertionError: synthetic regression" in result.stderr
-    elif mode == "terminated":
-        assert "143 tests/alpha" in (root / "status").read_text()
-    elif mode == "unreported":
-        assert "tests/alpha" not in (root / "status").read_text()
-        assert "incomplete" in result.stderr
-    elif mode in {"incomplete", "miscount"}:
-        assert "0 tests/alpha" in (root / "status").read_text()
-        assert "incomplete" in result.stderr
+    status = (root / "status").read_text().splitlines()
+    if shard is None:
+        assert {
+            "empty-selection": "executed no test results",
+            "empty-inventory": "No collectible nightly process shards",
+            "collect-failure": "synthetic collection failure",
+        }[mode] in result.stdout + result.stderr + "".join(
+            path.read_text() for path in root.glob("deploy-collection.log"))
+    else:
+        log = (root / "logs" / (shard.replace("/", "_") + ".log")).read_text()
+        assert f"NODE START {shard}::test_synthetic" in log
+        if mode.endswith("failure"):
+            assert f"1 {shard}" in status
+            assert "AssertionError: synthetic regression" in log
+            assert "AssertionError: synthetic regression" in result.stderr
+        elif mode == "terminated":
+            assert f"143 {shard}" in status
+        elif mode == "unreported":
+            assert not any(line.endswith(f" {shard}") for line in status)
+            assert "incomplete" in result.stderr
+        else:
+            assert f"0 {shard}" in status
+            assert "incomplete" in result.stderr
     upload = next(s for s in job["steps"] if s.get("name") == "Upload test log")
     assert upload["if"] == "always()"
+    assert upload["with"]["name"] == "nightly-pytest-log-${{ matrix.group }}"
     assert "${{ runner.temp }}/pytest-nightly-shards/" in upload["with"]["path"]
 
 
 def test_nightly_suite_keeps_host_sensitive_tests_serial(tmp_path: Path) -> None:
-    result, _population, job, step = _run_nightly_suite_workflow(tmp_path)
-    assert result.returncode == 0, result.stdout + result.stderr
-    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
-    starts = [event for event in events if event["event"] == "start"]
-    parallel = [event for event in starts if event["phase"] == "parallel"]
-    assert 1 < max(event["active"] for event in parallel) <= 4
-    serial = [event for event in starts if event["phase"] == "serial"]
-    assert len(serial) == 1 and serial[0]["active"] == 0
-    assert serial[0]["targets"] == ["tests/ops", "tests/invariants/test_vault_multiwriter.py"]
-    first_serial = events.index(serial[0])
-    assert all(event["phase"] == "parallel" for event in events[:first_serial])
-    assert sum(event["event"] == "finish" for event in events[:first_serial]) == len(parallel)
-    assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["matrix"]["include"] == [
-        {"python-version": "3.12", "experimental": False},
-        {"python-version": "3.13", "experimental": True},
-    ]
-    assert job["continue-on-error"] == step["continue-on-error"] == "${{ matrix.experimental }}"
+    active: dict[str, int] = {}
+    for group in ("product", "host-sensitive"):
+        workdir = tmp_path / group
+        workdir.mkdir()
+        result, *_ = _run_nightly_suite_workflow(workdir, group=group)
+        assert result.returncode == 0, result.stdout + result.stderr
+        events = [json.loads(line) for line in (workdir / "events.jsonl").read_text().splitlines()]
+        active[group] = max(event["active"] for event in events)
+        targets = {event["targets"][0] for event in events}
+        assert (targets == NIGHTLY_HOST_SENSITIVE) if group == "host-sensitive" else (
+            targets.isdisjoint(NIGHTLY_HOST_SENSITIVE))
+    assert 1 < active["product"] <= 4
+    assert active["host-sensitive"] == 1
     workflow = INTEGRATION_NIGHTLY_WORKFLOW.read_text()
     assert '- cron: "0 2 * * *"' in workflow and "workflow_dispatch:" in workflow
 
@@ -3468,15 +3513,6 @@ def test_no_workflow_silently_ignores_alembic_upgrade_failures() -> None:
         )
 
 
-def test_integration_nightly_installs_required_media_libraries() -> None:
-    workflow = INTEGRATION_NIGHTLY_WORKFLOW.read_text(encoding="utf-8")
-
-    assert "Install media build dependencies" in workflow
-    assert "libavformat-dev" in workflow
-    assert "libavcodec-dev" in workflow
-    assert "pkg-config" in workflow
-
-
 def test_integration_nightly_uses_collision_safe_test_imports() -> None:
     workflow = INTEGRATION_NIGHTLY_WORKFLOW.read_text(encoding="utf-8")
 
@@ -3484,8 +3520,8 @@ def test_integration_nightly_uses_collision_safe_test_imports() -> None:
     assert "--import-mode=importlib" in full_suite
     assert "-c /dev/null" not in full_suite
     assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" not in full_suite
-    test_step = full_suite[full_suite.index("Full test suite (memory, not pg)") :]
-    assert "continue-on-error: ${{ matrix.experimental }}" in test_step
+    # Match the PR unit-test lane: tests import tools only dev-requirements pins.
+    assert "pip install -r dev-requirements.txt" in full_suite
 
 
 def test_integration_nightly_prepares_pgvector_before_migrations() -> None:

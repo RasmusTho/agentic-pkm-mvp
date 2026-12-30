@@ -173,3 +173,98 @@ def test_launcher_without_start_permit_support_stays_stopped():
 
     assert receipt["status"] == "compensated_stopped"
     assert "start_restored_old" not in events
+
+
+@pytest.mark.parametrize("outcome", ["lost_response", "interrupted", "unknown", "compensated_stopped", "refused"])
+def test_prod_source_recovery_is_operation_bound(tmp_path, monkeypatch, outcome):
+    import json
+    import os
+    from pathlib import Path
+    import sys
+    from app.ops import bws_installation_admission as owners
+    from app.ops import postgres_deploy_linux as linux
+    from scripts import postgres_deploy_service as launcher
+    from tests.deploy.bws_fixture_support import _protected_temp_path
+    from tests.deploy.bws_prod_fixture import prod_case
+
+    with _protected_temp_path(tmp_path, repository_root=Path(__file__).resolve().parents[2]) as work:
+        case = prod_case(work, monkeypatch)
+        request = case.request
+        monkeypatch.setattr(sys, "_yggdrasil_bws_source_rpc_process", os.getpid(), raising=False)
+        monkeypatch.setattr(sys, "_yggdrasil_bws_candidate_checkout", str(case.root), raising=False)
+        ports = transaction._NativePorts()
+        ports.configuration("prod")
+        effects = linux.LinuxEffects(case.config)
+        effects.operation_id = request["operation_id"]
+        owner = {"kind": "bws-source-installation", "channel": "prod", "operation_id": request["operation_id"],
+                 "candidate_sha": request["candidate_sha"], "image_digest": request["image_digest"]}
+        lock = case.config.root / "config/deploy/prod.env.lock/bws-owner"
+        recovery = {**request, "action": "source-installation-reconcile"}
+
+        def reconcile(**change):
+            return transaction.reconcile_source_installation("prod", {**recovery, **change})["source_installation"]
+
+        with pytest.raises(linux.PostgresDeployError):
+            with effects.channel_lock(journal=case.config.journal, owner_marker=owner, retire_terminal=False):
+                pytest.fail("unowned channel lock")
+        with pytest.raises(ConnectionError):
+            with ports.admission("prod", request) as lease:
+                with effects.channel_lock(journal=case.config.journal, owner_marker=owner, retire_terminal=False,
+                                          source_admission=lease):
+                    assert reconcile()["reason"] == "global_lock_active"
+                    if outcome != "interrupted":
+                        receipt = transaction._receipt(
+                            {**request, "channel": "prod"},
+                            status={"lost_response": "installed", "refused": "refused_before_stop"}.get(outcome, outcome),
+                            old_generation="1" * 64, new_generation="2" * 64, backup_manifest="3" * 64,
+                        )
+                        expected = lease.complete(receipt)
+                    raise ConnectionError
+        original = case.owner.read_bytes()
+        assert owners.cleanup_must_skip("prod")
+        original_lock = lock.read_bytes()
+        for change in ({"operation_id": "11111111-2222-4333-8444-555555555555"}, {"candidate_sha": "f" * 40},
+                       {"image_digest": "sha256:" + "f" * 64}, {"bundle_name": "other"}):
+            assert reconcile(**change)["reason"] == "owner_mismatch"
+            assert lock.read_bytes() == original_lock and case.owner.read_bytes() == original
+
+        # No fresh production authority or service/image effects during readback.
+        case.grant.unlink()
+        case.proof.unlink()
+        monkeypatch.setattr(linux, "_command", lambda *_a, **_kw: pytest.fail("unexpected recovery effect"))
+        if outcome == "lost_response":
+            config = case.grant.parent / "prod.json"
+            original_config = config.read_bytes()
+            original_root = case.config.root
+            replacement = work / "other-root"
+            (replacement / "config/deploy").mkdir(parents=True)
+            case.config.root = replacement
+            config.write_text(json.dumps({"root": str(replacement)}))
+            assert reconcile()["status"] == "unresolved"
+            assert lock.read_bytes() == original_lock and case.owner.read_bytes() == original
+            case.config.root = original_root
+            config.write_bytes(original_config)
+            parent = lock.parent.parent
+            parent.rename(parent.with_name("saved"))
+            parent.mkdir()
+            assert reconcile()["status"] == "unresolved"
+            assert case.owner.read_bytes() == original
+            parent.rmdir()
+            parent.with_name("saved").rename(parent)
+        if outcome == "interrupted":
+            assert reconcile()["status"] == "unresolved" and not case.receipt.exists()
+        else:
+            assert reconcile() == expected
+            assert reconcile() == expected
+        if outcome in {"lost_response", "refused"}:
+            assert not lock.parent.exists() and not owners.cleanup_must_skip("prod")
+            # A pre-#7060 caller cannot read a nonempty PROD owner, even a terminal one.
+            assert case.owner.read_bytes() == b""
+            assert (case.runtime / f"bws-source-installation-{request['operation_id']}.terminal-owner.json").read_bytes() == original
+            return
+        assert case.owner.read_bytes() == original and lock.read_bytes() == original_lock
+        assert owners.cleanup_must_skip("prod")
+        assert launcher._dispatch(case.root, "prod", ["cleanup", "prod"]) == 0
+        with pytest.raises(owners.InstallationAdmissionRefused):
+            with owners.shared_caller_reservation("dev"):
+                pytest.fail("uncertain production operation no longer fenced")

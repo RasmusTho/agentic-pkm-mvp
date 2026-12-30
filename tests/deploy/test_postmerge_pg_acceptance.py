@@ -1038,7 +1038,7 @@ def test_legacy_terminal_profile_history_qualifies_source_preflight(tmp_path):
             census_fingerprint='3' * 64, retained_state_fingerprint='4' * 64,
             child_environment=(), installation_context_sha256='5' * 64,
             installation_compose=(('docker-compose.yaml', '6' * 64), (f'docker-compose.{channel}.yml', '7' * 64)),
-            projected_outbox_census='8' * 64,
+            planned_installation=(),
             container_root='/srv/app', vault_overlay='docker-compose.full-host-vault.yml',
         )
         effects = SimpleNamespace(
@@ -1053,7 +1053,7 @@ def test_legacy_terminal_profile_history_qualifies_source_preflight(tmp_path):
         assert snapshot.terminal_image_digest == DIGEST
         assert snapshot.execution_context_sha256 == runtime.installation_context_sha256
         assert snapshot.compose_files == runtime.installation_compose
-        assert snapshot.projected_outbox_census == runtime.projected_outbox_census
+        assert snapshot.planned_installation == runtime.planned_installation
 
 
 def test_legacy_terminal_profile_history_refuses_invalid_or_replayed_pairs(tmp_path, monkeypatch):

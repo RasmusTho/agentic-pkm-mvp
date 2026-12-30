@@ -175,3 +175,40 @@ def test_system_lens_reuse_receipt(managed_sources) -> None:  # noqa: F811
         assert matrix
         for row in matrix:
             assert row["evidence_sha256"] == digest((ROOT / row["evidence_ref"]).read_bytes())
+
+@pytest.mark.browser_runtime
+def test_managed_source_rows_in_browser(managed_sources, monkeypatch):  # noqa: F811
+    import os
+    from tests.builderops.test_devui_runtime import _installed_component, _native_unprojected_tasks
+
+    if os.environ.get("COMPANION_UI_BROWSER_TESTS") != "1":
+        pytest.skip("Set COMPANION_UI_BROWSER_TESTS=1 for Chromium proof")
+    from tests.companion_ui.test_devui_managed_journeys import ORIGIN, _browser, _server
+
+    source = managed_sources
+    prepare_control_sources(source)
+    evidence, _ = _installed_component(source, monkeypatch)
+    with _server(source, monkeypatch), _browser() as (page, _, _, external, requests, errors, console):
+        def row(name):
+            entry = page.locator(".focus-entry").filter(has=page.get_by_text(name, exact=True))
+            assert entry.count() == 1 and entry.is_visible()
+            return entry.locator(".owner-summary").inner_text()
+
+        page.goto(ORIGIN + CONTROL)
+        assert "a" * 12 in row("docs-frontmatter")
+        assert "0 native verification runs" in row("verification-runs")
+        assert "Component only" in row("deploy-receipts")
+        source.tasks.extend(_native_unprojected_tasks(source))
+        page.reload()
+        assert "1 native verification run" in row("verification-runs")
+        evidence.unlink()
+        source.tasks[-1]["payload"]["run"]["repository"] = "foreign/repo"
+        for path in source.root.rglob("*"):
+            if path.is_file():
+                os.utime(path, (1, 1))
+        page.reload()
+        assert "stale" in row("docs-frontmatter") and "1970-01-01" in row("docs-frontmatter")
+        assert "unavailable" in row("verification-runs")
+        assert "unavailable" in row("deploy-receipts")
+        assert "fresh" in row("github-live")
+        assert not external and not errors and not console

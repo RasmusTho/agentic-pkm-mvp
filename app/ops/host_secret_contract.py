@@ -52,7 +52,9 @@ _ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 _IDENTIFIER_MAX_LENGTH = 128
 CHANNEL_PROJECTS = {"dev": "non-prod", "test": "non-prod", "prod": "prod"}
 BWS_IDENTITIES = {
-    "heimdal.raw-store-key": "channel",
+    # One owner-approved Heimdal cipher key across all channels. It is
+    # first-init only: the raw record format has no key id or rekey path.
+    "heimdal.raw-store-key": "shared",
     "heimdal.archive-pass": "channel",
     "postgres.password": "channel",
     "openai.api-key": "shared",

@@ -70,6 +70,7 @@ def require_ownership_ledger(root: Path, uid: int, gid: int) -> None:
 
 def require_retained_channel_state(
     root: Path, channel: str, target_revision: str, target_digest: str | None, target_scope: str,
+    *, source_installation: bool = False,
 ) -> None:
     """Require the last good receipt and its pin, including a governed interrupted deploy."""
     from scripts.compose_env import channel_records, channel_value
@@ -97,7 +98,14 @@ def require_retained_channel_state(
                 or fitness.get('ok') is not True):
             raise ValueError
         retained = (receipt.get('sha'), '@' + str(receipt.get('image_digest')))
-        if (sha, digest) != retained:
+        if source_installation:
+            # Even a failed deployment needs the last good pin restored before
+            # source maintenance. A committed journal also binds that exact pair.
+            if (sha, digest) != retained or (
+                target_digest is not None and (sha, digest) != (target_revision, '@' + target_digest)
+            ):
+                raise ValueError
+        elif (sha, digest) != retained:
             # The shell advances the current pin before migrations and the receipt.
             # Only the exact failed target may resume against its last-good pin.
             if (sha != target_revision or not target_digest or digest != '@' + target_digest
@@ -140,6 +148,27 @@ def configured_watcher_path(value: object, environment: Mapping[str, str]) -> Pa
         if (not path.is_absolute() or path.is_symlink() or not path.is_file()
                 or (explicit is not None and (not explicit or Path(explicit) != path))):
             raise ValueError
-        return path
-    except (OSError, TypeError, ValueError):
+        # The owner inventory follows the file's own selector and would resolve a
+        # relative value against the tooling root, which is not the root it was
+        # written for. Refuse it here instead of guessing that root.
+        from app.ops.postgres_deploy_linux import _runtime_values
+
+        # The inventory also requires each named file and follows its selector in
+        # turn, so check the same bounded chain here.
+        current, seen = path, {path.resolve()}
+        for _ in range(8):
+            nested = _runtime_values(current, {'WATCHER_RUNTIME_ENV_FILE'}).get('WATCHER_RUNTIME_ENV_FILE')
+            value = (nested or '').strip()
+            if not value:
+                return path
+            following = Path(value)
+            if '$' in value or not following.is_absolute() or not following.is_file():
+                raise ValueError
+            resolved = following.resolve()
+            if resolved in seen:
+                return path
+            seen.add(resolved)
+            current = following
+        raise ValueError
+    except (OSError, TypeError, ValueError, PostgresDeployError):
         raise NativeHostConfigurationError('watcher_runtime_env_invalid') from None

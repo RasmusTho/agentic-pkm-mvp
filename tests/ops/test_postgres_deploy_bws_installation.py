@@ -13,7 +13,7 @@ import pytest
 from app.ops import bws_installation_admission, bws_installation_transaction, postgres_deploy_linux
 
 
-def test_source_installation_rpc_dispatches_only_dev_test_to_transaction(monkeypatch):
+def test_source_installation_rpc_requires_verified_entrypoint_for_prod(monkeypatch):
     monkeypatch.setattr(postgres_deploy_linux.os, "geteuid", lambda: 0)
     calls: list[tuple[str, object]] = []
     monkeypatch.setattr(

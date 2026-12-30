@@ -870,8 +870,9 @@ Implementation surface:
   900 seconds old and the task was observed in that scan as `ready`. Missing, stale, or mismatched
   evidence triggers one pull across the configured set. The command returns `ready=true` only when
   the target repository's ready read succeeded, the exact ID was returned, the local row matches
-  that repository, and the row remains unclaimed and ready after reconciliation. It makes no GitHub
-  writes and never uses Project status.
+  that repository, and the row remains unclaimed and ready after reconciliation. A concurrent pull
+  may have given the row a newer stamp; it counts only when `ready_observed_at` shows that a
+  validated ready list wrote it. The command makes no GitHub writes and never uses Project status.
 - Each bounded pull records per-repository pull time, result, ready-scan availability, counts, and
   note under `_sync_meta:github.repo_results`; aggregate status keeps partial, failed, missing, stale,
   and unknown repository coverage distinct.

@@ -1,4 +1,4 @@
-"""One owner-bound DEV/TEST BWS source-installation transaction.
+"""One owner-bound BWS source-installation transaction.
 
 The profile function is an internal callback on the existing BWS socket. It is
 not a standalone observer: the supervisor accepts it only while the exact
@@ -18,13 +18,13 @@ import errno
 import importlib.util
 import subprocess
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from pathlib import Path, PurePosixPath
 import re
 import socket
 import stat
 import sys
-from typing import Any, NoReturn, cast
+from typing import Any, Callable, NoReturn, cast
 from uuid import UUID
 
 _LEGACY_PROFILE_SCHEMA = "agentic-pkm.bws-loaded-source-profile.v2"
@@ -58,18 +58,13 @@ _DEPLOY_TOOLING_MODES = {
     "docker-compose.yaml": 0o644,
     "docker-compose.dev.yml": 0o644,
     "docker-compose.test.yml": 0o644,
+    "docker-compose.prod.yml": 0o644,
     "scripts/deploy_channel.sh": 0o755,
     "scripts/lib/deploy_channel_compose.sh": 0o644,
     "scripts/lib/instance_state_deployment.sh": 0o644,
 }
-# #7045: only this exact Git base-file transition (5a4c647bb -> a28247820)
-# changes the rendered worker command. Other revisions must preserve the census.
-_OUTBOX_COMPOSE_TRANSITION = (
-    "346b48a71809b4aca8d695d3cec7b243523e00bca89d666b6645ed374576131d",
-    "582ca48c4b0f310b067ff3db3dcbb602f3b7dc400c65b473b21ed26c45279c79",
-)
 _CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
-                          "docker-compose.test.yml", _CONTRACT.as_posix())
+                          "docker-compose.test.yml", "docker-compose.prod.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
 _STARTUP_RELEASE_CALLABLE = "<fixed-bws-startup-release>"
 # Closed static contexts; no native values participate in these combinations.
@@ -296,6 +291,7 @@ _PREBACKUP_REFUSAL_GATES = frozenset({
     "old_kernel_empty_control_root_control",
     "old_kernel_empty_control_launcher",
     "old_kernel_empty_control_cleanup_contract",
+    "planned_writer_snapshot",
     "qualified_writer_snapshot",
     "generation_qualification",
 }) | _ROOT_CONTROL_REFINEMENT_GATES | _UNIT_PROPERTY_REFINEMENT_GATES
@@ -314,6 +310,20 @@ _PREPARE_REFUSAL_REASONS = frozenset({
     "file_alias_refused", "file_drift", "file_missing", "file_refused", "filesystem_refused",
     "installation_descriptor_refused", "manifest_refused", "path_refused", "root_alias_refused",
     "root_refused", "short_write", "temporary_drift", "unclassified",
+})
+
+
+# The checks after a new supervisor is running. An `unknown` receipt names the one
+# that failed as `final_check`. Census drift also lists the differing field names.
+_FINAL_CHECKS = frozenset({
+    "final_profile_unreadable", "final_profile_mismatch", "final_census_unreadable",
+    "final_census_drift", "new_kernel_changed",
+})
+_FINAL_CENSUS_FIELDS = frozenset({
+    "terminal_revision", "terminal_image_digest", "terminal_operation_id", "terminal_stage",
+    "installed_fingerprint", "execution_context_sha256", "compose_files", "running_writers",
+    "existing_writers", "census_fingerprint", "retained_state_fingerprint", "container_root",
+    "vault_overlay", "planned_installation",
 })
 _LOCAL_SOURCE_REFERENCE = re.compile(
     rb"(?<![A-Za-z0-9_])c?(?:app|scripts|llm_contract|mimer_runtime|companion_ui)"
@@ -362,7 +372,7 @@ class _WriterSnapshot:
     retained_state_fingerprint: str
     container_root: str
     vault_overlay: str
-    projected_outbox_census: str = ""
+    planned_installation: tuple[str, ...] = ()
 
 
 def _refuse() -> NoReturn:
@@ -1420,7 +1430,7 @@ def _old_disk_state(config: Any, request: dict[str, str]) -> dict[str, object]:
     """Capture bounded old on-disk state without asserting which bytes it loaded."""
     from app.ops.bws_installation_lifecycle import _public_launcher_bytes
 
-    if config.channel not in {"dev", "test"}:
+    if config.channel not in {"dev", "test", "prod"} or config.channel != request.get("channel"):
         _refuse()
     roots = {"application": Path(config.root), "control": _CONTROL_DIRECTORY}
     source_files, source_packages, _scan_fd_peak, _scan_entry_count = _source_file_inventory(roots)
@@ -1572,7 +1582,7 @@ def loaded_source_profile(
     if (getattr(sys, "pycache_prefix", None) != _SOURCE_PYCACHE_PREFIX
             or getattr(sys, "dont_write_bytecode", None) is not True):
         _refuse()
-    if (config.channel not in {"dev", "test"} or type(operation_id) is not str
+    if (config.channel not in {"dev", "test", "prod"} or type(operation_id) is not str
             or str(UUID(operation_id)) != operation_id
             or type(candidate_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", candidate_sha) is None
             or type(image_digest) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest) is None):
@@ -1599,6 +1609,12 @@ def loaded_source_profile(
         "scripts.compose_env",
     ):
         importlib.import_module(module_name)
+
+    if config.channel == "prod":
+        # Match the verified installer's lazy promotion imports without re-running admission.
+        for module_name in ("app.release_channels.stable_promotion", "app.release_channels.promotion_receipt",
+                            "app.ops.heavy_acceptance", "app.ops.native_host_configuration"):
+            importlib.import_module(module_name)
 
     roots = {"application": config.root, "control": _CONTROL_DIRECTORY}
     modules = _source_modules(config, roots, caller_source_modules=caller_source_modules)
@@ -1662,7 +1678,7 @@ def candidate_manifest(
     }
     if (type(profile) is not dict or set(profile) != required
             or profile["schema"] != _OLD_DISK_STATE_SCHEMA
-            or profile["candidate_sha"] != revision or profile["channel"] not in {"dev", "test"}
+            or profile["candidate_sha"] != revision or profile["channel"] not in {"dev", "test", "prod"}
             or type(profile["source_files"]) is not list or not profile["source_files"]
             or len(profile["source_files"]) > _MAX_SOURCE_FILES
             or type(profile["source_packages"]) is not dict
@@ -1956,7 +1972,7 @@ def candidate_manifest(
 
 def _validate_request(channel: str, request: object) -> dict[str, str]:
     fields = {"action", "operation_id", "candidate_sha", "image_digest", "bundle_name"}
-    if (channel not in {"dev", "test"} or type(request) is not dict or set(request) != fields
+    if (channel not in {"dev", "test", "prod"} or type(request) is not dict or set(request) != fields
             or request.get("action") != "source-installation"):
         _refuse()
     operation_id = request.get("operation_id")
@@ -2126,35 +2142,45 @@ def _require_writer_snapshot(value: object, request: dict[str, str]) -> _WriterS
 
 def _installed_writer_snapshot(
     baseline: _WriterSnapshot, changes: tuple[Any, ...], payloads: dict[tuple[str, str], bytes],
+    predict: Callable[[dict[str, bytes]], _WriterSnapshot],
 ) -> _WriterSnapshot:
     """Derive the exact success target before backup. All other checks use the original baseline."""
     expected = dict(baseline.compose_files)
+    planned: dict[str, bytes] = {}
     for change in changes:
         if change.path not in expected:
             continue
+        payload = payloads[(change.root, change.path)]
         if (change.root != "application" or change.before_sha256 != expected[change.path]
-                or change.after_sha256 != _sha(payloads[(change.root, change.path)])):
+                or change.after_sha256 != _sha(payload)):
             _refuse()
         expected[change.path] = change.after_sha256
-    target = replace(baseline, compose_files=tuple(expected.items()))
-    if (dict(baseline.compose_files)["docker-compose.yaml"],
-            expected["docker-compose.yaml"]) == _OUTBOX_COMPOSE_TRANSITION:
-        if not re.fullmatch(r"[0-9a-f]{64}", baseline.projected_outbox_census):
-            _refuse()
-        # The new command cannot itself produce an old-to-new projection.
-        target = replace(target, census_fingerprint=baseline.projected_outbox_census,
-                         projected_outbox_census="")
-    return target
+        planned[change.path] = payload
+    if not planned:
+        return baseline
+    # The prediction must come from the unchanged pre-install state.
+    observed = predict(planned)
+    if (replace(observed, planned_installation=()) != baseline
+            or len(observed.planned_installation) != 2
+            or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in observed.planned_installation)):
+        _refuse()
+    context, census = observed.planned_installation
+    return replace(baseline, compose_files=tuple(expected.items()),
+                   execution_context_sha256=context, census_fingerprint=census)
 
 
-def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSnapshot:
+def _current_writer_snapshot(
+    effects: Any, request: dict[str, str], planned_compose: dict[str, bytes] | None = None,
+) -> _WriterSnapshot:
     """Capture the existing terminal deployment and writer census as before-state evidence."""
     from app.ops.native_source_admission import require_terminal_deployment
 
     try:
         if (type(request) is not dict or effects.config.channel != request.get("channel")
                 or type(request.get("candidate_sha")) is not str
-                or type(request.get("image_digest")) is not str):
+                or re.fullmatch(r"[0-9a-f]{40}", request["candidate_sha"]) is None
+                or type(request.get("image_digest")) is not str
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", request["image_digest"]) is None):
             _refuse()
         require_terminal_deployment(effects)
         try:
@@ -2185,6 +2211,15 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
                 or type(plan.image_digest) is not str
                 or re.fullmatch(r"sha256:[0-9a-f]{64}", plan.image_digest) is None):
             _refuse()
+        if effects.config.channel == "prod":
+            # A source change is not a deploy retry. Require the retained pin
+            # and last good receipt, never the separately verified candidate.
+            if plan.channel != "prod" or selected is not None:
+                _refuse()
+            effects.require_native_host_configuration(
+                plan.revision, plan.image_digest if receipt.terminal_result == "committed" else None,
+                plan.activation_scope, source_installation=True,
+            )
         if selected is not None:
             try:
                 selected.validate()
@@ -2192,6 +2227,7 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
                 _refuse_prebackup_gate("authority_cutover")
         snapshot = effects.source_identity_runtime_snapshot(
             selected, require_running_capture=False, current_state=True, source_installation=True,
+            **({"planned_compose": planned_compose} if planned_compose is not None else {}),
         )
         if not effects.quiescent():
             _refuse()
@@ -2204,7 +2240,7 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
             installed_fingerprint=snapshot.installed_fingerprint,
             execution_context_sha256=snapshot.installation_context_sha256,
             compose_files=snapshot.installation_compose,
-            projected_outbox_census=snapshot.projected_outbox_census,
+            planned_installation=snapshot.planned_installation,
             running_writers=snapshot.running_writers,
             existing_writers=snapshot.existing_writers,
             census_fingerprint=snapshot.census_fingerprint,
@@ -2221,7 +2257,7 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
 def _profile_response(channel: str, request: dict[str, Any]) -> dict[str, object]:
     from app.ops.postgres_deploy_linux import _rpc_via_supervisor
 
-    if channel not in {"dev", "test"}:
+    if channel not in {"dev", "test", "prod"}:
         _refuse()
 
     profile_request: dict[str, Any] = {
@@ -2428,6 +2464,7 @@ def _receipt(
     new_generation: str | None, backup_manifest: str | None,
     prebackup_gate: str | None = None,
     prepare_refusal: str | None = None,
+    final_check: str | None = None, final_census_drift: tuple[str, ...] = (),
 ) -> dict[str, object]:
     if status == "refused_before_backup":
         if type(prebackup_gate) is not str or prebackup_gate not in _PREBACKUP_REFUSAL_GATES:
@@ -2437,6 +2474,11 @@ def _receipt(
     if prepare_refusal is not None and (
             status != "refused_before_stop" or type(prepare_refusal) is not str
             or prepare_refusal not in _PREPARE_REFUSAL_REASONS):
+        _refuse()
+    if final_check is not None and (status != "unknown" or final_check not in _FINAL_CHECKS):
+        _refuse()
+    if (bool(final_census_drift) != (final_check == "final_census_drift")
+            or not set(final_census_drift) <= _FINAL_CENSUS_FIELDS):
         _refuse()
     receipt: dict[str, object] = {
         "schema": "agentic-pkm.bws-source-installation-receipt.v1",
@@ -2453,7 +2495,24 @@ def _receipt(
         receipt["prebackup_gate"] = prebackup_gate
     if prepare_refusal is not None:
         receipt["prepare_refusal"] = prepare_refusal
+    if final_check is not None:
+        receipt["final_check"] = final_check
+    if final_census_drift:
+        receipt["final_census_drift"] = sorted(final_census_drift)
     return receipt
+
+
+def _record_final_check(receipt: dict[str, object]) -> None:
+    """Name a failed final check in the journal. Advisory, with bounded names only."""
+    from app.ops.postgres_deploy_linux import _emit_native_diagnostic
+
+    drift = receipt.get("final_census_drift", [])
+    fields = ",".join(cast(list[str], drift)) or "none"
+    _emit_native_diagnostic((
+        "PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        f"MESSAGE=source installation final check failed: channel={receipt['channel']} "
+        f"operation={receipt['operation_id']} check={receipt['final_check']} fields={fields}\n"
+    ).encode("ascii"))
 
 
 def _retire_channel_owner(effects: Any, owner: dict[str, str]) -> None:
@@ -2523,7 +2582,14 @@ def _restore_from_handle(
         service.stop_new()
     elif service.phase not in {"stopped_checked", "new_stopped_checked"}:
         _refuse()
-    service.require_stopped()
+    # A failed rename can leave the file mechanic's own compensation complete
+    # before control returns. Re-prove the same stop against the restored launcher
+    # only in that case. No second compensation or legacy PROD start is authorized.
+    if (request["channel"] == "prod" and handle.state == "refused"
+            and handle.compensation_attempted is True and handle.compensation_complete is True):
+        service.require_restored_stopped()
+    else:
+        service.require_stopped()
     admission.revoke_service_start()
     if handle.state in {"prepared", "partially_installed", "installed"}:
         ports.compensate(handle)
@@ -2547,7 +2613,7 @@ def _restore_from_handle(
 
 def _require_supervisor_socket(channel: str) -> None:
     """Prove that the fixed supervisor socket accepts a connection, without a request."""
-    if channel not in {"dev", "test"}:
+    if channel not in {"dev", "test", "prod"}:
         _refuse()
     path = f"/run/yggdrasil/bws-deploy/{channel}.sock"
     deadline = time.monotonic() + _PROFILE_READINESS_TIMEOUT_SECONDS
@@ -2581,7 +2647,10 @@ def _restart_restored_old(
     """
     launcher = getattr(service, "launcher_before", None)
     if (type(launcher) is not bytes
-            or any(marker not in launcher for marker in _RESTORED_START_MARKERS)):
+            or any(marker not in launcher for marker in _RESTORED_START_MARKERS)
+            # The first all-channel caller fence supported one-use starts only
+            # in DEV/TEST. Never ask that restored generation to start in PROD.
+            or (config.channel == "prod" and launcher != service.launcher_after)):
         return "compensated_stopped"
     try:
         if ports.old_state(config, request) != old_state:
@@ -2611,8 +2680,44 @@ def _restart_restored_old(
     return "compensated_restored"
 
 
+# SHA-256 of the fixed launcher and caller admission module shipped together
+# by #7032 (f0d060247) and #7059 (2f878c95b), before PROD could own a start.
+_PROD_FENCED_PREDECESSORS = frozenset({
+    ("89c3eb2ac70b0cf96e2826d0472c7bcb2a630ea911aac435f544b37e98c01dca",
+     "7e9be4b6772d76cedd3d7dfb66c755639a6875437350a889f6b4fc62c54813f4"),
+    ("7753dde4aedd9222cb87215f096e2f1b608ea3e034e59bd6362121159fc53691",
+     "3589c7dd2333e5a3d367b4b733c8a2a60e90d1936716f669258274effe5524d0"),
+})
+
+
+def _require_prod_predecessor(root: Path, checkout: Path, revision: str) -> None:
+    """An unfenced bootstrap component cannot safely survive a crashed installer."""
+    from app.ops.bws_installation_lifecycle import _public_launcher_bytes
+
+    launcher = _public_launcher_bytes()
+    _require_source_only_launcher(launcher, require_preimport_reservation=True)
+    opened: list[int] = []
+    try:
+        descriptor = _open_absolute_directory(root, opened)
+        deployment, _ = _read_relative(descriptor, "app/ops/postgres_deploy_linux.py")
+        _require_cleanup_shared_reservation(deployment)
+        _require_startup_reservation_release(deployment)
+        reader_path = "app/ops/bws_installation_admission.py"
+        reader, _ = _read_relative(descriptor, reader_path)
+        if (_sha(launcher), _sha(reader)) not in _PROD_FENCED_PREDECESSORS:
+            # The common helper names also exist in the old DEV/TEST-only
+            # launcher. Match current behavior against the approved Git blobs.
+            candidate = _git_show(checkout, revision, "scripts/postgres_deploy_service.py")
+            if (_launcher_behavior(launcher) != _launcher_behavior(candidate)
+                    or reader != _git_show(checkout, revision, reader_path)):
+                _refuse()
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+
+
 class _NativePorts:
-    """Fixed production bindings for this one DEV/TEST source-installation path."""
+    """Fixed bindings for the shared source-installation path."""
 
     def __init__(self) -> None:
         from app.ops.bws_control_installation import _SourceDescriptorEnvelope
@@ -2645,6 +2750,10 @@ class _NativePorts:
         from app.ops.bws_installation_admission import installation_admission
         if self.caller_root is None:
             _refuse()
+        if channel == "prod":
+            if self._config is None or self._config.channel != channel:
+                _refuse()
+            _require_prod_predecessor(self._config.root, self.caller_root, request["candidate_sha"])
         return installation_admission(
             channel, mode="exclusive", operation_id=request["operation_id"],
             candidate_sha=request["candidate_sha"], image_digest=request["image_digest"],
@@ -2677,6 +2786,8 @@ class _NativePorts:
         try:
             _verify_candidate_image(request)
         except Exception:
+            if request.get("channel") == "prod":
+                _refuse()
             from app.ops.bws_source_image_cache import require_capacity_guard
             require_capacity_guard()
             self._source_image_pull_required = True
@@ -2698,6 +2809,11 @@ class _NativePorts:
 
     def preflight(self, effects: Any, request: dict[str, str]) -> _WriterSnapshot:
         return _current_writer_snapshot(effects, request)
+
+    def planned_preflight(
+        self, effects: Any, request: dict[str, str], planned_compose: dict[str, bytes],
+    ) -> _WriterSnapshot:
+        return _current_writer_snapshot(effects, request, planned_compose)
 
     def cleanup_callers(self, channel: str) -> None:
         from app.ops.bws_installation_lifecycle import require_no_cleanup_callers
@@ -2721,7 +2837,8 @@ class _NativePorts:
 
     def source_manifest(self, profile: dict[str, object], config: Any, request: dict[str, str],
                         roots: dict[str, Any], backup_root: Any) -> tuple[tuple[Any, ...], dict[tuple[str, str], bytes], dict[str, Any]]:
-        if self.caller_root is None:
+        if (self.caller_root is None or config.channel != request.get("channel")
+                or profile.get("channel") != config.channel):
             _refuse()
         manifest = candidate_manifest(
             profile, revision=request["candidate_sha"], roots=roots, backup_root=backup_root,
@@ -2758,10 +2875,10 @@ class _NativePorts:
     def roots(self, config: Any, profile: dict[str, object]) -> tuple[dict[str, Any], Any]:
         return _roots(config, profile)
 
-    def service(self, channel: str) -> Any:
+    def service(self, channel: str, *, source_admission: Any = None) -> Any:
         from app.ops.bws_installation_lifecycle import FixedBwsService
         self._descriptor_service = FixedBwsService(
-            unit=f"yggdrasil-bws-deploy@{channel}.service", channel=channel,
+            unit=f"yggdrasil-bws-deploy@{channel}.service", channel=channel, source_admission=source_admission,
         )
         return self._descriptor_service
 
@@ -2774,6 +2891,7 @@ class _NativePorts:
         self._descriptor_prepare_uncertain = True
         try:
             self._descriptor_handle = _prepare_full_source_files(
+                channel=getattr(self._config, "channel", None),
                 roots=roots, changes=changes, payloads=payloads,
                 backup_root=backup_root, bundle_name=bundle_name,
                 source_inventory_fd_peak=source_inventory_fd_peak,
@@ -2874,18 +2992,25 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
     old_qualification_stage = "initial"
     prebackup_gate = "channel_lock_entry"
     prepare_refusal: str | None = None
+    final_check: str | None = None
+    final_census_drift: tuple[str, ...] = ()
 
     with ports.admission(channel, request) as admission:
         prepare_source_image = getattr(ports, "prepare_source_image", None)
         if callable(prepare_source_image):
             prepare_source_image(admission, request)
+        source_owner = {"source_admission": admission} if channel == "prod" else {}
         def publish_terminal_receipt() -> None:
-            nonlocal terminal_receipt_attempted, terminal_receipt_published
+            nonlocal receipt, terminal_receipt_attempted, terminal_receipt_published
             if receipt is None:
                 _refuse()
             terminal_receipt_attempted = True
-            admission.complete(receipt)
+            published = admission.complete(receipt)
+            if channel == "prod":
+                receipt = published
             terminal_receipt_published = True
+            if receipt is not None and "final_check" in receipt:
+                _record_final_check(receipt)
 
         def recover_failure(*, publish: bool, failure: BaseException | None = None) -> bool:
             nonlocal phase, receipt, terminal_safe, handle, recovery_attempted
@@ -3032,7 +3157,9 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     phase = "unknown"
                 status = "compensated_stopped" if phase == "compensated_stopped" else "unknown"
                 receipt = _receipt(request, status=status, old_generation=old_generation,
-                                   new_generation=proposed_generation, backup_manifest=backup_manifest)
+                                   new_generation=proposed_generation, backup_manifest=backup_manifest,
+                                   final_check=final_check if status == "unknown" else None,
+                                   final_census_drift=final_census_drift if status == "unknown" else ())
             if receipt is None:
                 return False
             if publish and not terminal_receipt_published:
@@ -3042,7 +3169,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
         prebackup_gate = "channel_lock_entry"
         try:
             with effects.channel_lock(journal=config.journal, owner_marker=channel_owner,
-                                      retire_terminal=False):
+                                      retire_terminal=False, **source_owner):
                 lock_owned = True
                 try:
                     prebackup_gate = "channel_owner_check"
@@ -3067,7 +3194,13 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     changes, payloads, manifest_proof = ports.source_manifest(
                         old_state, config, request, roots, backup_root,
                     )
-                    installed_snapshot = _installed_writer_snapshot(baseline, changes, payloads)
+                    prebackup_gate = "planned_writer_snapshot"
+                    installed_snapshot = _installed_writer_snapshot(
+                        baseline, changes, payloads,
+                        lambda planned: _require_writer_snapshot(
+                            ports.planned_preflight(effects, request, planned), request,
+                        ),
+                    )
                     roots = {name: root for name, root in roots.items()
                              if name in manifest_proof["changed_roots"]}
                     prebackup_gate = "descriptor_capacity"
@@ -3089,7 +3222,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     prebackup_gate = "candidate_profile"
                     candidate_profile = _candidate_profile(old_state, payloads, manifest_proof)
                     prebackup_gate = "old_kernel_qualification"
-                    service = ports.service(channel)
+                    service = ports.service(channel, **source_owner)
                     launcher = payloads[("launcher", "yggdrasil-bws-deploy")]
                     launcher_content = {"sha256": _sha(launcher),
                                         "base64": base64.b64encode(launcher).decode("ascii")}
@@ -3121,6 +3254,9 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                 prebackup_gate = "old_kernel_qualification"
                                 old_qualification_stage = "empty_control"
                                 service.revalidate_empty_control_configuration()
+                            if channel == "prod":
+                                prebackup_gate = "candidate_verification"
+                                admission.require_prod_owner(revalidate=True)
                             phase = "qualified"
                             handle = ports.prepare(
                                 roots, changes, payloads, backup_root, request["bundle_name"],
@@ -3150,6 +3286,8 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         source_keys = tuple(key for key in payloads if key[0] != "launcher")
                         if launcher_keys != (("launcher", "yggdrasil-bws-deploy"),) or not source_keys:
                             _refuse()
+                        if channel == "prod":
+                            admission.require_prod_owner(check_window=True)
                         phase = "launcher_staged"
                         ports.apply_targets(handle, launcher_keys)
                         service.require_old_kernel(launcher_content=payloads[launcher_keys[0]])
@@ -3166,6 +3304,8 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                             raise
                         phase = "stopped"
                         try:
+                            if channel == "prod":
+                                admission.require_prod_owner(check_window=True)
                             ports.apply_targets(handle, source_keys)
                             if proposed_generation is None:
                                 _refuse()
@@ -3235,6 +3375,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                 raise
                     if phase == "new_kernel_closed":
                         expected_profile = candidate_profile
+                        final_check = "final_profile_unreadable"
                         try:
                             final_profile = ports.profile(channel, request)
                         except Exception:
@@ -3244,6 +3385,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                 pass
                             phase = "unknown"
                             raise
+                        final_check = "final_profile_mismatch"
                         if not _profile_matches(final_profile, expected_profile):
                             try:
                                 service.stop_new()
@@ -3255,10 +3397,17 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         # census after both the public-file handle and the
                         # qualified runtime context have closed. Any drift
                         # stops the exact generation and preserves the owner.
+                        final_check = "final_census_unreadable"
                         final_snapshot = _require_writer_snapshot(
                             ports.preflight(effects, request), request,
                         )
+                        final_check = None
                         if final_snapshot != installed_snapshot:
+                            final_check = "final_census_drift"
+                            final_census_drift = tuple(
+                                field.name for field in dataclass_fields(_WriterSnapshot)
+                                if getattr(final_snapshot, field.name) != getattr(installed_snapshot, field.name)
+                            )
                             try:
                                 service.stop_new()
                             except Exception:
@@ -3280,6 +3429,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         try:
                             service.require_same_new_kernel()
                         except Exception:
+                            final_check = "new_kernel_changed"
                             service.stop_new()
                             phase = "unknown"
                             raise
@@ -3324,6 +3474,8 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                 # still fences ordinary callers.
                 ports.retire(effects, channel_owner)
                 lock_owned = False
+                if channel == "prod":
+                    admission.archive_prod_owner()
             return {"source_installation": receipt}
         except Exception as exc:
             if terminal_receipt_published or terminal_receipt_attempted:
@@ -3340,10 +3492,12 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
             if terminal_safe and lock_owned:
                 ports.retire(effects, channel_owner)
                 lock_owned = False
+                if channel == "prod":
+                    admission.archive_prod_owner()
             return {"source_installation": receipt}
 
 def run_source_installation(channel: str, request: object) -> dict[str, object]:
-    """Execute one fixed DEV/TEST source install through existing BWS ownership."""
+    """Execute one fixed source install through existing BWS ownership."""
     ports = _NativePorts()
     try:
         return _execute_source_installation(channel, request, ports)
@@ -3359,13 +3513,15 @@ def reconcile_source_installation(channel: str, request: object) -> dict[str, ob
     receipts whose transaction was already terminal retire that second lock;
     unresolved outcomes retain the owner marker and all evidence.
     """
-    from app.ops.bws_installation_admission import reconcile_installation_operation
+    from app.ops.bws_installation_admission import reconcile_installation_operation, require_prod_installation_host
     from app.ops.postgres_deploy_linux import LinuxConfig, LinuxEffects
 
     def close_transaction_lock(owner: dict[str, object], receipt: dict[str, object]) -> None:
         config = LinuxConfig.load(channel)
         if config.channel != channel:
             raise RuntimeError("bws_source_installation_recovery_refused")
+        if channel == "prod":
+            require_prod_installation_host(owner, config.root)
         effects = LinuxEffects(config)
         expected_owner: dict[str, str] = {
             "kind": "bws-source-installation", "channel": channel,

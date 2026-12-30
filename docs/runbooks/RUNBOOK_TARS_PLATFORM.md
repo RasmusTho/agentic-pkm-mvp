@@ -115,7 +115,12 @@ The BWS supervisor uses the root-owned `/etc/yggdrasil/bws-deploy/<channel>.json
 configuration. Set `runtime_env_file` to the absolute, regular generated channel runtime
 environment file. The worker binds `WATCHER_RUNTIME_ENV_FILE` to this file and supplies
 credential-free `DATABASE_URL` and `DB_DSN`; the database password remains in the
-separate BWS file-credential path. Remove password-bearing connection strings and
+separate BWS file-credential path. If the runtime file sets its own
+`WATCHER_RUNTIME_ENV_FILE`, write an absolute path without variables. PROD admission
+refuses a relative value (`watcher_runtime_env_invalid`), because the owner inventory
+would resolve it against the tooling root, not the checkout it was written for. Every
+file in that chain must exist. `scripts/export_runtime_env.sh` writes the absolute path
+even for a relative `RUNTIME_ENV_PATH`. Remove password-bearing connection strings and
 libpq credential overrides from both the runtime file and channel pin.
 
 For PROD, configure `INSTANCE_OWNERSHIP_HOST_STATE_DIR` in the channel service's
@@ -130,7 +135,9 @@ host recovery procedure.
 Install the supervisor runtime with `scripts/install_bws_deploy_runtime.sh`. Its
 `requirements-bws-deploy.txt` pins jsonschema, referencing, httpx and requests.
 The installer checks the installed versions and imports before publishing the launcher;
-the worker repeats the check before deployment effects. Provision the channel config
+the worker repeats the check before deployment effects. A unit test fails when code on
+the companion smoke path, including fixture setup, imports a distribution that this
+file does not pin. Provision the channel config
 and service drop-in through the authorized host configuration process. Restart the
 supervisor only in an authorized window with no deployment in flight.
 
@@ -142,3 +149,85 @@ deploy may retain an advanced current pin. A same-target retry requires the prev
 to match the last-good receipt and any pending migration marker to match that lineage.
 Never substitute the repository's initial pin or fabricate a receipt. A refusal is
 reported in the native journal with a bounded reason and no connection values.
+
+### Adopting the shared PROD source installer
+
+**Live qualification and adoption are pending.** The #7061 rehearsals cover the
+protected #7059 launcher and admission reader, a subsequent upgrade on the common
+generation, and interrupted operations. They use temporary files, synthetic release
+evidence and simulated processes, systemd, Docker and transport. They establish no
+host identity, installed version, live recovery capability or release permission.
+The separate tooling procedure used for #7049 does not qualify this installer.
+
+Before requesting an installation, complete these checks in a separately authorized
+host qualification window. Stop on any missing or changed proof.
+
+1. Identify the host, PROD configuration, registered interpreter, fixed launcher
+   and running unit. Verify the pair of launcher and admission reader against the
+   accepted #7032 or #7059 generation, or verify the common generation against
+   the approved candidate. Check the startup reservation and no-write stop hook.
+   An older or mixed bootstrap needs independent qualification. Do not patch it
+   in place to pass admission.
+2. Prove the existing ownership directory, ledger and key under the runtime
+   UID/GID. With an explicit override, require the same absolute path in the
+   installer environment, loaded service and protected PROD instance drop-in.
+   Check the [retained service profile](../deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery)
+   including PATH, file identities and pending reload state. Preserve the unit,
+   credentials, database inputs and runtime files. Check the pinned dependencies
+   and the credential-free database selectors above.
+3. Match the terminal journal and bound request to the channel. Verify the
+   current pin against the last-good receipt and, for a committed deployment,
+   the journal revision and digest. Preserve the previous pin and any pending
+   marker. Resolve an advanced pin through deployment recovery first. Check
+   writer and container identities, no active installation or deploy, and a
+   maintenance window excluding other administrators and manager reloads.
+4. Verify a clean exact candidate checkout C and already cached immutable image
+   D whose OCI revision is C. Verify [production release approval](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
+   independently, including green TEST for C/D, signed functional PASS, the
+   approved plan, migration decisions and its protected stable merge. A missing
+   image stops this procedure. The installer cannot pull it.
+5. Check backup space, access and the recovery procedure before authorizing a
+   stop. Obtain an explicit installation decision for this host, window, C/D,
+   new operation UUID and unused bundle name. Use the private
+   `prod.source-qualification.json` and `prod.source-installation.json` records
+   specified by the deployment owner. Release approval alone cannot authorize
+   service replacement. Installation does not deploy the application.
+
+Only in the approved installation window, use the fixed interpreter and the exact
+candidate's `scripts/postgres_deploy_service.py rpc prod`. Supply the action
+`source-installation`, `operation_id`, `candidate_sha`, `image_digest` and
+`bundle_name` on standard input. The transaction saves each affected original
+and mode in a private bundle under `/var/lib/yggdrasil/bws-deploy-convergence`
+before staging the launcher and stopping the old supervisor. It changes only
+the approved source targets, including the base and PROD Compose files. It
+preserves the other overlays, runtime settings, authority and deployment pins.
+
+### Reading the result and recovering
+
+Verify the private operation receipt against the original request and owner.
+Where a backup was created, match the manifest digest to the receipt and verify
+the original bytes and modes against the manifest. Report only the operation
+identifier, status and finite refusal reason. Keep paths, configuration,
+credentials, records and raw outputs private.
+
+- **Installed** requires `installed`, a matching final service profile and
+  generation, unchanged writers and retained inputs, archived owner and retired
+  deployment lock. Verify launcher and deploy entrypoint mode 0755, readers and
+  Compose files 0644 and original root ownership. Deployment still needs its own
+  release checks and authorization.
+- **Refused** before backup or stop means no service transition was accepted.
+  Verify the original generation and any staged launcher restoration. Investigate
+  the [finite refusal](../OPERATIONS.md#bws-source-installation-refusal-diagnostics)
+  and require a fresh decision for any new attempt.
+- **Interrupted replacement** permits rollback only through the original live
+  file handle and verified backup. A verified common-generation restart can
+  yield `compensated_restored`. A different restored PROD launcher stays
+  stopped. For `compensated_stopped`, `unknown`, unresolved ownership or
+  inconsistent evidence, retain the locks and bundle, keep the service stopped
+  if stopped and escalate to separately authorized host recovery. Never delete
+  an owner, initialize a new ledger, copy files over drift or force a restart.
+- **Lost response** requires `source-installation-reconcile` from the exact
+  candidate with all four original identifiers unchanged. This may finish
+  retiring a proven terminal owner. It cannot repeat replacement or startup.
+  A missing receipt or uncertain stop remains unresolved. Preserve all evidence
+  and stop. Never replay the original request.

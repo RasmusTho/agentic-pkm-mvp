@@ -2,10 +2,9 @@
   "schema": "pinned-compose-entrypoints.v1",
   "roots": [
     {
-      "revision": "83bd61d2d8a8b7beb598a7629f9d59775f4f4b1d",
+      "revision": "594b03a32c5785f41219dc07de29cab9e72fb8da",
       "used_by": [
-        "dev",
-        "test"
+        "dev"
       ],
       "entrypoints": [
         {
@@ -120,7 +119,7 @@
         {
           "service": "worker",
           "kind": "module",
-          "target": "app.workers.outbox_worker",
+          "target": "app.cli.outbox_worker",
           "words": [],
           "working_dir": "/app"
         },
@@ -136,9 +135,8 @@
       ]
     },
     {
-      "revision": "a73d399a334308ddd99cfbe111c70af6be5ba9a7",
+      "revision": "7e029a5eb862ade59cddf43aeb6c639599b6479d",
       "used_by": [
-        "dev",
         "test"
       ],
       "entrypoints": [
@@ -254,7 +252,7 @@
         {
           "service": "worker",
           "kind": "module",
-          "target": "app.workers.outbox_worker",
+          "target": "app.cli.outbox_worker",
           "words": [],
           "working_dir": "/app"
         },

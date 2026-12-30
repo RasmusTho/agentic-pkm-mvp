@@ -454,7 +454,9 @@ for importer in sorted(graph.modules):
 print(json.dumps({"modules": sorted(graph.modules), "edges": edges}))
 """
     result = subprocess.run(
-        [sys.executable, "-c", builder, str(repo_root)],
+        # -E: an ambient PYTHONPATH checkout with app/__init__.py would shadow a
+        # requested root whose app/ is a namespace package.
+        [sys.executable, "-E", "-c", builder, str(repo_root)],
         cwd=repo_root,
         capture_output=True,
         text=True,

@@ -64,6 +64,10 @@ def test_malformed_plan_refuses_before_evidence_or_effects(tmp_path, fault):
 
 @pytest.fixture
 def admitted(tmp_path, monkeypatch):
+    return synthetic_promotion(tmp_path, monkeypatch)
+
+
+def synthetic_promotion(tmp_path, monkeypatch, *, prepare_candidate=None):
     # Existing STARTUP renderer/writer and #6226 producer remain real. Only
     # GitHub transport and canonical remote-ref readback are substituted.
     from tests.runtime.test_startup_artifact_call_sites import (
@@ -88,6 +92,8 @@ def admitted(tmp_path, monkeypatch):
     _git(repo, 'commit', '-qm', 'baseline')
     baseline = _git(repo, 'rev-parse', 'HEAD')
     (repo / 'code').write_text('new')
+    if prepare_candidate is not None:
+        prepare_candidate(repo)
     _git(repo, 'commit', '-qam', 'candidate')
     sha = _git(repo, 'rev-parse', 'HEAD')
     tree = _git(repo, 'rev-parse', 'HEAD^{tree}')

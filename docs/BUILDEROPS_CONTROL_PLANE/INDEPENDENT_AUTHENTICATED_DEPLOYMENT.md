@@ -281,6 +281,17 @@ baseline, observed runtime/browser proof and outcome (`pending`, `deployed`, `ro
 trial and acceptance claims to false. It is not consumed by the full-system receipt reader or by
 the Ready-to-try/acceptance paths.
 
+After a successful apply and retention of both private records, the same operator atomically
+publishes `devui-installed-component.v1` in the existing read-only receipt mount. This fixed
+file carries only its contract, deployment time and source/image/config identity. It uses
+root ownership and the existing DevUI reader group (GID 101, mode 0640). Attempt and baseline
+records stay private. Apply and manual rollback withdraw the projection before recreation,
+including same-revision changes. Failed smoke, uncertain outcomes and rollback leave it absent.
+A publication failure after deployment requires operator readback of the retained attempt.
+Older installations stay unavailable until a separately authorized component promotion
+produces the projection. A missing, unsafe, malformed, future-dated or mismatched observation
+withdraws the component row. The independent VM102 qualification and owner gates remain separate.
+
 A completed recreate followed by failed smoke restores only the exact bound DevUI baseline and
 requires its identity/liveness and Overview browser proof. Manual rollback uses the same plan/hash:
 

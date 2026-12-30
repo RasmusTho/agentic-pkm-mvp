@@ -708,7 +708,8 @@ def test_source_installation_transport_unknown_reconciles_only_exact_terminal_re
     assert [item[0] for item in closed] == ["lock", "retire"]
 
 
-def test_verified_candidate_entrypoint_runs_as_main_and_restores_process_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+def test_verified_candidate_entrypoint_runs_as_main_and_restores_process_state(tmp_path, monkeypatch, channel):
     source = (
         b'import sys\n'
         b"sys._verified_candidate_observation = ("
@@ -729,11 +730,11 @@ def test_verified_candidate_entrypoint_runs_as_main_and_restores_process_state(t
     monkeypatch.setattr(service.sys, 'stdin', io.StringIO('old stdin'))
 
     with pytest.raises(SystemExit) as raised:
-        service._execute_verified_candidate_entrypoint(binding, source, 'request C1', ['rpc', 'dev'])
+        service._execute_verified_candidate_entrypoint(binding, source, 'request C1', ['rpc', channel])
 
     assert raised.value.code == 0
     assert service.sys._verified_candidate_observation == (
-        '__main__', str(script), ['rpc', 'dev'], 'request C1', binding,
+        '__main__', str(script), ['rpc', channel], 'request C1', binding,
     )
     assert service.sys.argv == ['old-launcher', 'rpc', 'dev']
     assert service.sys.stdin.read() == 'old stdin'
