@@ -127,6 +127,33 @@ uncovered dependencies stop the task before claim. An interrupted preparation is
 not silently replaced. The lock is specific to this host platform and does not resolve new dependencies.
 It does not install the optional `dev` or `browser` extras from `pyproject.toml`; tasks needing
 packages outside the two locked requirements files need a separately prepared environment.
+
+A change to `requirements.txt`, `dev-requirements.txt` or the `pyproject.toml` runtime dependencies
+must keep that lock covering them; `tests/builderops/test_openhands_test_environment.py` checks this
+in CI. Refresh the lock on macOS arm64 (macOS 14 or later) from the repository root. The existing
+pins are used as preferences, so packages unrelated to the change keep their versions:
+
+```bash
+set -euo pipefail
+lock=config/builderops/openhands-test-macos-arm64-py312.lock
+work=$(mktemp -d)
+sed 's/ --hash=.*//' "$lock" > "$work/pins.txt"
+MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile requirements.txt dev-requirements.txt pyproject.toml \
+  --python-version 3.12 --python-platform aarch64-apple-darwin --only-binary :all: \
+  --no-strip-extras --no-annotate --no-header --quiet -o "$work/pins.txt"
+python3.12 -m venv "$work/venv"
+"$work/venv/bin/python" -m pip install --quiet --dry-run --ignore-installed --no-deps \
+  --only-binary=:all: --report "$work/report.json" -r "$work/pins.txt"
+jq -r '.install[] | "\(.metadata.name | ascii_downcase | gsub("[-_.]+"; "-"))==\(.metadata.version) --hash=sha256:\(.download_info.archive_info.hashes.sha256)"' \
+  "$work/report.json" | LC_ALL=C sort > "$work/new.lock"
+mv "$work/new.lock" "$lock"
+"$work/venv/bin/python" -m pip install --quiet --only-binary=:all: --require-hashes --no-deps -r "$lock"
+"$work/venv/bin/python" -m pip check
+```
+
+An existing install must run setup again after the lock changes, because the prepared environment is
+keyed by the lock's digest.
+
 Older recorded runs retain their original test interpreter. The
 worker is instructed to leave a private ignored `.codex-tmp/openhands-finish.json` with its proposed
 title, body fields, risk classification and exact changed paths. After observing the finished
