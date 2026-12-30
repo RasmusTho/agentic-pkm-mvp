@@ -22,6 +22,28 @@ def _timestamp(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def ready_observation_covers(task: TaskRecord, pull_at: object) -> bool:
+    """Return whether *task* carries a ready observation from *pull_at* or later.
+
+    A concurrent pull may restamp the task after the pull at *pull_at* observed it. A newer
+    stamp counts only when ``ready_observed_at`` shows that a validated ready list wrote it;
+    blocker scans also advance ``last_pull_at``.
+    """
+    state = task.sync_state if isinstance(task.sync_state, dict) else {}
+    stamp = state.get("last_pull_at")
+    if stamp is None:
+        return False
+    if stamp == pull_at:
+        return True
+    observed, required = _timestamp(stamp), _timestamp(pull_at)
+    return (
+        state.get("ready_observed_at") == stamp
+        and observed is not None
+        and required is not None
+        and observed > required
+    )
+
+
 def _age_seconds(value: object, now: datetime) -> float | None:
     parsed = _timestamp(value)
     if parsed is None:
@@ -169,9 +191,7 @@ def pickup_refresh_reason(
     if age is None or age > PICKUP_SYNC_MAX_AGE_SECONDS:
         return "target_repository_sync_stale"
 
-    task_sync_state = task.sync_state
-    task_pull_at = task_sync_state.get("last_pull_at") if isinstance(task_sync_state, dict) else None
-    if task_pull_at != repo_result.get("last_pull_at"):
+    if not ready_observation_covers(task, repo_result.get("last_pull_at")):
         return "task_not_in_latest_ready_set"
     if task.status != "ready":
         return "task_not_ready"
