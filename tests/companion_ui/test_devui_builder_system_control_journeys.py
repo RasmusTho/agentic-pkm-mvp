@@ -57,6 +57,7 @@ def test_system_lens_accessibility_and_no_egress(managed_sources, monkeypatch) -
                 assert page.get_by_role("heading", name=label, exact=True).is_visible(), (mode, label)
             assert page.get_by_role("heading", name="Builder System Control", exact=True).count() == 1
             assert "unsupported" in page.locator('main').inner_text()
+            assert "Opening Signboard triggers a refresh POST" in page.locator('main').inner_text()
             assert page.locator('a[href^="https://"]').count() > 0
             for link in page.locator('a[href^="https://"]').all():
                 assert link.get_attribute('target') == '_blank'

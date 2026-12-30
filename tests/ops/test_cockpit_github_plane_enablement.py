@@ -1,8 +1,7 @@
 """Guard the committed enablement path of the cockpit live GitHub plane (#4484).
 
 The Product route that read this binding (`/api/cockpit/registry`) was removed in
-#7097; the Compose binding below is still committed and goes with the remaining
-Builder configuration cleanup. The `github-live` source is opt-in: it stays off
+#7097; the Compose binding below is still committed and goes with #7104. The `github-live` source is opt-in: it stays off
 unless `COCKPIT_GITHUB_REPO` is set, and `fetch_github_live`
 refuses before the transport is reached. Until #4484 no committed configuration
 set that key for any channel, so the plane's own stated acceptance form

@@ -1343,7 +1343,7 @@ owns interpreter setup, preflight, exact paths, durable receipts, and recovery.
 - **Not active on Product channels since #7097.** The Product image no longer contains Builder code
   or `gh`, so no Product container reads this plane; the managed DevUI does. The Compose binding,
   the optional `github.token` layer, and the prerequisite check described below are still committed
-  and are removed by the remaining Product/Builder configuration cleanup.
+  and are removed by #7104.
 - The cockpit's `github-live` source reads GitHub REST via the `gh` CLI, which
   `Dockerfile.builderops` installs.
 - The plane is opt-in per channel. `docker-compose.dev.yml :: api` and

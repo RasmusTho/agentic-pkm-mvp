@@ -411,6 +411,7 @@ HEAVY_PR_DEFERRED_TARGETS: dict[str, tuple[str, ...]] = {
         # directories it exercises.
         "scripts/__init__.py",
         "scripts/plan_full_suite_node_shards.py",
+        "scripts/product_image_probe.py",
         "scripts/run_scoped_test_partitions.py",
         "scripts/lib/",
         "ops/",

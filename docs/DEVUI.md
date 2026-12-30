@@ -1030,7 +1030,8 @@ Delivered now:
 
 > **#7097:** the Product API no longer serves `/api/devui/*`; the managed DevUI on its own Builder
 > image is the only API. The Companion gateway described below still exists but has no Product
-> upstream, so its DevUI pages report an upstream error until the gateway is removed.
+> upstream, so its DevUI pages report an upstream error until the gateway is removed
+> (#7104, required before the next PROD deploy).
 
 The production Companion transport prerequisite for the existing Overview and Focus reads is
 delivered by #4841: `127.0.0.1:8113` loopback host publication, local-Host/no-forwarded admission,
