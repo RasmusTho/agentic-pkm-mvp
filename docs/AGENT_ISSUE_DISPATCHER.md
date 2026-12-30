@@ -664,8 +664,8 @@ When present, `sync_state` may include:
 - `sync_result` (`ok`, `partial`, `stale`, `conflict`, `error`)
 - `sync_note` (string)
 - `labels` (list of GitHub label names, recorded on every pull since #4441)
-- `url` (the issue's browser `html_url`, or null; Signboard cards and the
-  `/api/signboard` board read these two keys for chips and links)
+- `url` (the issue's browser `html_url`, or null; exported Signboard cards
+  read these two keys for chips and links)
 
 MVP must remain testable without GitHub API access; sync-state is optional and never required for core queue/lease behavior.
 
@@ -1167,39 +1167,14 @@ files are left alone. The Signboard projection has no write path for claim, leas
 it remains a durable Markdown projection only, per the Source-of-Truth Boundaries above and
 ADR-0010.
 
-### Local visual Signboard
+### Visual Signboard page (removed)
 
-The FastAPI runtime also exposes a local visual board at `/signboard`. **The board is served from the
-dispatcher store** (#4401): `/api/signboard/board` builds every card from `store.list_tasks()` on each
-request and reads no files. Column identity and order derive from
-`app/dispatcher/signboard.py :: STATUS_COLUMNS`, so the board cannot disagree with the dispatcher
-about where a status belongs, and the route holds no second copy of that table. Card moves are
-loopback/API-key protected and invoke dispatcher service operations (`move`, `block`, or `complete`);
-that store write *is* the durable change, so nothing is exported afterwards and the next read already
-reflects it. The UI never writes the SQLite database itself.
+The Product FastAPI process served a visual board at `/signboard` and `/api/signboard/board` until
+#7097 removed Builder code from the Product application. Read the queue with
+`python -m app.dispatcher status` and `show`, and change it with `move`, `block`, and `complete`;
+the managed DevUI reads the same store (`docs/DEVUI.md`). No replacement page is served.
 
-`/signboard` is an operational and diagnostic dispatcher surface, not a separate long-term owner
-product. The accepted `docs/DEVUI.md` target composes its queue, claim, lease, and activity evidence
-inside one owner experience without embedding Signboard as a destination or transferring dispatcher
-authority to devUI. Direct Signboard access may remain available for repair and low-level operations.
-
-There is no board root on this path. `/api/signboard/board` carries no `root` field, its `authority`
-is `dispatcher_store`, and `SIGNBOARD_ROOT` has no effect on it — the route reads the store resolved
-by `app/dispatcher/config.py :: load_paths`, exactly like every other dispatcher caller. A projection
-directory left on the host is not board input; a stale board on disk can no longer be rendered as
-current work.
-
-A store that cannot be read is still a visible error, never a healthy board. A missing dispatcher
-database returns HTTP 503 `dispatcher is not initialised`, and a database file that exists but
-carries no dispatcher schema returns 503 `dispatcher store is not readable`; the UI shows either as a
-notice. A task whose status the column table cannot place is reported in `errors` with
-`status: "error"` instead of being dropped. An initialised store with no tasks is the one case that
-legitimately renders six empty columns — because that is what the authority actually says. "No work"
-and "misconfigured" must not look the same; that invariant now keys on the store rather than on a
-resolved root.
-
-The board-root plumbing below now serves the legacy export only. It is unchanged and still correct
-for `export-signboard`, but nothing it forwards reaches the visual board any more; retiring it
+The board-root plumbing below serves the legacy `export-signboard` command only; retiring it
 travels with the exporter's physical removal.
 
 `make dev-start-full` and the prod full-stack launcher refresh the legacy board export as part of
@@ -1209,8 +1184,7 @@ to an absolute host path (via `scripts/lib/signboard_root.sh`, which calls the s
 container's `env_file` chain; `/Users` is mounted at the same path, so the host path is valid
 in-container. With no vault selected the variable stays unset and the bootstrap reports
 `signboard_root_missing` instead of writing to an invented location. That degraded reason now means
-"no legacy export was written", not "the board is unavailable" — `/signboard` renders from the store
-regardless.
+"no legacy export was written".
 
 The channel deploy wrappers (`scripts/deploy_channel.sh`) do **not** regenerate the runtime env.
 For each Compose invocation they resolve the board root through the same
@@ -1223,17 +1197,12 @@ existing directory that the runtime can read and search for column traversal. No
 unreadable, unreachable, or escaped roots fail closed. That deploy-only override wins over a
 missing or stale `SIGNBOARD_ROOT` in the existing runtime env without rewriting the file or
 disturbing its vault bindings. When no active vault resolves, the override removes any stale
-runtime-env value so no export is written to a stale location. Since #4401 a stale value cannot make
-the board itself lie: the board never reads it. On a Mac mini develop stack, use the existing API
-port over Tailscale:
-`http://<mac-mini-tailnet-name>:18001/signboard`. Remote refreshes and moves require the configured
-`API_KEY`, entered into the Signboard session field and sent only as `X-API-Key`; it is not stored
-in URLs or browser persistence. No separate Signboard process is started.
+runtime-env value so no export is written to a stale location.
 
 #### The projection root is not the shared BuilderOps vault's `agent-delivery/`
 
-This distinction concerns the legacy export only — the visual board reads neither directory — but the
-two trees still exist on the builder hosts, and they are not interchangeable:
+This distinction concerns the legacy export only, but the two trees still exist on the builder
+hosts, and they are not interchangeable:
 
 | | Signboard projection root | Shared BuilderOps vault queue |
 | --- | --- | --- |

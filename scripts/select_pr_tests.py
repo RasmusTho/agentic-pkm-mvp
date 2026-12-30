@@ -123,7 +123,7 @@ DOCS_ONLY_EXCLUDED_EXACT = {
 
 # ARO-03 is an executable route contract despite living in the Stage A docs
 # directory.  Its direct supporting documents specify the admitted Overview
-# route that these four production-path tests protect; generic docs coverage
+# route that these production-path tests protect; generic docs coverage
 # alone would otherwise leave a contract-only change without route proof.
 ARO03_ROUTE_CONTRACT_PATHS = (
     "docs/DEVUI.md",
@@ -133,10 +133,8 @@ ARO03_ROUTE_CONTRACT_PATHS = (
 )
 
 ARO03_ROUTE_TESTS = (
-    "tests/api/test_devui_api.py::test_overview_route_reuses_local_admission_and_exact_contract",
-    "tests/api/test_devui_api.py::test_overview_route_preserves_no_source_withdrawals",
-    "tests/api/test_devui_api.py::test_overview_route_is_get_only",
-    "tests/api/test_devui_api.py::test_overview_route_uses_live_composition_and_delivered_composer",
+    "tests/builderops/test_devui_runtime.py::test_managed_overview_admission",
+    "tests/builderops/test_devui_runtime.py::test_managed_overview_reads_admitted_sources",
 )
 
 DEV_LIVENESS_TESTS = ("tests/governance/test_dev_delivery_liveness_workflow.py",)
@@ -543,8 +541,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # keep its ownership explicit so the governance tests cannot be
             # filtered out as an unowned app module.
             "app/governance/design_boundary_doctor.py",
-            # Static Builder surfaces (signboard, cockpit) render dispatcher/
-            # BuilderOps state; their regressions live in tests/dispatcher and
+            # Token adoption of the static pages is asserted from
             # tests/builderops. companion_ui co-owns this prefix because the
             # API process mounts and serves it.
             "app/web/",
@@ -768,12 +765,9 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # Request authentication subjects (loopback, proxy, API key, ADR-0070
             # remote grant) are API admission surface exercised from tests/api.
             "app/auth.py",
-            # Static assets are mounted and served by app/api/app.py; page
-            # handlers (/signboard, /cockpit) are API surface, asserted from
-            # tests/api (test_signboard_api reads signboard.html/.js), so a
-            # UI-copy change selects that coverage instead of failing closed
-            # as unowned. builder_system co-owns this prefix for the
-            # Builder-state content it renders.
+            # Static assets are mounted and served by app/api/app.py, so a
+            # UI-copy change selects tests/api instead of failing closed as
+            # unowned. builder_system co-owns this prefix for token adoption.
             "app/web/",
             "api/",
             # FastAPI dependency providers (get_agent_repository / get_db)

@@ -76,12 +76,11 @@ def test_source_states_and_inspect_links(managed_sources, monkeypatch) -> None: 
         assert all("payload" not in provider for provider in first["composition"]["providers"].values())
         destinations = {item["label"]: item for item in first["inspect"]}
         assert parse_qs(urlsplit(destinations["BuilderOps control plane"]["href"]).query) == {"repository": ["example/fixture"]}
-        assert destinations["Cockpit"]["href"] == "https://diagnostics.example.test/cockpit"
-        assert destinations["Cockpit"]["context"] == "unsupported"
+        assert destinations["Legacy status"]["href"] == "https://diagnostics.example.test/api/status"
+        assert destinations["Legacy status"]["context"] == "unsupported"
+        # The Product process no longer serves Builder pages, so nothing links to them.
+        assert not {"Cockpit", "Signboard board", "Signboard recovery", "Legacy BuilderOps records"} & set(destinations)
         assert destinations["CKM Development Overview"]["destination_state"] == "unread"
-        assert destinations["Signboard board"]["href"].endswith("/api/signboard/board")
-        assert destinations["Signboard recovery"]["role"] == "operational recovery"
-        assert "POST" in " ".join(destinations["Signboard recovery"]["limitations"])
         assert "fixture-secret-never-export" not in json.dumps(first)
         assert "source credential" in " ".join(destinations["BuilderOps control plane"]["limitations"])
         # A changed candidate document withdraws only that document, never the source providers.
@@ -97,7 +96,7 @@ def test_source_states_and_inspect_links(managed_sources, monkeypatch) -> None: 
     source.environment.pop("DEVUI_CKM_OVERVIEW_URL")
     with source.client() as client:
         withdrawn = {d["label"]: d for d in client.get(API).json()["inspect"]}
-        assert withdrawn["Cockpit"]["href"] is None
+        assert withdrawn["Legacy status"]["href"] is None
         assert withdrawn["CKM Development Overview"]["destination_state"] == "unavailable"
     # The route preserves the composition reader's independently declared stale plane.
     prepare_control_sources(source)

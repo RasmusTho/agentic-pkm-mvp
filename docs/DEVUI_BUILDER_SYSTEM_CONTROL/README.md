@@ -79,9 +79,8 @@ supplied. Empty projection arrays never mean measured-empty sources or healthy g
 
 Inspect uses explicit optional navigation addresses, without probing or forwarding credentials:
 
-- `DEVUI_DIAGNOSTIC_ORIGIN` addresses the existing legacy Product-hosted Cockpit, Signboard GET
-  board, operational Signboard recovery, legacy BuilderOps records and Product status diagnostics.
-  It is a credential-free HTTPS origin or loopback HTTP origin, with no path/query/fragment.
+- `DEVUI_DIAGNOSTIC_ORIGIN` addresses the Product status diagnostic. The Product-hosted Cockpit,
+  Signboard and BuilderOps record routes were removed in #7097, so Inspect no longer links to them. It is a credential-free HTTPS origin or loopback HTTP origin, with no path/query/fragment.
 - `DEVUI_CKM_OVERVIEW_URL` optionally addresses an already hosted generated CKM view; CKM has no
   built-in HTTP UI route and its managed provider remains unavailable. The URL cannot contain
   credentials, query/fragment or traversal.
@@ -89,12 +88,10 @@ Inspect uses explicit optional navigation addresses, without probing or forwardi
   destination authentication remains separate. No browser token is supplied and reachability is
   not asserted. `/version` and `/healthz` are local candidate/liveness diagnostics only.
 
-Absent addresses remain visibly unavailable, including unavailable Cockpit/CKM Inspect links.
+Absent addresses remain visibly unavailable, including unavailable status/CKM Inspect links.
 Declared external addresses remain unread until visited under their own admission. Destinations
 without repository/subject query contracts are explicitly marked context-unsupported; they open a
-separate tab and the DevUI return context stays in the original tab. Signboard's recovery link is
-marked operational because opening it triggers a refresh POST and its controls can write. The
-read-only Signboard board GET is separate. DevUI itself makes only same-origin browser reads and
+separate tab and the DevUI return context stays in the original tab. DevUI itself makes only same-origin browser reads and
 existing source GETs; its page has no command, storage or effect authority.
 
 Image packaging applies the exact content/interaction transformation to the managed Overview/Focus

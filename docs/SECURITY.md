@@ -112,6 +112,9 @@ Each admitted call is a new server-side request built from the configured API or
 exact path/query; inbound `Host`, API key, authorization, forwarding, client-IP, and proxy headers
 are never copied upstream.
 
+Since #7097 FastAPI registers no `/api/devui` route, so an admitted gateway call has no upstream.
+Before that, the route applied this admission, which any reintroduced route must keep:
+
 FastAPI rejects forwarded identity before resolving a subject. It then admits either the existing
 direct-loopback + local-Host path or the exact server-derived result
 `resolve_auth_subject(request, None) == SUBJECT_TRUSTED_COMPANION_PROXY`. API-key subjects,

@@ -130,11 +130,6 @@ except ImportError:
     meeting_capture_router = None
 
 try:
-    from app.api.routes.builderops import router as builderops_router
-except ImportError:
-    builderops_router = None
-
-try:
     from app.api.routes.context_bundles import router as context_bundles_router
 except ImportError:
     context_bundles_router = None
@@ -185,21 +180,6 @@ try:
     from app.api.routes.version import router as version_router
 except ImportError:
     version_router = None
-
-try:
-    from app.api.routes.signboard import router as signboard_router
-except ImportError:
-    signboard_router = None
-
-try:
-    from app.api.routes.cockpit import router as cockpit_router
-except ImportError:
-    cockpit_router = None
-
-try:
-    from app.api.routes.devui import router as devui_router
-except ImportError:
-    devui_router = None
 
 static_dir = Path(__file__).resolve().parent.parent / "web" / "static"
 logger = logging.getLogger(__name__)
@@ -446,8 +426,6 @@ def _create_app() -> FastAPI:
         application.include_router(active_context_selection_router, prefix="/api")
     if vault_dimensions_router is not None:
         application.include_router(vault_dimensions_router, prefix="/api")
-    if builderops_router is not None:
-        application.include_router(builderops_router, prefix="/api")
     if context_bundles_router is not None:
         application.include_router(context_bundles_router, prefix="/api")
     if resurfacing_router is not None:
@@ -468,12 +446,6 @@ def _create_app() -> FastAPI:
         application.include_router(heimdal_meeting_router)
     if version_router is not None:
         application.include_router(version_router)
-    if signboard_router is not None:
-        application.include_router(signboard_router, prefix="/api")
-    if cockpit_router is not None:
-        application.include_router(cockpit_router, prefix="/api")
-    if devui_router is not None:
-        application.include_router(devui_router, prefix="/api")
     return application
 
 
@@ -490,15 +462,3 @@ async def index() -> HTMLResponse:
     """Interim dashboard for status visibility and manual ASK checks."""
     index_path = static_dir / "index.html"
     return HTMLResponse(index_path.read_text(encoding="utf-8"))
-
-
-@app.get("/signboard", response_class=HTMLResponse)
-async def signboard_page() -> HTMLResponse:
-    """Local visual view over the dispatcher Signboard projection."""
-    return HTMLResponse((static_dir / "signboard.html").read_text(encoding="utf-8"))
-
-
-@app.get("/cockpit", response_class=HTMLResponse)
-async def cockpit_page() -> HTMLResponse:
-    """BuilderOps cockpit registry: read-time join over builder authorities."""
-    return HTMLResponse((static_dir / "cockpit.html").read_text(encoding="utf-8"))

@@ -761,7 +761,7 @@ effort improved before adopting further changes.
 - E2E tests under `tests/e2e/` run after merge and in the nightly suite, not on ordinary PRs. Opt-in classes (live LLM, browser, human UAT, eval) remain in their dedicated post-merge or nightly lanes.
 - The #4841 production devUI transport is a security-boundary change. Its focused contract set is
   `tests/ops/test_prod_devui_gateway_config.py`,
-  `tests/companion_ui/test_devui_gateway_admission.py`, and `tests/api/test_devui_api.py`, plus
+  `tests/companion_ui/test_devui_gateway_admission.py`, and `tests/builderops/test_devui_runtime.py`, plus
   every production-producer target when a producer changes (`deploy`, `prod-up`, `prod-start-full`,
   and `prod-ui`). Merge evidence requires exact-head CI; stale checks from a prior branch head do
   not satisfy this transport contract.

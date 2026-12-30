@@ -14,8 +14,9 @@
   they are; value changes go through `design-system/yggdrasil/` and `build.py`.
 - **Global CSS.** The app lists `ui_kits/builderops-cockpit/existing-surfaces/signboard.css` as a
   global stylesheet. Before 2026-09-23 that copy defined its own palette, so the live token index
-  resolved `--accent` to Signboard green `#a8d5a2`. It is now synced from
-  `app/web/static/signboard.css`, which defines no custom properties. If the app ever injects
+  resolved `--accent` to Signboard green `#a8d5a2`. It was then synced from
+  `app/web/static/signboard.css`, which defined no custom properties and was removed from the
+  repository in #7097; the project copy no longer has a source here. If the app ever injects
   global CSS into designs, that file's element rules (`body`, `h1`, `input`) would leak; removing it
   from the project is an owner call.
 - **Previews render against the real sheet.** Verify new cards with Playwright at their `@dsCard`

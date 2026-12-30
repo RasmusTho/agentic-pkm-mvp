@@ -14,9 +14,8 @@ Usage::
         --source-ref github_issue:#1234 --json
     python3 -m app.builderops builderops append-receipt ...
 
-The ``builderops`` subcommand name is kept so that the invocation mirrors
-``python3 -m app.cli builderops ...`` and automation scripts need no
-special-case handling for each entry point.
+The ``builderops`` subcommand name is kept so that existing automation
+invocations stay valid.
 
 The Capability Knowledge Model (CKM) command group is additionally mounted
 at the standalone root as ``python3 -m app.builderops ckm ...`` (not only
