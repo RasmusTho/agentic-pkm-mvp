@@ -18,13 +18,13 @@ import errno
 import importlib.util
 import subprocess
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from pathlib import Path, PurePosixPath
 import re
 import socket
 import stat
 import sys
-from typing import Any, NoReturn, cast
+from typing import Any, Callable, NoReturn, cast
 from uuid import UUID
 
 _LEGACY_PROFILE_SCHEMA = "agentic-pkm.bws-loaded-source-profile.v2"
@@ -63,12 +63,6 @@ _DEPLOY_TOOLING_MODES = {
     "scripts/lib/deploy_channel_compose.sh": 0o644,
     "scripts/lib/instance_state_deployment.sh": 0o644,
 }
-# #7045: only this exact Git base-file transition (5a4c647bb -> a28247820)
-# changes the rendered worker command. Other revisions must preserve the census.
-_OUTBOX_COMPOSE_TRANSITION = (
-    "346b48a71809b4aca8d695d3cec7b243523e00bca89d666b6645ed374576131d",
-    "582ca48c4b0f310b067ff3db3dcbb602f3b7dc400c65b473b21ed26c45279c79",
-)
 _CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
                           "docker-compose.test.yml", "docker-compose.prod.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
@@ -297,6 +291,7 @@ _PREBACKUP_REFUSAL_GATES = frozenset({
     "old_kernel_empty_control_root_control",
     "old_kernel_empty_control_launcher",
     "old_kernel_empty_control_cleanup_contract",
+    "planned_writer_snapshot",
     "qualified_writer_snapshot",
     "generation_qualification",
 }) | _ROOT_CONTROL_REFINEMENT_GATES | _UNIT_PROPERTY_REFINEMENT_GATES
@@ -315,6 +310,20 @@ _PREPARE_REFUSAL_REASONS = frozenset({
     "file_alias_refused", "file_drift", "file_missing", "file_refused", "filesystem_refused",
     "installation_descriptor_refused", "manifest_refused", "path_refused", "root_alias_refused",
     "root_refused", "short_write", "temporary_drift", "unclassified",
+})
+
+
+# The checks after a new supervisor is running. An `unknown` receipt names the one
+# that failed as `final_check`. Census drift also lists the differing field names.
+_FINAL_CHECKS = frozenset({
+    "final_profile_unreadable", "final_profile_mismatch", "final_census_unreadable",
+    "final_census_drift", "new_kernel_changed",
+})
+_FINAL_CENSUS_FIELDS = frozenset({
+    "terminal_revision", "terminal_image_digest", "terminal_operation_id", "terminal_stage",
+    "installed_fingerprint", "execution_context_sha256", "compose_files", "running_writers",
+    "existing_writers", "census_fingerprint", "retained_state_fingerprint", "container_root",
+    "vault_overlay", "planned_installation",
 })
 _LOCAL_SOURCE_REFERENCE = re.compile(
     rb"(?<![A-Za-z0-9_])c?(?:app|scripts|llm_contract|mimer_runtime|companion_ui)"
@@ -363,7 +372,7 @@ class _WriterSnapshot:
     retained_state_fingerprint: str
     container_root: str
     vault_overlay: str
-    projected_outbox_census: str = ""
+    planned_installation: tuple[str, ...] = ()
 
 
 def _refuse() -> NoReturn:
@@ -2133,28 +2142,36 @@ def _require_writer_snapshot(value: object, request: dict[str, str]) -> _WriterS
 
 def _installed_writer_snapshot(
     baseline: _WriterSnapshot, changes: tuple[Any, ...], payloads: dict[tuple[str, str], bytes],
+    predict: Callable[[dict[str, bytes]], _WriterSnapshot],
 ) -> _WriterSnapshot:
     """Derive the exact success target before backup. All other checks use the original baseline."""
     expected = dict(baseline.compose_files)
+    planned: dict[str, bytes] = {}
     for change in changes:
         if change.path not in expected:
             continue
+        payload = payloads[(change.root, change.path)]
         if (change.root != "application" or change.before_sha256 != expected[change.path]
-                or change.after_sha256 != _sha(payloads[(change.root, change.path)])):
+                or change.after_sha256 != _sha(payload)):
             _refuse()
         expected[change.path] = change.after_sha256
-    target = replace(baseline, compose_files=tuple(expected.items()))
-    if (dict(baseline.compose_files)["docker-compose.yaml"],
-            expected["docker-compose.yaml"]) == _OUTBOX_COMPOSE_TRANSITION:
-        if not re.fullmatch(r"[0-9a-f]{64}", baseline.projected_outbox_census):
-            _refuse()
-        # The new command cannot itself produce an old-to-new projection.
-        target = replace(target, census_fingerprint=baseline.projected_outbox_census,
-                         projected_outbox_census="")
-    return target
+        planned[change.path] = payload
+    if not planned:
+        return baseline
+    # The prediction must come from the unchanged pre-install state.
+    observed = predict(planned)
+    if (replace(observed, planned_installation=()) != baseline
+            or len(observed.planned_installation) != 2
+            or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in observed.planned_installation)):
+        _refuse()
+    context, census = observed.planned_installation
+    return replace(baseline, compose_files=tuple(expected.items()),
+                   execution_context_sha256=context, census_fingerprint=census)
 
 
-def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSnapshot:
+def _current_writer_snapshot(
+    effects: Any, request: dict[str, str], planned_compose: dict[str, bytes] | None = None,
+) -> _WriterSnapshot:
     """Capture the existing terminal deployment and writer census as before-state evidence."""
     from app.ops.native_source_admission import require_terminal_deployment
 
@@ -2210,6 +2227,7 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
                 _refuse_prebackup_gate("authority_cutover")
         snapshot = effects.source_identity_runtime_snapshot(
             selected, require_running_capture=False, current_state=True, source_installation=True,
+            **({"planned_compose": planned_compose} if planned_compose is not None else {}),
         )
         if not effects.quiescent():
             _refuse()
@@ -2222,7 +2240,7 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
             installed_fingerprint=snapshot.installed_fingerprint,
             execution_context_sha256=snapshot.installation_context_sha256,
             compose_files=snapshot.installation_compose,
-            projected_outbox_census=snapshot.projected_outbox_census,
+            planned_installation=snapshot.planned_installation,
             running_writers=snapshot.running_writers,
             existing_writers=snapshot.existing_writers,
             census_fingerprint=snapshot.census_fingerprint,
@@ -2446,6 +2464,7 @@ def _receipt(
     new_generation: str | None, backup_manifest: str | None,
     prebackup_gate: str | None = None,
     prepare_refusal: str | None = None,
+    final_check: str | None = None, final_census_drift: tuple[str, ...] = (),
 ) -> dict[str, object]:
     if status == "refused_before_backup":
         if type(prebackup_gate) is not str or prebackup_gate not in _PREBACKUP_REFUSAL_GATES:
@@ -2455,6 +2474,11 @@ def _receipt(
     if prepare_refusal is not None and (
             status != "refused_before_stop" or type(prepare_refusal) is not str
             or prepare_refusal not in _PREPARE_REFUSAL_REASONS):
+        _refuse()
+    if final_check is not None and (status != "unknown" or final_check not in _FINAL_CHECKS):
+        _refuse()
+    if (bool(final_census_drift) != (final_check == "final_census_drift")
+            or not set(final_census_drift) <= _FINAL_CENSUS_FIELDS):
         _refuse()
     receipt: dict[str, object] = {
         "schema": "agentic-pkm.bws-source-installation-receipt.v1",
@@ -2471,7 +2495,24 @@ def _receipt(
         receipt["prebackup_gate"] = prebackup_gate
     if prepare_refusal is not None:
         receipt["prepare_refusal"] = prepare_refusal
+    if final_check is not None:
+        receipt["final_check"] = final_check
+    if final_census_drift:
+        receipt["final_census_drift"] = sorted(final_census_drift)
     return receipt
+
+
+def _record_final_check(receipt: dict[str, object]) -> None:
+    """Name a failed final check in the journal. Advisory, with bounded names only."""
+    from app.ops.postgres_deploy_linux import _emit_native_diagnostic
+
+    drift = receipt.get("final_census_drift", [])
+    fields = ",".join(cast(list[str], drift)) or "none"
+    _emit_native_diagnostic((
+        "PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        f"MESSAGE=source installation final check failed: channel={receipt['channel']} "
+        f"operation={receipt['operation_id']} check={receipt['final_check']} fields={fields}\n"
+    ).encode("ascii"))
 
 
 def _retire_channel_owner(effects: Any, owner: dict[str, str]) -> None:
@@ -2769,6 +2810,11 @@ class _NativePorts:
     def preflight(self, effects: Any, request: dict[str, str]) -> _WriterSnapshot:
         return _current_writer_snapshot(effects, request)
 
+    def planned_preflight(
+        self, effects: Any, request: dict[str, str], planned_compose: dict[str, bytes],
+    ) -> _WriterSnapshot:
+        return _current_writer_snapshot(effects, request, planned_compose)
+
     def cleanup_callers(self, channel: str) -> None:
         from app.ops.bws_installation_lifecycle import require_no_cleanup_callers
         require_no_cleanup_callers(channel, caller_pid=os.getpid())
@@ -2946,6 +2992,8 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
     old_qualification_stage = "initial"
     prebackup_gate = "channel_lock_entry"
     prepare_refusal: str | None = None
+    final_check: str | None = None
+    final_census_drift: tuple[str, ...] = ()
 
     with ports.admission(channel, request) as admission:
         prepare_source_image = getattr(ports, "prepare_source_image", None)
@@ -2961,6 +3009,8 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
             if channel == "prod":
                 receipt = published
             terminal_receipt_published = True
+            if receipt is not None and "final_check" in receipt:
+                _record_final_check(receipt)
 
         def recover_failure(*, publish: bool, failure: BaseException | None = None) -> bool:
             nonlocal phase, receipt, terminal_safe, handle, recovery_attempted
@@ -3107,7 +3157,9 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     phase = "unknown"
                 status = "compensated_stopped" if phase == "compensated_stopped" else "unknown"
                 receipt = _receipt(request, status=status, old_generation=old_generation,
-                                   new_generation=proposed_generation, backup_manifest=backup_manifest)
+                                   new_generation=proposed_generation, backup_manifest=backup_manifest,
+                                   final_check=final_check if status == "unknown" else None,
+                                   final_census_drift=final_census_drift if status == "unknown" else ())
             if receipt is None:
                 return False
             if publish and not terminal_receipt_published:
@@ -3142,7 +3194,13 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     changes, payloads, manifest_proof = ports.source_manifest(
                         old_state, config, request, roots, backup_root,
                     )
-                    installed_snapshot = _installed_writer_snapshot(baseline, changes, payloads)
+                    prebackup_gate = "planned_writer_snapshot"
+                    installed_snapshot = _installed_writer_snapshot(
+                        baseline, changes, payloads,
+                        lambda planned: _require_writer_snapshot(
+                            ports.planned_preflight(effects, request, planned), request,
+                        ),
+                    )
                     roots = {name: root for name, root in roots.items()
                              if name in manifest_proof["changed_roots"]}
                     prebackup_gate = "descriptor_capacity"
@@ -3317,6 +3375,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                 raise
                     if phase == "new_kernel_closed":
                         expected_profile = candidate_profile
+                        final_check = "final_profile_unreadable"
                         try:
                             final_profile = ports.profile(channel, request)
                         except Exception:
@@ -3326,6 +3385,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                 pass
                             phase = "unknown"
                             raise
+                        final_check = "final_profile_mismatch"
                         if not _profile_matches(final_profile, expected_profile):
                             try:
                                 service.stop_new()
@@ -3337,10 +3397,17 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         # census after both the public-file handle and the
                         # qualified runtime context have closed. Any drift
                         # stops the exact generation and preserves the owner.
+                        final_check = "final_census_unreadable"
                         final_snapshot = _require_writer_snapshot(
                             ports.preflight(effects, request), request,
                         )
+                        final_check = None
                         if final_snapshot != installed_snapshot:
+                            final_check = "final_census_drift"
+                            final_census_drift = tuple(
+                                field.name for field in dataclass_fields(_WriterSnapshot)
+                                if getattr(final_snapshot, field.name) != getattr(installed_snapshot, field.name)
+                            )
                             try:
                                 service.stop_new()
                             except Exception:
@@ -3362,6 +3429,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         try:
                             service.require_same_new_kernel()
                         except Exception:
+                            final_check = "new_kernel_changed"
                             service.stop_new()
                             phase = "unknown"
                             raise
