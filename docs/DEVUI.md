@@ -354,8 +354,9 @@ outcome language, remain visibly separate from links and read-only analysis, and
 A proposal answers: goal, affected capability or bounded work, evidence, included and excluded
 scope, dependencies, risk/cost/uncertainty, delivery meaning, and consequences of waiting.
 
-The workflow supplies the exact proposal and preview. The retired DDO-06 design (#4169)
-is historical. devUI must not introduce a parallel intention type.
+The selected workflow owns the proposal and preview. The DDO-06 integration proposed in
+#4169 was not delivered and the plan was retired with #4163. devUI must not introduce a
+parallel intention type.
 
 Approval binds the exact request, preview, current source freshness, and acceptance profile. If any
 of these change, a new preview and approval are required. A devUI button is never authority itself:
