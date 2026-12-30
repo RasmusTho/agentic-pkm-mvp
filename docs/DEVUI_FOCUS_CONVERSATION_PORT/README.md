@@ -323,7 +323,7 @@ in the existing authenticated BuilderOps service and sanctioned inquiry destinat
 implementation binds the current authenticated principal to the exact proposal and provides
 destination reservation/readback. **Start** remains unavailable without current source/permission
 and matching live destination protocol support. The inquiry record endpoint is not a launcher.
-#4169 retains the DDO-specific bridge; full DDO completion is not an inquiry prerequisite.
+The DDO bridge proposal (#4169) was retired independently of the inquiry workflow.
 
 The current manual launch contract alone supplies neither a service-callable workflow nor durable
 operation-key propagation/readback. FCP-04 implements the bounded
@@ -429,7 +429,7 @@ policy. A deviation is evidence for an existing repair route, not a new workflow
 | Governed Yggdrasil visual handoff | Resolves layout, accessibility, unresolved-question treatment, external-port affordance, and command salience | FCP-02 normalizes a governed static handoff over the delivered FCP-01/FCP-03/FCP-04 fixtures. Live activation, visual implementation and parent/owner acceptance remain separate. |
 | Local audience/auth policy | Current CKM/devUI read seam is single-operator local | Keep first slice local; route any audience expansion through the existing access-policy path. |
 | Builder System source registry/coverage composition | Required for a truthful control lens | Separate BSC specification issue after this boundary lands. Reuse DOCS_INDEX, skill contracts, process map, BuilderOps records, and live evidence. |
-| General devUI delivery command chain | Required for later GitHub/repository delivery commands | Remains governed and blocked through #3603, #4168–#4170, #3793, and related acceptance; not a dependency of Start Model Inquiry. |
+| General devUI delivery command chain | Required for later GitHub/repository delivery commands | Requires authenticated admission, durable control and live acceptance for the selected workflow. Start Model Inquiry has separate gates. |
 
 ## Authority questions
 

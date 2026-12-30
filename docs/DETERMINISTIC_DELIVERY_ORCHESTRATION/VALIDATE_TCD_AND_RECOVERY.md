@@ -14,6 +14,8 @@ capability_rationale: "Cross-system acceptance, fault injection, and quality/TCD
 
 # Validate TCD and Recovery
 
+> Closed as not planned with [the parent plan](README.md) (#4163). The original task and verification steps below are historical.
+
 ## Purpose
 
 Accept the capability on measured delivery outcomes rather than architecture claims.

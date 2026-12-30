@@ -206,7 +206,7 @@ headless-registered ones.
   mutation from CKM, adapters, or design output.
 - Replacing native Codex, Claude Design/Claude Code, or Fable authentication/session mechanisms.
 - General-purpose model inquiry behavior owned by #3288.
-- Deterministic delivery orchestration owned by #4163/#4169.
+- Delivery execution, including the retired deterministic delivery proposal (#4163).
 
 ## Relationship to GitHub
 

@@ -14,6 +14,8 @@ capability_rationale: "Pure compiler with clear inputs and property tests, but n
 
 # Compile Immutable Delivery Plans
 
+> Retired after delivery with [the parent plan](README.md) (#4163). The original task and verification steps below are historical.
+
 ## Purpose
 
 Move scope resolution, readiness, dependency, overlap, and policy decisions out of coordinator

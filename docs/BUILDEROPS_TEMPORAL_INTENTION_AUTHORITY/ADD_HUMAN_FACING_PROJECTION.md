@@ -14,6 +14,8 @@ capability_rationale: "A human-facing BuilderOps/Product boundary needs explicit
 
 # Add A Human-Facing Temporal-Intention Projection
 
+> Closed as not planned with [the parent plan](README.md) (#4375). The original task and verification steps below are historical.
+
 ## Purpose
 
 Create a bounded cockpit or other human-facing view only after an accepted Product/HIX decision

@@ -23,8 +23,8 @@ like F9 throughout this directory resolve to
 blast radius × silence of failure`).
 
 Classification: **Builder System** surface (SBS: builder boundary; no Product/Runtime write). The
-join contract is upstream input to #4169's `DeliveryRunView` — extend/depend, never duplicate;
-#4169 owns initiation/approval, this capability owns only reading and freshness.
+cockpit owns reading and freshness. The retired #4169 proposal grants no authority to
+initiate or approve delivery.
 
 Design provenance: the 2026-07-30 `builderops-cockpit` design exploration (Yggdrasil Design System
 `f2b13410-af14-4875-8029-445352123f57`), archived with its verified token receipt in
@@ -52,8 +52,7 @@ CKM and dispatcher/Signboard evidence, while provider names and raw routes remai
 provenance or repair detail.
 
 The planned authenticated delivery controls are not added to this static/read-time join. They appear
-inside the owner-perceived devUI flow through a separately authenticated action boundary owned by
-DDO-06. One experience therefore does not make this registry a control plane.
+inside the owner-perceived devUI flow through the authenticated boundary of the selected workflow. One experience therefore does not make this registry a control plane.
 
 ## What the delivered increment renders (#4438)
 
@@ -199,10 +198,9 @@ issue, which is where progress is checked off):
 
 Session launcher (owner-deferred) · authoring/voice/canvas surfaces · approval flows · source
 rendering in-cockpit (diffs, file contents) · cockpit-autonomous decisions · any cockpit-owned
-persistence (ADR-0065; no attention-state writer until BCP-06/#3793) · CKM as spine · anything
-owned by #4168 (fenced outbox reconciliation), #4169 (delivery initiation/receipt projection), or
-#4131 (CKM design-agent hub) · a cockpit-owned task register or workflow engine (#4163's reducer
-and the dispatcher own it) · Signboard tokenization (DS-3 rejected) · `contract`/`agent` action
+persistence (ADR-0065; no attention-state writer until BCP-06/#3793) · CKM as spine · outbox
+reconciliation or delivery initiation · #4131 (CKM design-agent hub) · a cockpit-owned task register
+or workflow engine · Signboard tokenization (DS-3 rejected) · `contract`/`agent` action
 buttons and hold-to-confirm (EXT-5/EXT-6 deferred with the future action slices) · search fields,
 command palettes, typed identifiers of any kind (dyslexia rule: selection is visual) ·
 owner-acceptance receipt contract (INV-DG-7 — owner-gated, the one item this spec cannot close).

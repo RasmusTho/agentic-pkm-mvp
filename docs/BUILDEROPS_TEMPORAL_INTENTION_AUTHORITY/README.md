@@ -1,13 +1,19 @@
-State: Active target-state specification. Parent #4375 owns live validation state; TIA-01 #4376 is blocked on BCP-06 #3793, TIA-02 #4377 needs an owner decision, and #4378–#4381 remain dependency-blocked.
-Doc role: Builder System capability specification
-Authority: Owns the bounded target, decomposition, cross-task invariants, dependency order, verification path, and acceptance path. GitHub Issues own executable lifecycle state after filing.
+State: Retired on 2026-12-30. Parent #4375 closed as not planned.
+Doc role: Historical Builder System specification
+Authority: Design history only. The status here applies to the parent and task documents in this directory.
 Owner: Builder System governance
-Temporal class: operational
-Review cadence: event-driven
-Source of truth: this directory for the capability contract; live GitHub, BuilderOps PostgreSQL receipts, PRs, CI, and merge evidence for delivery truth
-Last reviewed: 2026-07-29
+Temporal class: historical
+Review cadence: on reconsideration
+Source of truth: GitHub for delivery history and the current repository for retained code
+Last reviewed: 2026-12-30
 
 # BuilderOps Temporal Intention Authority
+
+The owner closed #4375 and its remaining tasks as not planned. The privacy and erasure work
+in #4377 ended at preflight. No implementation or outstanding decision
+is implied. [ADR-0065](../adr/ADR-0065-builderops-temporal-intention-authority.md) still
+sets the data boundaries if this capability is reconsidered. The design, gates and task
+order below record the original proposal.
 
 ## Capability boundary
 
@@ -95,28 +101,20 @@ artifacts, fingerprints, linkable deterministic derivatives, HMAC material, and 
 
 ## Implementation tasks and dependency order
 
-1. [TIA-01 — Admit opaque lifecycle evidence](ADMIT_OPAQUE_LIFECYCLE_EVIDENCE.md)
-   ([#4376](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4376)) — blocked on BCP-06 #3793;
-   first implementation slice.
-2. [TIA-02 — Decide privacy, retention, and erasure authority](DECIDE_PRIVACY_RETENTION_AND_ERASURE.md)
-   ([#4377](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4377)) — owner-decision lane; may be
-   prepared now but cannot authorize implementation without an accepted decision.
-3. [TIA-03 — Extend to content-bearing evidence](EXTEND_CONTENT_BEARING_EVIDENCE.md)
-   ([#4378](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4378)) — blocked on TIA-01 and the
-   accepted TIA-02 decision.
-4. [TIA-04 — Add collectors, cross-host behavior, and migration](ADD_COLLECTION_SYNC_AND_MIGRATION.md)
-   ([#4379](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4379)) — blocked on TIA-01, the
-   accepted TIA-02 decision where data is involved, and a separate accepted
-   source/topology/migration decision.
-5. [TIA-05 — Add a human-facing projection](ADD_HUMAN_FACING_PROJECTION.md)
-   ([#4380](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4380)) — blocked on TIA-01 and a
-   separate accepted Product/HIX surface-and-authority decision.
-6. [TIA-06 — Enforce retention and physical erasure](ENFORCE_RETENTION_AND_PHYSICAL_ERASURE.md)
-   ([#4381](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4381)) — blocked on TIA-01 and the
-   accepted TIA-02 decision.
+The original dependency order is preserved for reference. Only the preflight ran.
 
-The order is dependency order, not a promise that deferred tasks are authorized. TIA-03 through
-TIA-06 remain blocked until every named decision gate is accepted.
+1. [TIA-01 — Admit opaque lifecycle evidence](ADMIT_OPAQUE_LIFECYCLE_EVIDENCE.md)
+   ([#4376](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4376)) — closed as not planned.
+2. [TIA-02 — Decide privacy, retention, and erasure authority](DECIDE_PRIVACY_RETENTION_AND_ERASURE.md)
+   ([#4377](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4377)) — preflight complete, privacy policy undecided.
+3. [TIA-03 — Extend to content-bearing evidence](EXTEND_CONTENT_BEARING_EVIDENCE.md)
+   ([#4378](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4378)) — closed as not planned.
+4. [TIA-04 — Add collectors, cross-host behavior, and migration](ADD_COLLECTION_SYNC_AND_MIGRATION.md)
+   ([#4379](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4379)) — closed as not planned.
+5. [TIA-05 — Add a human-facing projection](ADD_HUMAN_FACING_PROJECTION.md)
+   ([#4380](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4380)) — closed as not planned.
+6. [TIA-06 — Enforce retention and physical erasure](ENFORCE_RETENTION_AND_PHYSICAL_ERASURE.md)
+   ([#4381](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4381)) — closed as not planned.
 
 ## Capability acceptance
 

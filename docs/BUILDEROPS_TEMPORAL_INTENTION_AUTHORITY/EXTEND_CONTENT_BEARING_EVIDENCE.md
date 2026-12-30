@@ -14,6 +14,8 @@ capability_rationale: "Any content, identifier, derivative, or key-material expa
 
 # Extend Temporal-Intention Evidence Beyond The Opaque Record
 
+> Closed as not planned with [the parent plan](README.md) (#4375). The original task and verification steps below are historical.
+
 ## Purpose
 
 Implement a narrowly authorized content or identity extension only after TIA-02 records an accepted

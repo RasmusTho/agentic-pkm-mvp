@@ -1,6 +1,6 @@
-State: Active blocked validation hub #4163. DDO-01 through DDO-04 are delivered; DDO-05 through DDO-07 and the deferred autonomous CI retry #4466 remain blocked. The 2026-08-05 architecture reconciliation makes scheduled bug delivery a strict-serial DDO profile rather than a separate state machine.
-Doc role: Parent validation-hub contract
-Authority: The capability README owns stable decomposition. The live GitHub parent owns backlog and validation state after filing.
+State: Retired. Parent #4163 closed as not planned on 2026-12-30.
+Doc role: Historical parent issue
+Authority: See the [retirement note](README.md) for the outcome. The original scope and dependencies follow.
 
 # Parent feature issue — deterministic delivery orchestration
 

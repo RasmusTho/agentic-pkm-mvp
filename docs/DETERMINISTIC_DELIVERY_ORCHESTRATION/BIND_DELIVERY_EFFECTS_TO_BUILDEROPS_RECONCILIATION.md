@@ -14,6 +14,8 @@ capability_rationale: "Data, concurrency, crash recovery, fencing, and external-
 
 # Bind Delivery Effects to BuilderOps Reconciliation
 
+> Closed as not planned with [the parent plan](README.md) (#4163). The original task and verification steps below are historical.
+
 ## Purpose
 
 Make effectful delivery restart-safe without constructing a second orchestration database or
