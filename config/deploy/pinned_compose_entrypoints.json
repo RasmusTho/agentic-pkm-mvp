@@ -2,7 +2,7 @@
   "schema": "pinned-compose-entrypoints.v1",
   "roots": [
     {
-      "revision": "24ae5d7f746c7050a21fc457dcb4155b1be45d32",
+      "revision": "7e029a5eb862ade59cddf43aeb6c639599b6479d",
       "used_by": [
         "dev",
         "test"
