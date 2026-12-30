@@ -3206,25 +3206,55 @@ def _patch_docker_inventory(monkeypatch, inspected: list[dict]) -> None:
     monkeypatch.setattr(writer_inventory, "_docker_copy_file", lambda *_: _SHARED_ALIAS_STORE)
 
 
+@pytest.mark.parametrize("mount_type", ["volume", "bind"])
+@pytest.mark.parametrize("reverse", [False, True])
 def test_legacy_owner_producer_accepts_shared_store_alias_mounted_by_another_writer(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, reverse, mount_type
 ) -> None:
     vault = tmp_path / "vault"
     vault.mkdir()
     identity = {"Type": "bind", "Source": str(vault), "Destination": str(vault)}
     alias = {"Type": "bind", "Source": str(vault), "Destination": "/app/vault"}
-    # PROD (#6964): api mounts the legacy alias, watcher only the host path, and
-    # both read the same app-local store on the shared runtime tmp volume.
-    _patch_docker_inventory(monkeypatch, [
-        _shared_store_writer("a" * 64, "api", [identity, alias]),
-        _shared_store_writer("b" * 64, "watcher", [identity]),
-    ])
+    # PROD (#6964): only api mounts the alias, but both read the same runtime volume.
+    store = {"Type": mount_type, "Source": "/vol/runtime", "Destination": "/app/tmp"}
+    writers = [
+        _shared_store_writer("a" * 64, "api", [identity, alias, store]),
+        _shared_store_writer("b" * 64, "watcher", [store, identity]),
+    ]
+    _patch_docker_inventory(monkeypatch, writers[::-1] if reverse else writers)
 
     owners, _fingerprints = writer_inventory._docker_legacy_owner_sources()
 
     assert owners == [
         writer_inventory.LegacyOwnerRecord("prod", str(vault.resolve()), source="docker_app_local")
     ]
+
+
+@pytest.mark.parametrize("backing", ["different", "unmounted", "nested", "tmpfs", "different_file"])
+def test_legacy_owner_producer_refuses_alias_from_separate_store(
+    tmp_path, monkeypatch, backing
+) -> None:
+    alias = {"Type": "bind", "Source": str(tmp_path), "Destination": "/app/vault"}
+    store = {"Type": "volume", "Source": "/vol/store-a", "Destination": "/app/tmp"}
+    watcher = _shared_store_writer("b" * 64, "watcher", [store])
+    if backing == "different":
+        watcher["Mounts"] = [dict(store, Source="/vol/store-b")]
+    elif backing == "unmounted":
+        watcher["Mounts"] = []
+    elif backing in ("nested", "tmpfs"):
+        override = {"Type": "tmpfs"} if backing == "tmpfs" else dict(store, Source="/vol/store-b")
+        watcher["Mounts"].append(dict(override, Destination="/app/tmp/agentic-pkm"))
+    else:
+        watcher["Config"]["Env"] = [
+            "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/other/app-local.md"
+        ]
+    _patch_docker_inventory(monkeypatch, [
+        _shared_store_writer("a" * 64, "api", [store, alias]),
+        watcher,
+    ])
+
+    with pytest.raises(writer_inventory.InventoryError, match="legacy app-local owner root has no host mount"):
+        writer_inventory._docker_legacy_owner_sources()
 
 
 def test_legacy_owner_producer_refuses_store_alias_no_writer_mounts(tmp_path, monkeypatch) -> None:

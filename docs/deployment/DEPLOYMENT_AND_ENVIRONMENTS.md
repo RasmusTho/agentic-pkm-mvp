@@ -603,6 +603,12 @@ a private receipt bound to the deployment/quiescence proof. The Docker deploymen
 that bound result and its opaque identity evidence; it does not directly resolve host-only paths or
 re-run `root.is_dir()` inside `instance-state-init`.
 
+A writer missing the legacy `/app/vault` alias can rely on another writer's mapping only
+when both read the same settings path and contents on the same backing mount in the same
+channel. The most specific mount covering the file determines which store the writer reads.
+If Docker cannot establish sharing, each writer must resolve its own roots. Identical settings
+in separate stores do not establish shared ownership.
+
 After finalization, an API, worker, watcher, or Heimdal capture watcher whose selected canonical
 root is visible through a container remount but has a different local inode may admit the already
 registered active binding only by loading that same private receipt, validating its digest, channel,
