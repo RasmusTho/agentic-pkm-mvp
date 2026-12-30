@@ -216,9 +216,11 @@ jobs:
                   suites = list(report.iter("testsuite"))
                   cases = list(report.iter("testcase"))
                   declared = sum(int(suite.attrib["tests"]) for suite in suites)
-                  if not suites or declared != len(cases):
+                  # pytest counts passed subtests in the suite total, without a testcase.
+                  subtests = sum(map(int, re.findall(r"^=.* ([0-9]+) subtests passed", text, re.MULTILINE)))
+                  if not suites or declared - subtests != len(cases):
                       raise ValueError("JUnit result count differs from testcase inventory")
-                  selected += declared
+                  selected += len(cases)
                   result_failed = any(case.find("failure") is not None or case.find("error") is not None for case in cases)
                   empty = (rc == 5 and declared == 0 and not re.search(r"FAILED|ERROR", text)
                            and re.search(r"no tests ran|[0-9]+ deselected", text))

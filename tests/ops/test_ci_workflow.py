@@ -2100,7 +2100,10 @@ if failed:
     print("AssertionError: synthetic regression", flush=True)
 report = next((arg.split("=", 1)[1] for arg in args if arg.startswith("--junitxml=")), None)
 if report:
-    count = len(selected) + (mode == "miscount" and targets[0] == "tests/alpha")
+    subtests = 3 if targets[0] == "tests/scripts" else 0
+    if subtests:
+        print(f"=== 1 passed, {subtests} subtests passed in 0.01s ===", flush=True)
+    count = len(selected) + subtests + (mode == "miscount" and targets[0] == "tests/alpha")
     suite = ET.Element("testsuite", tests=str(count), failures=str(len(selected) if failed else 0),
                        errors="0", skipped="0")
     for name in selected:
