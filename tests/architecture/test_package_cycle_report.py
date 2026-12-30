@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts import package_registry as pr
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -92,6 +94,14 @@ def test_all_app_projection_contract(tmp_path: Path) -> None:
     split_report = pr.cycle_report(split, tmp_path / "split")
     assert split_report["package_graph"]["largest_component_size"] == 2
     assert split_report["all_app_module_graph"]["largest_component_size"] == 0
+
+
+def test_ambient_pythonpath_does_not_replace_requested_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(REPO_ROOT))
+    report = pr.cycle_report(_make_all_app_fixture(tmp_path), tmp_path)
+    assert report["all_app_module_graph"]["node_count"] == 8
 
 
 def test_all_app_projection_comparison_and_compatibility(tmp_path: Path) -> None:
