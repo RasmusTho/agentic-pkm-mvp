@@ -741,14 +741,14 @@ def _is_args_channel(node: ast.AST) -> bool:
             and isinstance(node.value, ast.Name) and node.value.id == "args")
 
 
-def _is_dev_test_channel_guard(node: ast.If) -> bool:
+def _is_cleanup_channel_guard(node: ast.If) -> bool:
     test = node.test
     return (isinstance(test, ast.Compare) and len(test.ops) == 1
             and isinstance(test.ops[0], ast.In) and _is_args_channel(test.left)
             and len(test.comparators) == 1 and isinstance(test.comparators[0], ast.Set)
-            and len(test.comparators[0].elts) == 2
+            and len(test.comparators[0].elts) == 3
             and all(isinstance(item, ast.Constant) for item in test.comparators[0].elts)
-            and [cast(ast.Constant, item).value for item in test.comparators[0].elts] == ["dev", "test"])
+            and [cast(ast.Constant, item).value for item in test.comparators[0].elts] == ["dev", "test", "prod"])
 
 
 def _is_cleanup_skip_guard(node: ast.AST) -> bool:
@@ -782,11 +782,11 @@ def _cleanup_fast_return(raw: bytes) -> str:
         if guard.orelse or len(guard.body) != 1:
             _refuse()
         # The accepted placements are the old immediate guard or the current
-        # DEV/TEST wrapper which imports the reservation helper first. No
+        # all-channel wrapper which imports the reservation helper first. No
         # executable cleanup statement may precede the guard.
         if body[1] is guard:
             pass
-        elif (isinstance(body[1], ast.If) and _is_dev_test_channel_guard(body[1])
+        elif (isinstance(body[1], ast.If) and _is_cleanup_channel_guard(body[1])
               and not body[1].orelse and len(body[1].body) >= 2
               and isinstance(body[1].body[0], ast.ImportFrom)
               and body[1].body[0].module == "app.ops.bws_installation_admission"
@@ -837,7 +837,7 @@ def _require_cleanup_shared_reservation(raw: bytes) -> None:
                 or [(item.name, item.asname) for item in body[0].names]
                 != [("cleanup_must_skip", None)]
                 or not isinstance(body[1], ast.If)
-                or not _is_dev_test_channel_guard(body[1])
+                or not _is_cleanup_channel_guard(body[1])
                 or body[1].orelse
                 or len(body[1].body) != 3
                 or not isinstance(body[1].body[0], ast.ImportFrom)
@@ -870,7 +870,10 @@ def _require_cleanup_shared_reservation(raw: bytes) -> None:
                 or not isinstance(call.args[0], ast.Call)
                 or not isinstance(call.args[0].func, ast.Name)
                 or call.args[0].func.id != "shared_caller_reservation"
-                or len(call.args[0].args) != 1 or call.args[0].keywords
+                or len(call.args[0].args) != 1 or len(call.args[0].keywords) != 1
+                or call.args[0].keywords[0].arg != "cleanup"
+                or not isinstance(call.args[0].keywords[0].value, ast.Constant)
+                or call.args[0].keywords[0].value.value is not True
                 or not isinstance(call.args[0].args[0], ast.Attribute)
                 or not isinstance(call.args[0].args[0].value, ast.Name)
                 or call.args[0].args[0].value.id != "args"

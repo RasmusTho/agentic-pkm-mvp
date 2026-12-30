@@ -207,6 +207,21 @@ def _remove_staged_executable(executable: Path) -> None:
         pass
 
 
+def _matches_snapshot(path: Path, expected: tuple[int, ...]) -> bool:
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o222
+            and bool(info.st_mode & 0o100)
+            and _identity_from_stat(info) == expected
+        )
+    except OSError:
+        return False
+
+
 def _run(args: argparse.Namespace) -> int:
     command = list(args.command)
     if not command or os.name != "posix" or not hasattr(os, "fork"):
@@ -247,6 +262,13 @@ def _run(args: argparse.Namespace) -> int:
 
     source_path = Path(command[0])
     staged_executable = Path(args.staging_path)
+    borrowed = args.snapshot_identity is not None
+
+    def cleanup_owned_snapshot() -> None:
+        if not borrowed:
+            _remove_staged_executable(staged_executable)
+
+    snapshot_identity: tuple[int, ...] = ()
     try:
         stage_metadata = os.stat(source_path.parent)
         if (
@@ -258,22 +280,41 @@ def _run(args: argparse.Namespace) -> int:
             )
         ):
             raise OSError("executable snapshot path is outside the CLI install bin")
-        _clone_or_copy_descriptor(executable_fd, expected, staged_executable)
+        if borrowed:
+            snapshot_identity = tuple(json.loads(args.snapshot_identity))
+            if not _matches_snapshot(staged_executable, snapshot_identity):
+                raise ValueError("preflight snapshot changed")
+        else:
+            _clone_or_copy_descriptor(executable_fd, expected, staged_executable)
     except ValueError:
         os.close(executable_fd)
-        _remove_staged_executable(staged_executable)
+        cleanup_owned_snapshot()
         _write_status(args.status_fd, {"kind": "identity_mismatch"})
         return 0
     except OSError:
         os.close(executable_fd)
-        _remove_staged_executable(staged_executable)
+        cleanup_owned_snapshot()
         _write_status(args.status_fd, {"kind": "unsupported"})
         return 0
     os.close(executable_fd)
 
+    # A probe owns one private snapshot. Its parent pipe closes even on
+    # abrupt client loss. Individual command supervisors never retain it.
+    if args.hold_snapshot:
+        try:
+            snapshot_identity = _identity_from_stat(staged_executable.lstat())
+            if not _matches_snapshot(staged_executable, snapshot_identity):
+                _write_status(args.status_fd, {"kind": "identity_mismatch"})
+                return 0
+            if _write_status(args.status_fd, {"kind": "snapshot", "identity": snapshot_identity}):
+                select.select(_liveness_fds(args), [], [], args.timeout_ms / 1000)
+            return 0
+        finally:
+            cleanup_owned_snapshot()
+
     if args.file_limit:
         if not hasattr(resource, "RLIMIT_FSIZE"):
-            _remove_staged_executable(staged_executable)
+            cleanup_owned_snapshot()
             _write_status(args.status_fd, {"kind": "limit_unavailable"})
             return 0
         try:
@@ -282,7 +323,7 @@ def _run(args: argparse.Namespace) -> int:
                 (args.file_limit, args.file_limit),
             )
         except (OSError, ValueError):
-            _remove_staged_executable(staged_executable)
+            cleanup_owned_snapshot()
             _write_status(args.status_fd, {"kind": "limit_unavailable"})
             return 0
 
@@ -293,7 +334,7 @@ def _run(args: argparse.Namespace) -> int:
     except OSError:
         os.close(start_read_fd)
         os.close(start_write_fd)
-        _remove_staged_executable(staged_executable)
+        cleanup_owned_snapshot()
         _write_status(args.status_fd, {"kind": "unsupported"})
         return 0
     try:
@@ -303,7 +344,7 @@ def _run(args: argparse.Namespace) -> int:
         os.close(start_write_fd)
         os.close(ready_read_fd)
         os.close(ready_write_fd)
-        _remove_staged_executable(staged_executable)
+        cleanup_owned_snapshot()
         _write_status(args.status_fd, {"kind": "unsupported"})
         return 0
 
@@ -394,6 +435,11 @@ def _run(args: argparse.Namespace) -> int:
             _reap_bounded(child_pid)
             _write_status(args.status_fd, {"kind": "parent_lost"})
             return 0
+        if borrowed and not _matches_snapshot(staged_executable, snapshot_identity):
+            _kill_child_and_group(child_pid)
+            _reap_bounded(child_pid)
+            _write_status(args.status_fd, {"kind": "identity_mismatch"})
+            return 0
         try:
             os.write(start_write_fd, b"\x01")
         except OSError:
@@ -454,7 +500,7 @@ def _run(args: argparse.Namespace) -> int:
                 os.close(fd)
             except OSError:
                 pass
-        _remove_staged_executable(staged_executable)
+        cleanup_owned_snapshot()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -466,6 +512,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--file-limit", type=int, default=0)
     parser.add_argument("--expected-identity", required=True)
     parser.add_argument("--staging-path", required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hold-snapshot", action="store_true")
+    mode.add_argument("--snapshot-identity")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.command and args.command[0] == "--":

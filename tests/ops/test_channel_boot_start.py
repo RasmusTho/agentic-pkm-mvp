@@ -401,8 +401,19 @@ def test_prod_boot_unit_is_installed_after_commit(tmp_path, monkeypatch):
     assert diagnostics == []
 
 
+@pytest.mark.usefixtures("real_reservation")
 def test_prod_boot_request_is_served(tmp_path, monkeypatch):
+    from app.ops import bws_installation_admission as admission
+
     effects = _Effects(tmp_path)
+    write_password = effects.write_password
+
+    def write_under_reservation(password):
+        assert admission.cleanup_must_skip('prod')
+        write_password(password)
+
+    monkeypatch.setattr(effects, 'write_password', write_under_reservation)
+    monkeypatch.setattr(channel_boot, '_ATTEMPT_DEADLINE_SECONDS', 0)
     monkeypatch.setattr(channel_boot, 'ChannelBootEffects', lambda *_args: effects)
     monkeypatch.setattr(linux, 'PasswordSource', lambda _config: None)
     supervisor = linux.DeploymentSupervisor(SimpleNamespace(channel='prod'))
@@ -418,6 +429,7 @@ def test_prod_boot_request_is_served(tmp_path, monkeypatch):
     assert set(channels) == {'prod'}
     assert effects.events[:2] == ['password', 'start db']
     assert supervisor.boot.reason is None
+    assert not admission.cleanup_must_skip('prod')
 
 
 def test_unknown_channel_has_no_boot_path(tmp_path):

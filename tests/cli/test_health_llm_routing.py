@@ -436,7 +436,7 @@ def test_health_codex_transport_uses_remote_preflight_not_api_key(monkeypatch) -
     assert seen["intent"].task_kind == "health"
     assert seen["route"].transport_id == "codex_cli_tailscale"
     assert seen["route"].model == "gpt-6-luna"
-    assert seen["route"].timeout_seconds == health_module._health_probe_timeout()
+    assert seen["route"].timeout_seconds == health_module._health_probe_timeout("codex_cli_tailscale")
     assert seen["allow_fallback"] is False
     assert seen["allow_catalog_promotion"] is False
     assert "endpoint" not in route
@@ -781,3 +781,57 @@ def test_skipped_eval_ollama_route_is_not_probed(monkeypatch) -> None:
     assert result["ok"] is True
     assert probed == ["qa"]
     assert set(result["capabilities"]) == {"text_generation"}
+
+
+def test_mixed_route_health_sampling(monkeypatch) -> None:
+    observer = ProductHealthObserver(max_workers=1, max_in_flight=1)
+    monkeypatch.setattr(health_module, "PRODUCT_HEALTH_OBSERVER", observer)
+    calls = []
+
+    def sample(task, route, intent, **kwargs):
+        calls.append(task)
+        return {
+            "status": "available",
+            "reason_code": "adapter_ready",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "capabilities": {"structured_output": True},
+        }
+
+    monkeypatch.setattr(health_module, "_probe_selected_route", sample)
+    local = {"effective": {"provider": "mock", "model": "local"}, "intent": {}}
+    remote = {
+        "effective": {"provider": "openai", "model": "remote"},
+        "intent": {"json_schema_required": True},
+    }
+    policies = {"decide": local, "plan": local, "extract.claims": remote, "extract.synthesis": remote}
+    router = {"route_policies": policies}
+    check = health_module._check_llm_access
+    assert not check(router, model_access_sampling="cache")["ok"]
+    assert calls == []
+    for _ in range(2):
+        assert check(router)["ok"]
+    assert calls == ["decide", "extract.claims"] * 2
+    assert not check(router, model_access_sampling="cache")["ok"]
+    calls.clear()
+    check(router, model_access_sampling="background")
+    key = health_module._route_health_observation_key(remote["effective"], remote["intent"])
+    deadline = time.monotonic() + 3
+    while observer.read(key) is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert check(router, model_access_sampling="cache")["ok"]
+    assert calls == ["decide", "extract.claims"]
+    policies["extract.synthesis"] = dict(remote, intent={})
+    assert not check(router, model_access_sampling="cache")["ok"]
+    assert calls == ["decide", "extract.claims"]
+    calls.clear()
+    assert check(router)["ok"]
+    assert calls == ["decide", "extract.claims", "extract.synthesis"]
+
+
+def test_sync_health_timeout_only_adjusts_unconfigured_codex_transport(monkeypatch) -> None:
+    monkeypatch.delenv("HEALTH_PROBE_TIMEOUT", raising=False)
+    assert health_module._health_probe_timeout("codex_cli_tailscale") == 5
+    assert health_module._health_probe_timeout() == 2
+    assert health_module._health_probe_timeout("other") == 2
+    monkeypatch.setenv("HEALTH_PROBE_TIMEOUT", "1.25")
+    assert health_module._health_probe_timeout("codex_cli_tailscale") == 1.25

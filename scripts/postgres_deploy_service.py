@@ -507,9 +507,7 @@ def _unique_json_object(pairs):
 
 def _preimport_reservation(channel: str, action: str) -> _PreimportReservation:
     """Reserve imports, or skip cleanup without writes when state is uncertain/busy."""
-    if channel == "prod":
-        return _PreimportReservation(None)
-    if channel not in {"dev", "test"} or os.geteuid() != _OWNER_UID or os.getegid() != _OWNER_GID:
+    if channel not in {"dev", "test", "prod"} or os.geteuid() != _OWNER_UID or os.getegid() != _OWNER_GID:
         raise RuntimeError("bws_preimport_reservation_refused")
     cleanup = action == "cleanup"
     try:
@@ -542,7 +540,7 @@ def _preimport_reservation(channel: str, action: str) -> _PreimportReservation:
         except OSError as exc:
             if cleanup:
                 return _PreimportReservation(None, skip_cleanup=True)
-            if exc.errno not in {errno.EACCES, errno.EAGAIN} or action != "serve":
+            if channel == "prod" or action != "serve" or exc.errno not in {errno.EACCES, errno.EAGAIN}:
                 raise RuntimeError("bws_preimport_reservation_refused") from None
             owner_before = _read_installation_owner(parent, channel)
             try:
@@ -846,16 +844,16 @@ def _dispatch(root: Path, channel: str, arguments: list[str], *, caller_checkout
             import importlib
             importlib.import_module("app.ops.bws_installation_transaction")
             importlib.import_module("app.ops.bws_installation_admission")
-        elif action in {"cleanup", "serve"} and channel in {"dev", "test"}:
+        elif action in {"cleanup", "serve"} or channel == "prod":
             import importlib
             admission = importlib.import_module("app.ops.bws_installation_admission")
-            if action == "serve" and not reservation.authorized_start:
-                # A normal restart may import only after both persistent owner
-                # markers are terminal under the shared caller reservation.
+            if action != "cleanup" and not reservation.authorized_start:
+                # Keep the pre-import global lock across the owner check and
+                # startup or dispatch. Cleanup needs a separate exclusive probe.
                 with admission.shared_caller_reservation(channel):
                     pass
         from app.ops.postgres_deploy_linux import main
-        if source_installation or source_recovery or (action == "cleanup" and channel in {"dev", "test"}):
+        if source_installation or source_recovery or action == "cleanup":
             reservation.release()
         if action == "serve":
             setattr(sys, _STARTUP_RELEASE_ATTRIBUTE, reservation.release)

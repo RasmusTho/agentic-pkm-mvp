@@ -8,7 +8,6 @@ from typing import Any, Mapping
 from app.components.llm.constrained import (
     CompletionFn,
     ConstrainedCompletionError,
-    constrained_completion,
     register_schema,
 )
 from app.components.llm.fabric import LLMTaskIntent
@@ -22,6 +21,10 @@ from app.knowledge_acquisition.extraction_registry import (
     ExtractionError,
     ExtractorSpec,
     register_extractor,
+)
+from app.knowledge_acquisition.extractors.segment_completion import (
+    register_segment_schema,
+    segment_completion,
 )
 
 EXTRACTOR_ID = "synthesis"
@@ -61,6 +64,7 @@ _SYNTHESIS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 register_schema(SYNTHESIS_SCHEMA_REF, _SYNTHESIS_SCHEMA)
+register_segment_schema(SYNTHESIS_SCHEMA_REF, "synthesis_sentences")
 
 
 def _prompt(normalized: Mapping[str, Any]) -> tuple[str, str]:
@@ -84,7 +88,7 @@ def _prompt(normalized: Mapping[str, Any]) -> tuple[str, str]:
     system = (
         "Return only JSON. Produce concise source-bound synthesis sentences. "
         f"Generated prose must be in {language}. Every sentence requires one or more exact "
-        "segment_index/start/end anchors contained by the cited transcript segments."
+        "segment anchors contained by the cited transcript segments."
     )
     return system, "Transcript:\n" + "\n".join(lines)
 
@@ -92,8 +96,10 @@ def _prompt(normalized: Mapping[str, Any]) -> tuple[str, str]:
 def run(normalized: Mapping[str, Any], *, complete: CompletionFn | None = None) -> dict[str, Any]:
     system, user = _prompt(normalized)
     try:
-        payload = constrained_completion(
+        payload = segment_completion(
             SYNTHESIS_SCHEMA_REF,
+            collection="synthesis_sentences",
+            segments=normalized["segments"],
             system=system,
             user=user,
             task_kind=TASK_KIND,
