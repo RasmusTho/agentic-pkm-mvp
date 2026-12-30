@@ -193,3 +193,39 @@ def test_alert_workflow_lookup_reuses_current_and_legacy_title(title):
         env={**os.environ, 'ALERT_TITLE': alert.ALERT_TITLE, 'LEGACY_ALERT_TITLE': alert.LEGACY_ALERT_TITLE},
         capture_output=True, text=True, check=True)
     assert result.stdout.strip() == '42'
+
+
+@pytest.mark.parametrize(("red", "existing", "effect"), [
+    ("full-suite", "", "create"), ("full-suite", "42", "comment"), ("", "42", "close"), ("", "", None),
+])
+def test_nightly_workflow_keeps_rolling_alert(tmp_path: Path, red: str, existing: str, effect: str | None) -> None:
+    from scripts import post_merge_heavy_tests_alert as alert
+    from scripts.validate_issue_readiness import classify_issue_body
+
+    if shutil.which("jq") is None:
+        pytest.skip("jq unavailable")
+    jobs = yaml.safe_load((ROOT / ".github/workflows/integration-nightly.yaml").read_text())["jobs"]
+    job = jobs["alert"]
+    assert set(job["needs"]) == set(jobs) - {"alert"}
+    assert "!cancelled()" in job["if"] and "refs/heads/main" in job["if"]
+    assert job["permissions"] == {"contents": "read", "issues": "write"}
+    calls = tmp_path / "calls"
+    gh = tmp_path / "gh"
+    gh.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n"
+                  f"[ \"$2\" = list ] && echo '{existing}'\nexit 0\n", encoding="utf-8")
+    gh.chmod(0o755)
+    (tmp_path / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+    (tmp_path / "python").symlink_to(sys.executable)
+    needs = {name: {"result": "failure" if name == red else "success"} for name in job["needs"]}
+    subprocess.run(
+        ["bash", "-c", job["steps"][-1]["run"]], cwd=tmp_path, check=True, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "REPO": "o/r", "SHA": SHA,
+             "NEEDS": json.dumps(needs), "RUN_URL": "https://github.com/o/r/actions/runs/1"},
+    )
+    effects = [line.split()[1] for line in calls.read_text().splitlines()]
+    assert effects == ["list", *([effect] if effect else [])]
+    if effect == "create":
+        body = (tmp_path / "alert.md").read_text()
+        assert "Red jobs: `full-suite`" in body
+        report = classify_issue_body(body, labels=list(alert.ALERT_LABELS))
+        assert report.readiness_classification == "ready_candidate", report

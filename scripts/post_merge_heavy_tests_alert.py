@@ -1,4 +1,4 @@
-"""Render the rolling alert Issue for a red dev verification run (#6154, #6158).
+"""Render the rolling alert Issues for red dev verification and nightly runs.
 
 The heavy test targets that `scripts/select_pr_tests.py` defers from the PR
 path run on the ygg `dev` VM; `.github/workflows/post-merge-heavy-tests.yml`
@@ -6,7 +6,9 @@ records the host's verdict, or runs a GitHub-hosted fallback when no verdict
 arrives. When a run is red on `main`, the workflow opens one rolling
 `type:bug` + `prio:high` Issue with this body (or comments on the open one),
 and a later green verdict closes it. The body follows the canonical Issue
-contract so the alert is directly pickup-ready.
+contract so the alert is directly pickup-ready (#6154, #6158).
+`.github/workflows/integration-nightly.yaml` uses `--nightly` for its own
+rolling Issue, which only a green nightly closes (#7098).
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from pathlib import Path
 
 ALERT_TITLE = "bug: dev verification is red on main"
 LEGACY_ALERT_TITLE = "bug: post-merge heavy tests are red on main"
+NIGHTLY_ALERT_TITLE = "bug: integration-nightly is red on main"
 ALERT_LABELS = ("type:bug", "prio:high", "agent:ready")
 ALERT_MARKER = "<!-- post-merge-heavy-tests-alert:v1 -->"
 
@@ -73,18 +76,65 @@ Depends on the failing suite. Classify it from the failing tests' owning subsyst
 """
 
 
+def render_nightly_alert_body(*, sha: str, run_url: str, jobs: str) -> str:
+    return f"""## Context
+
+The scheduled `integration-nightly` run is red on `main` at `{sha}`: {run_url}
+
+Red jobs: `{jobs}`
+
+Later red runs comment on this Issue. The next green nightly closes it.
+
+## Scope
+
+Find the failing tests in the job summary and the uploaded `nightly-pytest-log-*` shard logs, and repair the code or the test on `main`. For a timeout, rebalance the suite groups.
+
+## Source Anchors
+
+- `.github/workflows/integration-nightly.yaml`
+- `docs/development/TEST_STRATEGY_HOT_PATH.md`
+
+## SBS Impact
+
+Depends on the failing test. Classify it from the test's owning subsystem before repair.
+
+## Constraints
+
+- Do not remove, skip, or weaken a failing test, or only raise a timeout, to turn the run green.
+
+## Acceptance Criteria
+
+- [ ] AC1: `integration-nightly` is green on `main` at a commit containing the repair. Verify: `docs/development/TEST_STRATEGY_HOT_PATH.md :: Current Protection Surface`
+
+## Out of Scope
+
+- Changing what the nightly selects.
+
+## Suggested Validation
+
+- `gh workflow run integration-nightly.yaml --ref <branch>`
+
+## Source Docs
+
+- `docs/development/TEST_STRATEGY_HOT_PATH.md`
+- `docs/TESTING.md`
+"""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-url", required=True)
     parser.add_argument("--targets", required=True)
     parser.add_argument("--reason", default="")
+    parser.add_argument("--nightly", action="store_true", help="Render the nightly alert; --targets names red jobs.")
     parser.add_argument("--output", required=True, help="Path to write the Issue body to.")
     args = parser.parse_args()
-    Path(args.output).write_text(
-        render_alert_body(sha=args.sha, run_url=args.run_url, targets=args.targets, reason=args.reason),
-        encoding="utf-8",
-    )
+    if args.nightly:
+        body = render_nightly_alert_body(sha=args.sha, run_url=args.run_url, jobs=args.targets)
+    else:
+        body = render_alert_body(sha=args.sha, run_url=args.run_url, targets=args.targets, reason=args.reason)
+    Path(args.output).write_text(body, encoding="utf-8")
     return 0
 
 
