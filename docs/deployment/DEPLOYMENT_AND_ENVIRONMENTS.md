@@ -2205,12 +2205,13 @@ from the remaining execution inputs, using the same reads. Before backup it veri
 against the original hashes and candidate payloads for `docker-compose.yaml` and the selected
 channel's `docker-compose.<channel>.yml`. Pre-stop checks and recovery still require the original
 snapshot. Only the successful installation's final check expects the exact planned hashes for
-changed files. Only for the pinned base-file hashes from `5a4c647bb` to `a28247820` (#7045),
-the installer also predicts the complete final census from the original observations with
-`app.workers.outbox_worker` replaced by `app.cli.outbox_worker` at the end of the rendered worker
-command. It requires this exact change. Other hash pairs require an unchanged rendered configuration.
-The worker preflight, all other rendered fields, unchanged files, other overlays, resolved
-environment, mounts and all other protected inputs must still match. Unexpected drift stops the new
+changed files. When a planned Compose file changes, the installer renders the planned contents with
+`docker compose config` before backup. It uses the installed project directory, environment files and
+overlays, and requires the rest of the snapshot to equal the original. From this it predicts the
+complete final census and execution context. The final check requires exactly that prediction, so any
+other rendered field, overlay, mount or protected input must still match. A planned change to the API
+container's resolved environment is refused before backup at `planned_writer_snapshot`, because the
+running container cannot match it. Unexpected drift stops the new
 generation and retains ownership evidence. Ordinary source operations retain the complete
 execution fingerprint. The terminal deployment's revision and image may differ from the separately
 verified requested candidate. An ordinary existing-secrets terminal plan may omit authority cutover.

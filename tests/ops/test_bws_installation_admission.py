@@ -645,6 +645,40 @@ def test_refused_before_stop_receipt_accepts_only_allowlisted_prepare_refusal(mo
         lease.complete({**legacy, "prepare_refusal": "bundle_exists"})
 
 
+def test_unknown_receipt_accepts_only_bounded_final_check(monkeypatch, tmp_path):
+    _patch_directories(monkeypatch, tmp_path)
+    assert admission._FINAL_CHECKS == transaction._FINAL_CHECKS
+    assert admission._FINAL_CENSUS_FIELDS == transaction._FINAL_CENSUS_FIELDS
+    request = _request()
+    unknown = _receipt(request, status="unknown")
+    drift = {**unknown, "final_check": "final_census_drift",
+             "final_census_drift": ["census_fingerprint", "compose_files"]}
+    refused = [
+        {**unknown, "final_check": "private exception text"},
+        {**unknown, "final_check": "final_census_drift"},
+        {**unknown, "final_census_drift": ["compose_files"]},
+        {**unknown, "final_check": "new_kernel_changed", "final_census_drift": ["compose_files"]},
+        *({**drift, "final_census_drift": value} for value in (
+            [], "compose_files", ["/private/path"], ["compose_files", "census_fingerprint"],
+            ["compose_files", "compose_files"], [1],
+        )),
+        *({**_receipt(request, status=status), "final_check": "new_kernel_changed"}
+          for status in ("installed", "compensated_stopped", "refused_before_stop")),
+    ]
+    with admission.installation_admission(**request) as lease:
+        for check in sorted(admission._FINAL_CHECKS - {"final_census_drift"}):
+            named = {**unknown, "final_check": check}
+            assert lease._validate_receipt(named) == named
+        for receipt in refused:
+            with pytest.raises(admission.InstallationAdmissionRefused):
+                lease._validate_receipt(receipt)
+        assert lease.complete(drift) == drift
+    # A retained receipt with the new fields must stay readable.
+    recovery = {key: request[key] for key in ("operation_id", "candidate_sha", "image_digest", "bundle_name")}
+    recovery["action"] = "source-installation-reconcile"
+    assert admission.reconcile_installation_operation("dev", recovery) == {"source_installation": drift}
+
+
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="procfs only")
 def test_proc_identity_is_stable_for_a_busy_process():
     """A running process changes its stat counters between reads; its identity must not."""

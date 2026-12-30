@@ -87,6 +87,26 @@ def test_prod_api_and_worker_use_the_internal_ollama_service() -> None:
         assert (service.get("depends_on") or {}).get("ollama") == {"condition": "service_healthy"}
 
 
+def test_long_lived_app_services_run_under_init() -> None:
+    """A timed-out probe orphans its Python child; only an init as PID 1 reaps it (#6822)."""
+
+    def services(name: str) -> dict:
+        compose = yaml.load((REPO_ROOT / name).read_text(encoding="utf-8"), Loader=_ComposeLoader)
+        return compose["services"]
+
+    long_lived = {
+        name: service
+        for name, service in services("docker-compose.yaml").items()
+        if "APP_IMAGE_REPOSITORY" in str(service.get("image"))
+        and service.get("restart") == "unless-stopped"
+    }
+    assert set(long_lived) >= {"api", "worker", "watcher", "heimdal-capture-watch", "companion-ui"}
+    assert {name for name, service in long_lived.items() if service.get("init") is not True} == set()
+    for channel in ("dev", "test", "prod"):
+        overrides = services(f"docker-compose.{channel}.yml")
+        assert all((overrides.get(name) or {}).get("init", True) is True for name in long_lived), channel
+
+
 def _effective_compose(channel: str | None) -> dict:
     if shutil.which("docker") is None:
         pytest.skip("docker compose executable unavailable")

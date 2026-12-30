@@ -142,10 +142,9 @@ files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml`,
 `scripts/lib/instance_state_deployment.sh`, replaced through the same prepared
 handle when changed. Both readers are existing application-root files at
 `0644`. The final writer check expects the exact manifest hashes of the base and channel Compose
-files after installation. Only the exact base-file pair in #7045 also requires the planned
-worker module rename in the rendered command. The rest of the rendered configuration, resolved
-environment and installed containers must still match. Pre-stop checks and compensation require
-the original snapshot.
+files after installation, and the exact rendered configuration that those planned files gave
+before the stop. The API container's resolved environment and the installed containers must not
+change. Pre-stop checks and compensation require the original snapshot.
 
 The full-source installer can also retire the exact 17 application Python files removed
 by #6862. All must match the pinned original paths, hashes, owner and `0644` mode and be absent
@@ -210,6 +209,14 @@ finite `InstallationRefused` reason from preparing the backup and target handle 
 `manifest_refused`, `path_refused`, `root_alias_refused`, `root_refused`, `short_write`,
 `temporary_drift`), or `unclassified` for any other failure. It never appears on another status,
 contains no path, value or exception text, and no stop or apply has run. Receipts without it
+remain valid.
+
+An `unknown` receipt caused by a check after the new supervisor started carries `final_check`:
+`final_profile_unreadable`, `final_profile_mismatch`, `final_census_unreadable`,
+`final_census_drift` or `new_kernel_changed`. For `final_census_drift`, `final_census_drift` also
+lists the names of the snapshot fields that differ. The journal entry `source installation final
+check failed` repeats these names. Neither contains a path, value or exception text. The new
+supervisor is stopped and ownership is retained as before. Older receipts without the fields
 remain valid.
 
 A candidate may add files below directories the installed generation lacks (a new package).

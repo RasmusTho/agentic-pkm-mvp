@@ -903,20 +903,8 @@ class SourceIdentityRuntimeSnapshot:
     # remains unchanged, including both Compose hashes.
     installation_context_sha256: str = ''
     installation_compose: tuple[tuple[str, str], ...] = ()
-    projected_outbox_census: str = ''
-
-
-def _project_outbox_command(compose: dict[str, Any]) -> dict[str, Any] | None:
-    """Predict only the worker module rename. Keep the whole preflight and every other input."""
-    services = compose['services']
-    worker = services['worker']
-    command = worker.get('command')
-    old = 'app.workers.outbox_worker'
-    if (not isinstance(command, list) or len(command) != 3 or command[:2] != ['/bin/bash', '-c']
-            or not isinstance(command[2], str) or not command[2].endswith('fi && exec python -m ' + old)):
-        return None
-    updated = [*command[:2], command[2].removesuffix(old) + 'app.cli.outbox_worker']
-    return {**compose, 'services': {**services, 'worker': {**worker, 'command': updated}}}
+    # (execution context, census) that the planned Compose files would give.
+    planned_installation: tuple[str, ...] = ()
 
 
 _MAX_LEGACY_MOUNT_ORDER_CANDIDATES = 4096
@@ -1737,6 +1725,7 @@ class LinuxEffects:
         input_text: str | None = None,
         stdin_compose_file: bool = False,
         helper_image_pull: bool = False,
+        planned_files: Mapping[str, Path] | None = None,
     ) -> str:
         # A PROD source snapshot only supports reading the retained Compose
         # configuration. It cannot authorize a pull or a helper invocation.
@@ -1748,6 +1737,17 @@ class LinuxEffects:
         argv, env = self.source_compose_invocation(
             cutover=cutover, candidate=candidate, source_snapshot=source_snapshot,
         )
+        if planned_files is not None:
+            # Render planned file contents before they are installed. Every other
+            # input, including the project directory, stays the installed one.
+            if args != ('config', '--format', 'json') or source_snapshot is None:
+                raise PostgresDeployError()
+            for name, planned_path in planned_files.items():
+                installed_path = str(self.config.root / name)
+                if argv.count(installed_path) != 1:
+                    raise PostgresDeployError()
+                argv[argv.index(installed_path)] = str(planned_path)
+            argv[2:2] = ['--project-directory', str(self.config.root)]
         if stdin_compose_file:
             if input_text is None:
                 raise PostgresDeployError()
@@ -2710,9 +2710,15 @@ class LinuxEffects:
         current_state: bool = False,
         transitioning_writers: tuple[str, ...] = (),
         source_installation: bool = False,
+        planned_compose: Mapping[str, bytes] | None = None,
     ) -> SourceIdentityRuntimeSnapshot:
         """Bind installed writers and the exact candidate-child configuration."""
         cfg = self.config
+        if planned_compose is not None and (
+            not source_installation or not current_state or not planned_compose
+            or not set(planned_compose) <= {'docker-compose.yaml', f'docker-compose.{cfg.channel}.yml'}
+        ):
+            raise PostgresDeployError()
         if cfg.channel == 'prod' and (source_installation is not True or selected is not None):
             raise PostgresDeployError()
         if selected is None and (
@@ -2959,6 +2965,23 @@ class LinuxEffects:
             unset_environment=api_unset_environment,
             host_root=selected_root,
         )
+
+        def resolved_api_environment(payload: dict[str, Any]) -> dict[str, str]:
+            raw = payload['services']['api']['environment']
+            if not isinstance(raw, dict):
+                raise PostgresDeployError()
+            resolved = {key: value for key, value in raw.items() if value is not None}
+            if any(
+                not isinstance(key, str)
+                or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key)
+                or not isinstance(value, str)
+                for key, value in resolved.items()
+            ):
+                raise PostgresDeployError()
+            return resolved
+
+        planned_payload: dict[str, Any] | None = None
+        planned_environment: dict[str, str] = {}
         try:
             # A bare ``docker compose run -e NAME`` consults Compose's project
             # interpolation environment when the scrubbed supervisor lacks the
@@ -2981,19 +3004,18 @@ class LinuxEffects:
                 'config', '--format', 'json', cutover=selected,
                 source_snapshot=provisional,
             ))
-            resolved_raw = compose_payload['services']['api']['environment']
-            if not isinstance(resolved_raw, dict):
-                raise PostgresDeployError()
-            resolved_environment = {
-                key: value for key, value in resolved_raw.items() if value is not None
-            }
-            if any(
-                not isinstance(key, str)
-                or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key)
-                or not isinstance(value, str)
-                for key, value in resolved_environment.items()
-            ):
-                raise PostgresDeployError()
+            resolved_environment = resolved_api_environment(compose_payload)
+            if planned_compose is not None:
+                with tempfile.TemporaryDirectory(prefix='yggdrasil-planned-compose-') as directory:
+                    planned_files = {name: Path(directory) / name for name in planned_compose}
+                    for name, planned_path in planned_files.items():
+                        planned_path.write_bytes(planned_compose[name])
+                    rendered = json.loads(self.compose(
+                        'config', '--format', 'json', cutover=selected,
+                        source_snapshot=provisional, planned_files=planned_files,
+                    ))
+                planned_environment = resolved_api_environment(rendered)
+                planned_payload = rendered
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             raise PostgresDeployError() from None
         child_environment = _closed_source_helper_environment(
@@ -3017,13 +3039,18 @@ class LinuxEffects:
                 'docker-compose.yaml', f'docker-compose.{cfg.channel}.yml',
             )}
             installation_compose = tuple((managed[path], digest) for path, digest in files if path in managed)
-            context = {**execution_payload, 'files': [
-                (path, None if path in managed else digest) for path, digest in files
-            ]}
-            installation_context = hashlib.sha256(json.dumps(
-                context, sort_keys=True, separators=(',', ':'),
-            ).encode()).hexdigest()
-        census_fingerprint = retained_state_fingerprint = projected_outbox_census = ''
+
+            def context_digest(payload: dict[str, Any]) -> str:
+                context = {**payload, 'files': [
+                    (path, None if path in managed else digest) for path, digest in files
+                ]}
+                return hashlib.sha256(json.dumps(
+                    context, sort_keys=True, separators=(',', ':'),
+                ).encode()).hexdigest()
+
+            installation_context = context_digest(execution_payload)
+        planned_installation: tuple[str, ...] = ()
+        census_fingerprint = retained_state_fingerprint = ''
         if current_state:
             from app.ops.native_source_admission import strict_census
 
@@ -3031,13 +3058,23 @@ class LinuxEffects:
                 rows, ids=ids, compose=compose_payload, channel=cfg.channel,
                 transitioning_writers=transitioning_writers, source_installation=source_installation,
             )
-            # Compute the expected census from the same observation, before
-            # mutation. Only the pinned manifest pair may select this digest.
-            if source_installation and (projected := _project_outbox_command(compose_payload)) is not None:
-                projected_outbox_census, _ = strict_census(
-                    rows, ids=ids, compose=projected, channel=cfg.channel,
+            # Predict the installed result from the same observation, before
+            # mutation. Only the planned Compose file contents differ.
+            if planned_payload is not None:
+                planned_census, _ = strict_census(
+                    rows, ids=ids, compose=planned_payload, channel=cfg.channel,
                     transitioning_writers=transitioning_writers, source_installation=True,
                 )
+                planned_installation = (context_digest(_source_identity_execution_payload(
+                    files=files,
+                    child_environment=_closed_source_helper_environment(
+                        api_environment, planned_environment,
+                    ),
+                    resolved_environment=planned_environment,
+                    container_root=container_root,
+                    vault_overlay=vault_overlay,
+                    unset_environment=api_unset_environment,
+                )), planned_census)
             repeated = _command([
                 'docker', 'ps', '--all', '--no-trunc', '--filter',
                 'label=com.docker.compose.project=pkm-' + cfg.channel,
@@ -3063,7 +3100,7 @@ class LinuxEffects:
             host_root=selected_root,
             installation_context_sha256=installation_context,
             installation_compose=installation_compose,
-            projected_outbox_census=projected_outbox_census,
+            planned_installation=planned_installation,
         )
 
     def channel_lock_owner(self) -> bytes | None:

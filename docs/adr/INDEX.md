@@ -68,3 +68,4 @@
 - [ADR-0069: Admit the bounded MCP v2 operation profile (Accepted, owner-directed 2026-10-29; partially supersedes ADR-0061 for the v2 operation boundary only)](./ADR-0069-mcp-v2-authority-profile.md)
 - [ADR-0070: Remote Claude connector access to the MCP v1 profile over OAuth-protected HTTPS (Accepted 2026-11-28; partially supersedes ADR-0061 B1/C1 for the remote entrypoint only)](./ADR-0070-remote-mcp-client-profile.md)
 - [ADR-0071: Package registry and layer ratchet — one registry assigns every app.* package a layer; new upward imports fail CI; known violations sit in a shrinking baseline (Accepted 2026-12-18; supersedes ADR-0013)](./ADR-0071-package-registry-and-layer-ratchet.md)
+- [ADR-0072: Glamdring SSO identifies agents and the owner; Yggdrasil keeps deciding what they may do (Accepted 2026-12-30)](./ADR-0072-glamdring-sso-for-agent-and-owner-sign-in.md)

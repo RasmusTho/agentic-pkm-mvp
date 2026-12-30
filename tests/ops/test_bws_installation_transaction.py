@@ -11,6 +11,7 @@ import sys
 from types import SimpleNamespace
 import uuid
 from contextlib import contextmanager, nullcontext
+from dataclasses import fields as dataclass_fields, replace
 
 import pytest
 
@@ -2087,7 +2088,7 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
     journal = SimpleNamespace(read=lambda: receipt, bound_plan=lambda _operation_id: plan)
     runtime = SimpleNamespace(
         installed_fingerprint="1" * 64, execution_fingerprint="2" * 64,
-        installation_context_sha256="3" * 64, projected_outbox_census="6" * 64,
+        installation_context_sha256="3" * 64, planned_installation=(),
         installation_compose=(("docker-compose.yaml", "4" * 64), ("docker-compose.dev.yml", "5" * 64)),
         running_writers=("api", "worker", "watcher"),
         existing_writers=("api", "worker", "watcher"),
@@ -2103,7 +2104,7 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
 
     snapshot = transaction._current_writer_snapshot(effects, request)
 
-    assert snapshot.projected_outbox_census == runtime.projected_outbox_census
+    assert snapshot.planned_installation == runtime.planned_installation
     assert snapshot.terminal_revision == "c" * 40
     assert snapshot.terminal_image_digest == "sha256:" + "d" * 64
     assert snapshot.terminal_revision != request["candidate_sha"]
@@ -2789,6 +2790,7 @@ def _ordinary_terminal_installation_fixture(
         return snapshot
 
     ports.preflight = preflight
+    ports.planned_preflight = transaction._NativePorts.planned_preflight.__get__(ports)
     return SimpleNamespace(
         request=request, ports=ports, admission=admission, service=service, events=events,
         journal=journal, plan=plan, terminal_id=terminal_id, rows=rows, pin=pin_path,
@@ -4695,10 +4697,10 @@ def test_retirement_refuses_directory_at_original_path(tmp_path):
 
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
-@pytest.mark.parametrize("selection", ["none", "base", "overlay", "both", "base_comment"])
+@pytest.mark.parametrize("selection", ["none", "base", "overlay", "both", "base_comment", "base_init"])
 @pytest.mark.parametrize("drift", [
     None, "foreign", "other_file", "resolved", "stale", "wrong_command", "wrong_prefix", "rendered",
-    "wrong_version", "unbound_command",
+    "wrong_version",
 ])
 def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, channel, selection, drift):
     import yaml
@@ -4711,6 +4713,7 @@ def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, chan
     base, overlay = "docker-compose.yaml", f"docker-compose.{channel}.yml"
     names = {
         "none": (), "base": (base,), "overlay": (overlay,), "both": (base, overlay), "base_comment": (base,),
+        "base_init": (base,),
     }[selection]
     rename = selection in ("base", "both")
     manifest = fixture.ports.source_manifest
@@ -4725,12 +4728,12 @@ def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, chan
     ).encode()
     candidate_base = original_base.replace(old.encode(), new.encode())
     (root / base).write_bytes(original_base)
-    transition = (transaction._sha(original_base), transaction._sha(candidate_base))
-    monkeypatch.setattr(transaction, "_OUTBOX_COMPOSE_TRANSITION", transition)
     originals = {p: (root / p).read_bytes() for p in (base, overlay)}
     replacements = {p: originals[p] + f"# candidate {p}\n".encode() for p in names}
     if rename:
-        replacements[base] = candidate_base + (b"# different version\n" if drift == "unbound_command" else b"")
+        replacements[base] = candidate_base
+    elif selection == "base_init":
+        replacements[base] = original_base + b"  api:\n    init: true\n"
 
     def planned(*args):
         changes, payloads, proof = manifest(*args)
@@ -4753,7 +4756,15 @@ def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, chan
             return raw
         config = json.loads(raw)
         services = config["services"]
-        worker = yaml.safe_load((root / base).read_bytes())["services"]["worker"]
+        # Read the base file this invocation names: the installed or the planned one.
+        rendered = Path(argv[argv.index("-f") + 1])
+        if rendered != root / base:
+            assert "runtime_close" not in fixture.events and "stop_old" not in fixture.events
+            assert argv[2:4] == ["--project-directory", str(root)]
+        source = yaml.safe_load(rendered.read_bytes())["services"]
+        worker = source["worker"]
+        if "api" in source:
+            services["api"]["init"] = source["api"]["init"]
         prefix, module = worker["command"][2].rsplit(" ", 1)
         if "runtime_close" in fixture.events:
             if drift == "resolved":
@@ -4766,8 +4777,6 @@ def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, chan
                 services["watcher"]["restart"] = "no"
             elif drift == "wrong_version":
                 module = old if rename else new
-            elif drift == "unbound_command":
-                module = new
         services["worker"]["command"] = [*worker["command"][:2], f"{prefix} {module}"]
         return json.dumps(config)
 
@@ -4800,10 +4809,92 @@ def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, chan
         assert receipt["status"] == "unknown"
         assert fixture.events.index("runtime_close") < fixture.events.index("stop_new")
         assert "retire_channel_owner" not in fixture.events
+        assert receipt["final_check"] == "final_census_drift"
+
+
+def test_planned_compose_prediction_refuses_a_moved_baseline():
+    """A container change between the baseline and the prediction refuses before backup."""
+    baseline = transaction._WriterSnapshot(
+        channel="dev", terminal_revision="a" * 40, terminal_image_digest="sha256:" + "b" * 64,
+        terminal_operation_id="op", terminal_stage="committed", installed_fingerprint="1" * 64,
+        execution_context_sha256="2" * 64,
+        compose_files=(("docker-compose.yaml", transaction._sha(b"old")), ("docker-compose.dev.yml", "3" * 64)),
+        running_writers=(), existing_writers=(), census_fingerprint="4" * 64,
+        retained_state_fingerprint="5" * 64, container_root="/app/vault", vault_overlay="overlay",
+    )
+    change = SimpleNamespace(root="application", path="docker-compose.yaml",
+                             before_sha256=transaction._sha(b"old"), after_sha256=transaction._sha(b"new"))
+    payloads = {("application", "docker-compose.yaml"): b"new"}
+
+    def target(**observed):
+        return transaction._installed_writer_snapshot(
+            baseline, (change,), payloads, lambda planned: replace(baseline, **observed),
+        )
+
+    planned = ("6" * 64, "7" * 64)
+    accepted = target(planned_installation=planned)
+    assert (accepted.execution_context_sha256, accepted.census_fingerprint) == planned
+    assert accepted.planned_installation == ()
+    for observed in ({}, {"planned_installation": ("6" * 64, "")},
+                     {"planned_installation": planned, "retained_state_fingerprint": "8" * 64}):
+        with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+            target(**observed)
+
+
+def _failed_final_check(monkeypatch, check):
+    """Run one install whose named final check fails, and return its receipt and journal entries."""
+    from app.ops import postgres_deploy_linux as linux
+
+    journal: list[bytes] = []
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", journal.append)
+    options = {
+        "final_profile_unreadable": {"profile_error_at": 3},
+        "final_profile_mismatch": {"profile_drift_at": 3},
+        "final_census_drift": {"preflight_drift_at": 4},
+    }.get(check, {})
+    request, ports, admission, service, events, _old, _candidate = _transaction_fixture(**options)
+    if check == "final_census_unreadable":
+        preflight = ports.preflight
+
+        def unreadable(*args):
+            if "runtime_close" in events:
+                raise RuntimeError("/private/path SECRET=value")
+            return preflight(*args)
+
+        ports.preflight = unreadable
+    elif check == "new_kernel_changed":
+        def changed():
+            raise RuntimeError("/private/path SECRET=value")
+
+        service.require_same_new_kernel = changed
+    receipt = transaction._execute_source_installation("dev", request, ports)["source_installation"]
+    assert admission.receipt == receipt
+    assert receipt["status"] == "unknown"
+    assert service.phase == "new_stopped_checked"
+    assert "retire_channel_owner" not in events
+    return receipt, journal
+
+
+@pytest.mark.parametrize("check", sorted(transaction._FINAL_CHECKS))
+def test_final_check_failure_is_named_in_receipt(monkeypatch, check):
+    receipt, journal = _failed_final_check(monkeypatch, check)
+    assert receipt["final_check"] == check
+    assert ("final_census_drift" in receipt) == (check == "final_census_drift")
+    assert len(journal) == 1 and f"check={check} ".encode() in journal[0]
+    assert b"SECRET" not in journal[0] and "SECRET" not in json.dumps(receipt)
+
+
+def test_final_census_drift_names_only_fields(monkeypatch):
+    receipt, journal = _failed_final_check(monkeypatch, "final_census_drift")
+    names = receipt["final_census_drift"]
+    assert names and names == sorted(names) and set(names) <= transaction._FINAL_CENSUS_FIELDS
+    assert journal[0].decode().rstrip().endswith("fields=" + ",".join(names))
+    known = {field.name for field in dataclass_fields(transaction._WriterSnapshot)}
+    assert transaction._FINAL_CENSUS_FIELDS == known - {"channel"}
 
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
-@pytest.mark.parametrize("fault", ["wrong_before", "wrong_after", "wrong_root", "early"])
+@pytest.mark.parametrize("fault", ["wrong_before", "wrong_after", "wrong_root", "early", "environment"])
 def test_source_installation_compose_evidence_is_exact(tmp_path, monkeypatch, channel, fault):
     from app.ops.bws_control_installation import Change
 
@@ -4843,11 +4934,25 @@ def test_source_installation_compose_evidence_is_exact(tmp_path, monkeypatch, ch
             path.write_bytes(target)
         return changes, payloads, proof
 
+    if fault == "environment":
+        # The installed API container cannot have an environment that only the planned file sets.
+        from app.ops import postgres_deploy_linux as linux
+
+        command = linux._command
+
+        def planned_environment(argv, **kwargs):
+            raw = command(argv, **kwargs)
+            if "--project-directory" not in argv:
+                return raw
+            config = json.loads(raw)
+            config["services"]["api"]["environment"]["PLANNED_SETTING"] = "on"
+            return json.dumps(config)
+
+        monkeypatch.setattr(linux, "_command", planned_environment)
     fixture.ports.source_manifest = inconsistent
     result = transaction._execute_source_installation(channel, fixture.request, fixture.ports)
     assert result["source_installation"]["status"] == "refused_before_backup"
-    expected_gate = "qualified_writer_snapshot" if fault == "early" else "source_manifest"
-    assert result["source_installation"]["prebackup_gate"] == expected_gate
+    assert result["source_installation"]["prebackup_gate"] == "planned_writer_snapshot"
     assert "prepare" not in fixture.events and "stop_old" not in fixture.events
 
 

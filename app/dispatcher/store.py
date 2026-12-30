@@ -66,6 +66,29 @@ def _loads(value: str | None) -> Any:
     return json.loads(value)
 
 
+def _with_newest_ready_observation(
+    incoming: dict[str, Any], existing: dict[str, Any]
+) -> dict[str, Any]:
+    """Mark a validated ready-list stamp, keeping a newer one from a concurrent pull.
+
+    An overlapping pull that started earlier can write last. It must not move the
+    ready observation back in time.
+    """
+    state = dict(incoming)
+    state.pop("ready_observed_at", None)
+    stamp = state.get("last_pull_at")
+    if stamp is None:
+        return state
+    current = existing.get("last_pull_at")
+    if current is not None and existing.get("ready_observed_at") == current:
+        incoming_time = _parse_sync_timestamp(stamp)
+        current_time = _parse_sync_timestamp(current)
+        if incoming_time and current_time and current_time > incoming_time:
+            stamp = current
+    state["last_pull_at"] = state["ready_observed_at"] = stamp
+    return state
+
+
 def _parse_sync_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -989,6 +1012,13 @@ class SqliteStore:
                     )
 
                 persisted = task
+                if existing is None and ready_issue_observed:
+                    persisted = replace(
+                        task,
+                        sync_state=_with_newest_ready_observation(
+                            task.sync_state or {}, {}
+                        ),
+                    )
                 if existing is not None:
                     existing_sync_state = _loads(existing["sync_state"])
                     if not isinstance(existing_sync_state, dict):
@@ -1059,6 +1089,13 @@ class SqliteStore:
                     ):
                         persisted = replace(
                             persisted, sync_state=persisted_sync_state
+                        )
+                    if ready_issue_observed:
+                        persisted = replace(
+                            persisted,
+                            sync_state=_with_newest_ready_observation(
+                                persisted_sync_state, existing_sync_state
+                            ),
                         )
                     current_state = (existing["status"], existing["blocked_reason"])
                     expected_state_matches = (
