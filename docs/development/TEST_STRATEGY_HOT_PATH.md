@@ -629,15 +629,15 @@ effort improved before adopting further changes.
   one group: `builder` (listed Builder System directories), `deploy` (`tests/deploy` by file),
   `host-sensitive`, and `product`, which also receives every unlisted path. A new test directory
   therefore cannot fall outside the suite.
-  - `host-sensitive` holds `tests/ops`, `test_vault_multiwriter.py` and
-    `test_deploy_channel_compose_stdin.py`. They inspect host-wide process state or exact
-    descriptor counts, so they run one process at a time on their own runner. The other groups
-    run at most four pytest processes.
+  - `host-sensitive` holds `tests/ops` and `test_vault_multiwriter.py`. They inspect host-wide
+    process state or exact descriptor counts, so they run one process at a time on their own
+    runner. The other groups run at most four pytest processes.
   - `test_deploy_channel_script.py` runs as the exact collected-node units of
     `scripts/plan_full_suite_node_shards.py`, which also verifies one result for each node.
   - The selection remains `not pg and not alpha_llm and not eval`, including E2E and the other
-    marker classes omitted on the PR path. Dependencies match the PR unit-test lane. Each
-    process keeps the 120-second thread watchdog.
+    marker classes omitted on the PR path. Dependencies match the PR unit-test lane plus
+    `pytest-xdist`; `PYTHON` and `PYTHONPATH` stay unset, as they are there. Each process keeps
+    the 120-second thread watchdog.
   - Each job has a 50-minute step limit and a 60-minute job limit. When a group approaches the
     limit, move shards between groups; do not only raise the limit. The former single 3.12 job
     reached the limit in every run from 2026-10-15 to 2026-12-29, which hid real failures.

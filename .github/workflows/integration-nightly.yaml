@@ -70,9 +70,6 @@ jobs:
         # an unlisted directory falls through to product.
         group: [product, builder, deploy, host-sensitive]
     env:
-      PYTHONPATH: ${{ github.workspace }}
-      # Keep nested Make/bootstrap producers on the interpreter set up below.
-      PYTHON: python
       STORE_BACKEND: memory
       LLM_PROVIDER: mock
       REASONING_PROVIDER: mock
@@ -99,10 +96,12 @@ jobs:
 
       - name: Install Python deps
         run: |
-          # Same test dependencies as the PR unit-test lane.
+          # Same test dependencies as the PR unit-test lane, plus xdist for the
+          # parallel-mode DSN guard proofs that only this suite runs.
           python -m pip install -U pip
           pip install -r requirements.txt
           pip install -r dev-requirements.txt
+          pip install pytest-xdist
 
       - name: Install standalone sidecar test dependencies
         run: |
@@ -140,7 +139,7 @@ jobs:
             case "$1" in
               # These inspect host-wide process state or exact descriptor
               # counts, so they need a runner without parallel pytest processes.
-              tests/ops|tests/invariants/test_vault_multiwriter.py|tests/deploy/test_deploy_channel_compose_stdin.py)
+              tests/ops|tests/invariants/test_vault_multiwriter.py)
                 echo host-sensitive ;;
               tests/deploy/*) echo deploy ;;
               tests/builderops|tests/conftest_guards|tests/dispatcher|tests/governance|tests/release_channels|tests/scripts)

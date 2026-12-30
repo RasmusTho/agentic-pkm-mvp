@@ -1963,7 +1963,6 @@ def test_full_suite_shards_retain_failure_logs(tmp_path: Path, mode: str, failin
 NIGHTLY_GROUPS = ("product", "builder", "deploy", "host-sensitive")
 NIGHTLY_HOST_SENSITIVE = {
     "tests/ops", "tests/invariants/test_vault_multiwriter.py",
-    "tests/deploy/test_deploy_channel_compose_stdin.py",
 }
 
 
@@ -2188,7 +2187,11 @@ def test_nightly_memory_producer_respects_qualified_eval_lane() -> None:
     )
     suite = next(step for step in job["steps"] if step.get("name") == "Full test suite (memory, not pg)")
 
-    assert job["env"]["PYTHON"] == "python"
+    # Either variable reroutes tests that supply their own interpreter or app root.
+    assert not {"PYTHON", "PYTHONPATH"} & set(job["env"])
+    # Without xdist the production-DSN guard proofs skip in every CI lane.
+    deps = next(step for step in job["steps"] if step.get("name") == "Install Python deps")
+    assert "pip install pytest-xdist" in deps["run"].splitlines()
     assert checkout["with"] == {"fetch-depth": 0}
     assert install["run"] == (
         "pip install --requirement mimer-mcp-sidecar/requirements.txt\n"
