@@ -202,6 +202,7 @@ def _fake_compose_harness(tmp_path: Path, extra_env: dict[str, str]) -> tuple[su
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root),
             "REAL_PYTHON3": _REAL_PYTHON3,
+            "PYTHON": "python3",
             **extra_env,
         },
         check=False,
@@ -442,6 +443,7 @@ def test_producer_fails_closed_on_empty_inventory(tmp_path: Path) -> None:
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root_empty),
             "REAL_PYTHON3": _REAL_PYTHON3,
+            "PYTHON": "python3",
         },
         check=False,
     )
