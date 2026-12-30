@@ -142,7 +142,7 @@ Every surfaced item answers, without opening another product:
 
 The default view hides Issues, PRs, SHAs, workers, leases, worktrees, provider sessions, and raw
 source graphs. They remain available as progressive technical detail and source links. The owner
-must not understand CKM, DDO, BuilderOps, dispatcher, GitHub, or CI as separate products to use the
+must not understand CKM, BuilderOps, dispatcher, GitHub, or CI as separate products to use the
 core flow.
 
 devUI may render a **Delivery Graph Projection**: a read-time, rebuildable composition of existing
@@ -156,7 +156,7 @@ the three zones cannot answer.
 The versioned devUI composition envelope declares when the view was composed and, for every provider
 claim it uses, the source identity, source-specific snapshot or reference, watermark or
 `captured_at`, completeness, and any typed refusal or withdrawal reason. It is rebuilt from CKM,
-BuilderOps/DDO, GitHub, Git/worktree, CI, review, merge, dispatcher, and receipt evidence at read
+BuilderOps, GitHub, Git/worktree, CI, review, merge, dispatcher, and receipt evidence at read
 time. A missing, stale, refused, or unlinked input remains visible as that source's condition; the
 envelope must never replace it with an inferred link, zero, empty result, or durable cache.
 
@@ -167,7 +167,7 @@ them into a universal object hierarchy or a shared lifecycle state machine.
 | --- | --- |
 | Meaning and scope | Owner docs, ADRs, task specifications, GitHub Issues, and `IssueScope` |
 | Delivery proposal and approval | `DeliveryRequest`, `DeliveryPreview`, `ApprovalEvidence`, and `DeliveryInitiation.v2` |
-| Execution | DDO plan/reducer, attempts, typed reducer effects, worker context/invocation/result contracts, BuilderOps journal/outbox |
+| Execution | Workflow receipts, attempts, worker context/invocation/result contracts, BuilderOps journal/outbox |
 | Result facts | GitHub/Git/CI/review/merge readback and typed receipts |
 | Capability learning | CKM-derived/provenance-bound evidence and BuilderOps retrospective records |
 | Owner view | This read-only, rebuildable composition envelope |
@@ -252,7 +252,7 @@ The following decision-science rules are binding presentation constraints:
   the owner to ignore the surface. An item enters this zone only with a named owner authority
   category; missing or ambiguous technical evidence remains a system block in **Now**.
 - **Decision support is organized around the owner's goal, not subsystem topology.** CKM,
-  BuilderOps, DDO, agents, and GitHub appear as evidence sources, never as the primary navigation.
+  BuilderOps, agents, and GitHub appear as evidence sources, never as the primary navigation.
 - **The selected context stays spatially and semantically stable.** Cockpit, detail, command, run,
   and receipt preserve the same subject, goal, scope, and evidence frame so the owner does not have
   to remember or mentally rejoin them.
@@ -354,9 +354,8 @@ outcome language, remain visibly separate from links and read-only analysis, and
 A proposal answers: goal, affected capability or bounded work, evidence, included and excluded
 scope, dependencies, risk/cost/uncertainty, delivery meaning, and consequences of waiting.
 
-This belongs to the planned DDO-06 `DeliveryRequest.v1` and `DeliveryPreview.v1` path. These are
-specified target contracts, not delivered building blocks. devUI must not introduce a parallel
-intention type.
+The workflow supplies the exact proposal and preview. The retired DDO-06 design (#4169)
+is historical. devUI must not introduce a parallel intention type.
 
 Approval binds the exact request, preview, current source freshness, and acceptance profile. If any
 of these change, a new preview and approval are required. A devUI button is never authority itself:
@@ -379,9 +378,9 @@ the same. A durable “tried by you” receipt remains a separate future decisio
 | **Your decision is needed** | A named canonical Human Exception category reserves the decision for the owner. |
 | **Blocked by evidence or system** | Required evidence, a dependency, conflicting/ambiguous technical authority, or safe recovery is missing. |
 
-Exhausted retries or a difficult technical error are not, by themselves, owner decisions. DDO-04
-currently routes `authority_conflict` and Issue-contract drift to `owner_decision`; DDO-06 must bind
-each case to a canonical Human Exception or reclassify it before devUI can render owner language.
+Exhausted retries or a difficult technical error are not, by themselves, owner decisions.
+Only a named Human Exception can route a conflict or Issue-contract drift to the owner.
+Otherwise the system reports the technical block.
 
 | Source state | Owner presentation | Decision consequence |
 | --- | --- | --- |
@@ -405,9 +404,9 @@ devUI must not create a durable cache over BuilderOps Cockpit live reads.
 | Capabilities, evidence, gaps, candidates, freshness | CKM; always derived and non-authoritative |
 | Work in motion, delivered, flawed, forgotten | BuilderOps Cockpit read-time join and its sources; internal provider, not owner destination |
 | Queue, claim, lease, and activity evidence | Dispatcher and Signboard data contracts; Signboard UI remains operational/diagnostic, not owner navigation |
-| Proposal and exact preview | DDO request and plan compiler |
+| Proposal and exact preview | The selected workflow’s request and preview |
 | Approval, initiation request, typed lifecycle-command admission | Separately authenticated action boundary within devUI |
-| Legal transitions and next effect | DDO reducer |
+| Legal transitions and next effect | The approved workflow’s transition rules |
 | Journal, fencing, idempotency, reconciliation, run view, outbox/effect adapters, receipts | BuilderOps control plane |
 | Issue, PR, SHA, CI, review, merge, closure truth | GitHub, Git/worktree, dispatcher, verification chain |
 | Model/provider/reasoning and honest degradation | Model Access Substrate, ADR-0064 |
@@ -458,7 +457,7 @@ layer, but it never inherits the selected Focus subject or joins its authority.
 | **Docs/spec authority** | Exposes the governing source and freshness as orientation, not copied authority. | Reveals normative, target, proposal, and historical roles with exact source links. | Routes proposed authority changes through the existing docs/design promotion and PR boundary. | Orients over document role, owner, lifecycle, freshness, and explicit gaps. | Repo owner docs and accepted ADRs own the claim; continue through docs governance, authoring, or a source-anchored Issue. |
 | **Contract/backlog** | Shows bounded work and honest ready/blocked state without making Project state authoritative. | Presents the Issue contract, exclusions, dependencies, and `Verify:` ledger for one subject. | Starts only an existing governed pickup/delivery route and returns its receipt. | Shows contract coverage and malformed or missing contracts without becoming a backlog. | GitHub Issues and canonical validators own executable scope; readiness repair, claim, or explicit deferral is next. |
 | **Routing/claim** | Shows that work can continue, is leased, or is collision-blocked in owner language. | Exposes exact claim and branch/worktree evidence only under deeper detail. | Offers only transitions admitted by the owning dispatcher/workflow and returns readback. | Shows adapter/capability coverage and route deviations from declared policy. | Dispatcher leases plus GitHub labels and receipts own coordination; `issue-to-code` or the owning workflow decides next. |
-| **Execution** | Shows active work, safe continuation, or a typed system stop without making agents navigation. | Keeps worktree, worker, run, and provider observations subordinate to the selected subject and explicit correlation. | Presents legal controls only through the authenticated action boundary; every effect returns existing workflow evidence. | Shows bounded execution capabilities and observed routes, never provider sessions as work identity. | Git/worktree, DDO, BuilderOps, and workflow receipts own execution; the existing reducer/workflow transition is next. |
+| **Execution** | Shows active work, safe continuation, or a typed system stop without making agents navigation. | Keeps worktree, worker, run, and provider observations subordinate to the selected subject and explicit correlation. | Presents legal controls only through the authenticated action boundary; every effect returns existing workflow evidence. | Shows bounded execution capabilities and observed routes, never provider sessions as work identity. | Git/worktree, BuilderOps and workflow receipts document execution. The workflow owns the next transition. |
 | **Verification/evidence** | Separates fresh, partial, stale, refused, and unknown proof from completion. | Preserves AC-to-`Verify:` evidence, exact SHA, CI/review state, freshness, and limitations. | Returns the terminal receipt into the same subject context; no success is inferred from a partial signal. | Shows assurance coverage and explicitly correlated deviations without inventing severity. | Tests, CI, review, GitHub/Git readback, and receipts own proof; repair, re-review, merge, or remain blocked. |
 | **Closure/spec feedback** | Distinguishes merged, delivered, available, **Ready to try**, tried, and accepted. | Shows closure attribution, owner-doc outcome, supersession, and remaining feature validation. | Returns merge/closure and post-merge writeback receipts before another governed step. | Shows whether routes closed their Issue, docs, and transition-debt loops. | GitHub closure, dispatcher completion, parent validation, and post-merge receipts own closure; unresolved feedback returns to its source. |
 | **Learning/improvement** | Surfaces only bounded, source-linked improvement signals affecting the current picture. | Shows divergence, evidence, disposition, and owning upstream artifact. | Routes through existing LearningSignal, retrospective, promotion, Issue, or discard paths; never runtime/user memory. | Orients over learning and TCD coverage, missing dispositions, and reevaluation evidence. | BuilderOps learning records and governed repo writeback own Builder learning; capture and disposition is next. |
@@ -603,7 +602,7 @@ outcome intact and the view unavailable until source readback/rebuild succeeds. 
 launch remains `ambiguous` with its governed recovery/readback path and creates neither a trial nor
 acceptance fact.
 
-The first admitted non-DDO handoff is the existing Start Model Inquiry path. The proposal names the
+The first admitted handoff is the existing Start Model Inquiry path. The proposal names the
 exact question artifact, source refs, destination workflow, expected receipt, expiry, and explicit
 non-effects. The authenticated action boundary performs the one launch; the artifact-first workflow
 returns `inquiry_id`, `final_state`, `terminal_receipt_id`, and `human_readable_report`. A provider
@@ -990,7 +989,8 @@ Delivered now:
 - admitted local GET `/api/devui/overview`, rebuilding live composition once and invoking the
   delivered Overview composer with only trusted, source-ordered Cockpit `working` candidates,
   delivered by #4744 / PR #4772 and #4834;
-- DDO-01 through DDO-04 fast lane, contracts, plan compiler, reducer, and WorkerRuntime seam; and
+- the independent fast lane and shared delivery contracts from #4164 and #4165. The unused
+  compiler, reducer and runner from #4166 and #4167 were removed when #4163 was retired;
 - BSC-01 through BSC-03 pure, nonvisual inventory, workflow/capability, and coverage/deviation
   composers; the [Builder System Control ledger](DEVUI_BUILDER_SYSTEM_CONTROL/README.md#current-to-target-truth)
   owns their partial scope;

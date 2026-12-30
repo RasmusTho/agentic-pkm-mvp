@@ -142,8 +142,7 @@ Separate follow-on work must prove Linux isolation and protected effect boundari
 then qualify the actual host, executable, profile and live operation under the applicable operator
 and source gates. Real owner controls require their own proved semantics and acceptance, and a real
 owner trial and outcome remain separate from repository tests or an isolated pilot. No stage alone
-implicitly authorizes the next. Full DDO completion is not a prerequisite for an independently
-admitted safe owner workflow: #4168 and #3604 retain their own effects and reconciliation scope.
+implicitly authorizes the next. The DDO plan (#4163) was retired. Post-merge reconciliation remains with #3604.
 Normal user-facing operation and host activation retain their separate design and acceptance gates.
 
 ### L0 root — Governed Builder System Delivery & Operations System
@@ -764,7 +763,7 @@ owner, freshness, limitation, and next legal workflow step.
 | **Docs/spec authority** | Governing source, role, owner, lifecycle, freshness, and subordinate references. | Existing docs/design promotion and PR route only. | Governance-document map and authority gaps. | Repo owner docs/ADRs; docs governance/authoring or a source-anchored Issue. |
 | **Contract/backlog** | Bounded Issue scope, dependencies, readiness, exclusions, and `Verify:` ledger. | Existing claim/delivery workflow and receipt only. | Contract coverage and malformed/missing contracts, never a parallel backlog. | GitHub Issue plus contract validator; readiness repair, claim, or deferral. |
 | **Routing/claim** | Owner-language continuation, lease, collision, or system block; technical detail stays deeper. | Only lifecycle transitions admitted by the owning workflow. | Versioned adapters, bounded capabilities, route coverage, and deviations. | Dispatcher lease plus GitHub labels/receipts; `issue-to-code` or the named route. |
-| **Execution** | Explicitly correlated work/run observations subordinate to the selected subject. | Authenticated legal control and existing effect/receipt contract. | Capability and observed-route orientation; sessions remain provenance. | Git/worktree, DDO, BuilderOps, and workflow receipts; existing reducer/workflow step. |
+| **Execution** | Explicitly correlated work/run observations subordinate to the selected subject. | Authenticated legal control and existing effect/receipt contract. | Capability and observed-route orientation; sessions remain provenance. | Git/worktree, BuilderOps and workflow receipts. The executing workflow owns the next step. |
 | **Verification/evidence** | Exact AC/`Verify:` proof, SHA, CI/review, freshness, refusals, and limitations. | Terminal proof or repair/re-review/merge outcome, never inferred completion. | Assurance coverage and source-correlated deviations without invented severity. | Tests, CI, review, Git/GitHub, receipts; repair, re-review, merge, or block. |
 | **Closure/spec feedback** | Separate merged, delivered, available, **Ready to try**, tried, accepted, owner-doc, and parent-validation facts. | Closure/writeback receipt returned to the same subject. | Delivery-route closure and transition-debt coverage. | GitHub/dispatcher/parent/post-merge owners; close or return feedback to its source. |
 | **Learning/improvement** | Source-linked divergence or improvement affecting the subject, not a generic score. | Existing LearningSignal, retrospective, promotion, Issue, or discard route. | Learning/TCD coverage and undispositioned signals. | BuilderOps learning and governed repo writeback; capture and disposition. |
@@ -848,9 +847,8 @@ carrier contract above supplies qualification requirements; it does not activate
 ### Execution-control composition
 
 The stable work identity is the existing repository, Issue, claim, worktree, PR, and evidence chain.
-Where the governed DDO worker seam is used, `WorkerContextPack` and `WorkerInvocation` bind execution
-to its run, plan, effect, Issue, base-head, context-pack, and runtime-target authority; durable binding
-through worktree, PR, and terminal evidence remains target work. Codex sessions, host processes,
+The shared worker schemas still describe the evidence linking a worker to its Issue and base
+revision. The retired DDO runner supplies no live execution evidence. Codex sessions, host processes,
 provider sessions, and runtime observations are provenance and operational evidence only, not work or
 delivery authority. A missing or unread execution source remains explicit `unknown` and cannot create,
 select, advance, duplicate, or close work. This constraint does not claim that global multi-host
@@ -893,7 +891,7 @@ Read-only GitHub evidence used:
 | Component | Status | Current artifact(s) | Responsibility | Inputs | Outputs | Mutation authority | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | intent capture | partially_implemented | Docs, issues, `AGENTS.md`, `docs/DOCS_INDEX.md` | Capture strategy and constraints as repo-governed artifacts | Human intent, owner docs | Docs, issues, decisions | PR or GitHub issue | [AGENTS.md :: Agency default], [docs/DOCS_INDEX.md:11-17] |
-| Product Owner development experience (`devUI`) | accepted_target; read sources partially implemented | `docs/DEVUI.md`, CKM Direction B, BuilderOps Cockpit, DDO-06 | Present one coherent see → decide → act → verify flow while preserving separate evidence, auth, execution, and delivery authorities | CKM/read registry/run/receipt projections plus exact owner actions | Owner-readable state, typed requests, decisions, and receipts | None in the shell; CKM is read-only and every action routes through its owning authenticated contract | [docs/DEVUI.md:30-80], [docs/DEVUI.md:116-168], [docs/DEVUI.md:219-270], [docs/DETERMINISTIC_DELIVERY_ORCHESTRATION/CONNECT_CKM_INITIATION_AND_DELIVERY_RECEIPTS.md:17-57] |
+| Product Owner development experience (`devUI`) | accepted_target; read sources partially implemented | `docs/DEVUI.md`, CKM Direction B, BuilderOps Cockpit | Present one coherent see → decide → act → verify flow while preserving separate evidence, auth, execution, and delivery authorities | CKM/read registry/run/receipt projections plus exact owner actions | Owner-readable state, typed requests, decisions, and receipts | None in the shell; CKM is read-only and every action routes through its owning authenticated contract | [docs/DEVUI.md:30-80], [docs/DEVUI.md:116-168], [docs/DEVUI.md:219-270], [docs/DETERMINISTIC_DELIVERY_ORCHESTRATION/CONNECT_CKM_INITIATION_AND_DELIVERY_RECEIPTS.md:17-57] |
 | docs/spec authority | implemented | `docs/DOCS_INDEX.md`, owner docs, SBS docs | Route doc authority and conflict resolution | Docs tree | Owner-doc truth and routing | Docs PR | [docs/DOCS_INDEX.md:1-17], [docs/DOCS_INDEX.md:80-90] |
 | docs index | implemented | `docs/DOCS_INDEX.md` | Stable role map and reading order | Repo docs | Role and owner routing | Docs PR | [docs/DOCS_INDEX.md:1-17], [docs/DOCS_INDEX.md:48-90] |
 | owner docs | implemented | `docs/ARCHITECTURE.md`, `docs/STATUS.md`, subsystem docs, contracts | Current shipped truth and contract ownership | Code, PRs, accepted delivery | Current-state claims | PR | [docs/architecture/SBS_OPERATING_MODEL.md:332-342] |
@@ -1180,7 +1178,7 @@ TCD policy, agent adapters, and general-delivery launcher defaults remain operat
 
 The canonical policy owner is this Builder System process architecture. A future versioned,
 provider-neutral execution-routing contract and pure resolver should be implemented adjacent to the
-Deterministic Delivery Orchestration plan/compiler contracts. Consumers may expose or persist the
+shared delivery contracts. Consumers may expose or persist the
 decision, but must not independently redefine it:
 
 | Surface | Target responsibility | Explicit non-responsibility |

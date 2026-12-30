@@ -16,8 +16,8 @@ Make Builder a usable standalone Product Owner platform on TARS VM `bob-1` (VM I
 addressed second consumer repository. The owner clarified that an LLM is welcome wherever it
 improves overview and control, and determinism is secondary to that usable outcome. LLM-assisted
 explanation, synthesis and bounded agent workflows are admitted design direction; exact
-authorization, source/effect identity and truthful readback remain binding. Completing the entire
-DDO portfolio is not a first-release gate.
+authorization, source/effect identity and truthful readback remain binding. The former DDO
+proposal (#4163) is retired.
 
 This specification owns only the gaps and aggregate acceptance identified in the [audit](../audits/BUILDER_SYSTEM_VISION_DELIVERY_2026-09-07.md). Existing infrastructure, DevUI, action, delivery and design owners are reused. It adds no task store, source registry, graph authority, universal score or second workflow engine. Source extraction and multi-tenancy are out of scope.
 
@@ -35,7 +35,7 @@ Serial pickup is the default. FCA-04 can run independently of the first two gove
 | #5405 [FCA-06 — Qualify a second consumer repository](QUALIFY_SECOND_CONSUMER_REPOSITORY.md) | Implemented production-composed conformance harness, read-only validator and incomplete second-consumer pilot procedure | Finite hub/Bifrost/third-repository proof; live #3793/#5181 qualification, concrete host candidate/transport/bootstrap, authenticated M2 UI, consumer preparation and operation recovery remain parent gates. |
 | #5406 [FCA-07 — Prepare composed owner acceptance](PREPARE_COMPOSED_OWNER_ACCEPTANCE.md) | Implemented pre-merge composed harness, read-only receipt validator and explicit incomplete operator plan | Consumes FCA-03, FCA-05 and protected hub Issue-delivery/readback seams. #5405 live second consumer, #4749/#5181 and explicit owner acceptance remain incomplete parent gates; fixture success cannot pass them. |
 
-FCA-02 is a contract-enrichment task, not authorization to invent a source store. FCA-05 pickup requires its exact accepted producer/source/action contracts and the selected operation's external admission/readback prerequisites. FCA-05 implements the four producers and outcome read transport; runtime activation still requires source admission. FCA-03 delivered independently using existing admitted sources; it emits interpretations/proposals rather than canonical owner facts. Amend affected specs and live Issues before pickup. The bounded admission contract below separates the first inquiry seam from #4169's DDO bridge; neither this contract nor an inquiry supplies an owner outcome or an Issue-delivery operation.
+FCA-02 is a contract-enrichment task, not authorization to invent a source store. FCA-05 pickup requires its exact accepted producer/source/action contracts and the selected operation's external admission/readback prerequisites. FCA-05 implements the four producers and outcome read transport; runtime activation still requires source admission. FCA-03 delivered independently using existing admitted sources; it emits interpretations/proposals rather than canonical owner facts. Amend affected specs and live Issues before pickup. The bounded admission contract below defines the first inquiry separately from Issue delivery; neither this contract nor an inquiry supplies an owner outcome or an Issue-delivery operation.
 
 ### Contract-repair tasks
 
@@ -57,7 +57,6 @@ breakdown follows their accepted results.
 The [task contract](DEFINE_BOUNDED_ACTION_ADMISSION.md) is realized by
 [Bounded action admission](#bounded-action-admission) and the finite interaction table below.
 This is a target contract under existing owners, not runtime implementation or activation.
-#4169 retains DDO-specific request/compiler/reducer/CKM ownership.
 
 #### FCA-09 — Owner outcome contract repair
 
@@ -75,7 +74,7 @@ The [dependency graph](../plans/DEVUI_IMPLEMENTATION.md#dependency-graph) is the
 owner. FCA-06/07 own reusable harnesses, validators and procedures; they do not wait for the live
 evidence those procedures will later collect. Their actual external production seams must exist
 before the child can test them. #4697 owns the first inquiry seam; it does not deliver a separately
-approved Issue workflow or FCA-05's outcome writer. #4169/#4170 apply only when DDO is selected.
+approved Issue workflow or FCA-05's outcome writer.
 Removing #5181/#4749 live scheduling edges removes no #5399 acceptance obligation: complete-system
 identity/authority, real second-consumer effects, and explicit owner trial/acceptance remain required.
 
@@ -89,7 +88,6 @@ identity/authority, real second-consumer effects, and explicit owner trial/accep
 | #4741 / #4749 | Stage A read-only deployment and owner pilot | A usable first read surface and its owner observations |
 | #4693 / #4695 / #4697 | Focus/Conversation design and first inquiry command | Contextual reasoning and actual first command, through existing action owner |
 | #4982 | Unified owner experience and BSC design handoff | Follow-up execution slices for rich Focus, BSC and progressive disclosure; design alone does not satisfy implementation |
-| #4163 / #4168 / #4169 / #4170 / #4466 | DDO effects, initiation, recovery/TCD and retry | Reuse where selected; deepen unattended delivery without blocking an admitted agent-led owner-control MVP |
 | #3604 / #4897 / #4893 | Closure and post-effect recovery integration | Actual selected workflow's terminal truth and recovery; no second queue |
 | #5177 | Model-aware execution routing | Optional controlled optimization; configured LLM use is permitted before this whole epic completes |
 
@@ -104,8 +102,7 @@ implemented support. For the first inquiry, FCP-04 implements the
 [finite skill facade and host protocol](../BUILDEROPS_MODEL_INQUIRY/README.md#approved-inquiry-operation-interface),
 including authenticated control verbs, reserved identity propagation and one runtime cleanup
 implementation. This repo-local implementation contract is not permission to inspect/change the
-live host wrapper, credentials or deployment. The complete DDO portfolio is required only for
-operations that use DDO.
+live host wrapper, credentials or deployment.
 
 ### Service and destination responsibilities
 
@@ -168,7 +165,6 @@ Report `stop_support: unsupported`; Hold before invocation makes no call. Do not
 lock-release or cleanup operation. If a later selected workflow explicitly supports stop, record its
 request and destination acknowledgement separately from observed termination. A supported request
 can be refused, late or still pending; acknowledgement alone never proves termination or rollback.
-For DDO, typed lifecycle commands and their lawful outcomes remain in #4169's reducer/effect owners.
 
 <!-- anchor: FCA-ID-01 -->
 ### First approved Issue-delivery operation
@@ -208,7 +204,7 @@ the image smoke check instantiates the launcher preflight against those packaged
 Those instructions require the worker to self-claim and perform `issue-to-code`, `publish-pr`,
 `verification-and-closure`, owner-doc reconciliation and closeout. This is a full delivery worker,
 not an edit-only worker. Agent reasoning and bounded execution remain permitted under DP-02C;
-neither deterministic orchestration nor full DDO is a universal M2 prerequisite.
+the selected workflow must supply its own evidence of delivery.
 
 **Fresh execution and compatibility.** FCA-ID-B validates the actual executing workflow bytes,
 including `issue_delivery_operation.py` and its approval/live-binding/effect helpers, against the
@@ -487,8 +483,7 @@ real authorized Issue delivery, independently read back, followed by actual owne
 accept/reject under FCA-09. Supervised operation and visible manual handoffs are allowed; neither
 source publication nor a composed fixture qualifies the live journey. FCA-06/07 pickup still needs
 the particular implemented seams they consume. Full #5399/M4 platform and second-consumer criteria
-remain unchanged. This operation consumes no DDO bridge/reducer; selecting DDO later retains
-#4169/#4170 and their effect owners rather than borrowing their authority here.
+remain unchanged.
 
 ## Cross-Task Invariants / Interaction Safety
 

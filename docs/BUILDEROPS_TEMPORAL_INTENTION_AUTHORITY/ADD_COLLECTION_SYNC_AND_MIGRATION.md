@@ -14,6 +14,8 @@ capability_rationale: "External sources, cross-host delivery, migration, and exa
 
 # Add Governed Collection, Cross-Host Behavior, And Migration
 
+> Closed as not planned with [the parent plan](README.md) (#4375). The original task and verification steps below are historical.
+
 ## Purpose
 
 Introduce a bounded source and historical-data path only after a separate owner decision selects

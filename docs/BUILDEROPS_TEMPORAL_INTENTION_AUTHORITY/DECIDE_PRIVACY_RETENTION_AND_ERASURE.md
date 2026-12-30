@@ -14,6 +14,8 @@ capability_rationale: "Privacy, retention, deletion, and identifier authority ha
 
 # Decide Privacy, Retention, And Erasure Authority
 
+> Preflight completed before retirement of [the parent plan](README.md) (#4375). The original task and verification steps below are historical.
+
 ## Purpose
 
 Resolve the policy questions that ADR-0065 deliberately leaves undecided before any content-bearing

@@ -14,6 +14,8 @@ capability_rationale: "Explicit state machine spanning claims, workers, CI, revi
 
 # Advance Delivery Runs Deterministically
 
+> Retired after delivery with [the parent plan](README.md) (#4163). The original task and verification steps below are historical.
+
 ## Purpose
 
 Replace the prompt-driven plan/dispatch/wait/verify loop with one deterministic transition
