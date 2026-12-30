@@ -43,6 +43,19 @@ def test_project_dependencies_are_checked_independently_from_requirements():
         environment.check_project(LOCK, project.replace(">=3.12", ">=99"))
 
 
+def test_committed_lock_covers_repository_manifests():
+    """Fails when a dependency change leaves the lock stale.
+
+    Refresh it as described in docs/development/DEV_WORKFLOW.md :: OpenHands factory owner trial.
+    """
+    root = environment.LOCK.parents[2]
+    lock = environment.LOCK.read_bytes()
+    environment.check_requirements(
+        lock, {name: (root / name).read_text() for name in ("requirements.txt", "dev-requirements.txt")}
+    )
+    environment.check_project(lock, (root / "pyproject.toml").read_text())
+
+
 def test_incomplete_preparation_cannot_be_used(tmp_path, monkeypatch):
     monkeypatch.setattr(environment, "_platform", lambda: None)
     path = tmp_path / "test-environments" / hashlib.sha256(LOCK).hexdigest()
