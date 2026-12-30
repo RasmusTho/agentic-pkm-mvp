@@ -211,6 +211,7 @@ def _wrapper_run(
         "FAIL_CUTOVER": str(fail_cutover),
         "VERIFY_CUTOVER": str(verify_cutover),
         "REAL_PYTHON": sys.executable,
+        "PYTHON": "python3",
     }
     env.pop("MVR03_PRINCIPAL_CUTOVER", None)
     env.pop("MVR03_PRINCIPAL_LOOPBACK_LISTENER", None)
