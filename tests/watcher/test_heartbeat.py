@@ -61,3 +61,71 @@ def test_registry_heartbeat_includes_watchers(tmp_path: Path) -> None:
     assert payload["watchers"]["panel"]["scope_glob"] == scope_glob
     assert payload["watchers"]["ingest"]["emitted_total"] == 1
     assert "pid" in payload
+
+
+def test_reader_sees_complete_heartbeat_during_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    target = tmp_path / "heartbeat.json"
+    target.write_text('{"ticks": 0}', encoding="utf-8")
+    observed: list[str] = []
+    original_open = Path.open
+    original_replace = os.replace
+
+    def observe_open(self: Path, mode: str = "r", *args: object, **kwargs: object):
+        handle = original_open(self, mode, *args, **kwargs)
+        if self == target and "w" in mode:
+            observed.append(target.read_text(encoding="utf-8"))
+        return handle
+
+    def observe_replace(src: object, dst: object, *args: object, **kwargs: object):
+        if Path(dst) == target:
+            observed.append(target.read_text(encoding="utf-8"))
+        result = original_replace(src, dst, *args, **kwargs)
+        if Path(dst) == target:
+            observed.append(target.read_text(encoding="utf-8"))
+        return result
+
+    monkeypatch.setattr(Path, "open", observe_open)
+    monkeypatch.setattr(os, "replace", observe_replace)
+    write_runtime_heartbeat(path=target, ticks=1, changed=0, errors=0)
+    assert observed
+    assert [json.loads(snapshot)["ticks"] for snapshot in observed] == [0, 1]
+
+
+def test_concurrent_writers_publish_distinct_complete_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    target = tmp_path / "heartbeat.json"
+    target.write_text('{"ticks": 0}', encoding="utf-8")
+    barrier = Barrier(2, timeout=5)
+    lock = Lock()
+    sources: list[Path] = []
+    original_replace = os.replace
+
+    def publish(src: object, dst: object) -> None:
+        source = Path(src)
+        with lock:
+            sources.append(source)
+        assert json.loads(source.read_text(encoding="utf-8"))["ticks"] in (1, 2)
+        assert source.stat().st_mode & 0o777 == 0o666
+        barrier.wait()
+        original_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", publish)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(write_runtime_heartbeat, path=target, ticks=tick, changed=0, errors=0)
+            for tick in (1, 2)
+        ]
+        for future in futures:
+            future.result(timeout=10)
+    assert len(set(sources)) == 2
+    assert json.loads(target.read_text(encoding="utf-8"))["ticks"] in (1, 2)
+    assert list(tmp_path.iterdir()) == [target]

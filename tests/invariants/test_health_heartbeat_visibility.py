@@ -281,19 +281,17 @@ def test_unrecoverable_permission_error_is_logged_not_silent(
     watcher_heartbeat = heartbeat_dir / "watcher_heartbeat.json"
     watcher_heartbeat.write_text(json.dumps({"ts": 1.0, "stale": True}), encoding="utf-8")
 
-    def _deny_write(self: Path, *args: object, **kwargs: object) -> None:
-        raise PermissionError(13, "Permission denied", str(self))
+    def _deny_replace(src: object, dst: object) -> None:
+        raise PermissionError(13, "Permission denied", str(dst))
 
-    def _deny_unlink(self: Path, *args: object, **kwargs: object) -> None:
-        raise PermissionError(13, "Permission denied", str(self))
-
-    monkeypatch.setattr(Path, "write_text", _deny_write)
-    monkeypatch.setattr(Path, "unlink", _deny_unlink)
+    monkeypatch.setattr(os, "replace", _deny_replace)
     monkeypatch.setenv("WATCHER_HEARTBEAT_PATH", str(watcher_heartbeat))
 
-    # Must not raise — the caller (watcher tick loop) cannot crash-loop on a
-    # heartbeat write failure.
+    # The caller cannot crash-loop on a heartbeat write failure. The old
+    # heartbeat and the directory must remain intact after a refused replace.
     write_runtime_heartbeat(ticks=1, changed=0, errors=0)
+    assert json.loads(watcher_heartbeat.read_text(encoding="utf-8"))["stale"] is True
+    assert list(heartbeat_dir.iterdir()) == [watcher_heartbeat]
 
     assert any(
         record.levelno >= logging.ERROR and "self-heal FAILED" in record.message
