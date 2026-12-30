@@ -371,6 +371,7 @@ services:
       instance-state-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    init: true
     healthcheck:
       test: ["CMD-SHELL", "python - <<'PY'\nimport os, urllib.request, sys\ntry:\n    urllib.request.urlopen(os.environ['API_HEALTHCHECK_URL'], timeout=10)\n    sys.exit(0)\nexcept Exception:\n    sys.exit(1)\nPY"]
       interval: 15s
@@ -620,6 +621,7 @@ services:
       instance-state-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    init: true
     healthcheck:
       test: ["CMD-SHELL", "python -c \"from app.heimdal.capture_runtime import CaptureRuntimeConfig; from app.heimdal.raw_store import resolve_raw_store_key; CaptureRuntimeConfig.from_env(); resolve_raw_store_key()\""]
       interval: 30s
@@ -655,6 +657,7 @@ services:
       api:
         condition: service_healthy
     restart: unless-stopped
+    init: true
     healthcheck:
       test: ["CMD-SHELL", "python - <<'PY'\nimport os, urllib.request, sys\nport = os.environ.get('PORT', '8111')\ntry:\n    urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=2)\n    sys.exit(0)\nexcept Exception:\n    sys.exit(1)\nPY"]
       interval: 10s

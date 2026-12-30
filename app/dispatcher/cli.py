@@ -27,7 +27,11 @@ from app.dispatcher.config import load_paths
 from app.dispatcher.darwin_containment import select_verification_containment
 from app.dispatcher.events import JsonlEventWriter
 from app.dispatcher.models import LeaseRecord, TaskRecord
-from app.dispatcher.pickup_refresh import last_sync_status, pickup_refresh_reason
+from app.dispatcher.pickup_refresh import (
+    last_sync_status,
+    pickup_refresh_reason,
+    ready_observation_covers,
+)
 from app.dispatcher.pull_batch import pull_repositories
 from app.dispatcher.repositories import (
     RepositoryConfigurationError,
@@ -1249,11 +1253,6 @@ def _cmd_pickup_refresh(args: argparse.Namespace, store: SqliteStore) -> int:
     repo_result = batch.payload["repos"].get(args.repo)
     refreshed_task = store.get_task(args.task_id)
     observed_ready = args.task_id in batch.observed_ready_task_ids
-    task_pull_at = (
-        refreshed_task.sync_state.get("last_pull_at")
-        if refreshed_task is not None and isinstance(refreshed_task.sync_state, dict)
-        else None
-    )
     target_read_succeeded = (
         isinstance(repo_result, dict)
         and isinstance(repo_result.get("sync_result"), str)
@@ -1266,7 +1265,7 @@ def _cmd_pickup_refresh(args: argparse.Namespace, store: SqliteStore) -> int:
         and refreshed_task is not None
         and refreshed_task.repo == args.repo
         and refreshed_task.status == "ready"
-        and task_pull_at == repo_result.get("last_pull_at")
+        and ready_observation_covers(refreshed_task, repo_result.get("last_pull_at"))
     )
 
     if ready:
