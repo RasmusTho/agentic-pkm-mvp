@@ -129,3 +129,29 @@ def test_concurrent_writers_publish_distinct_complete_files(
     assert len(set(sources)) == 2
     assert json.loads(target.read_text(encoding="utf-8"))["ticks"] in (1, 2)
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_foreign_writable_target_in_sticky_directory_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import os
+    import stat
+
+    directory = tmp_path / "sticky"
+    directory.mkdir()
+    directory.chmod(0o1777)
+    target = directory / "heartbeat.json"
+    target.write_text('{"ticks": 0}', encoding="utf-8")
+    target.chmod(0o666)
+
+    def deny_foreign_replace(src: object, dst: object) -> None:
+        # Model the kernel's sticky-directory check for a foreign-owned target.
+        assert stat.S_IMODE(directory.stat().st_mode) & stat.S_ISVTX
+        assert stat.S_IMODE(target.stat().st_mode) == 0o666
+        raise PermissionError(13, "sticky directory: foreign-owned destination", str(dst))
+
+    monkeypatch.setattr(os, "replace", deny_foreign_replace)
+    write_runtime_heartbeat(path=target, ticks=1, changed=0, errors=0)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ticks": 0}
+    assert list(directory.iterdir()) == [target]
+    assert "self-heal FAILED" in caplog.text
