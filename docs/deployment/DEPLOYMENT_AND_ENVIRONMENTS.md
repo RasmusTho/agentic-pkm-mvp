@@ -1481,6 +1481,12 @@ This is a structural mismatch: any code path that lazily creates a directory und
 - **`/app/tmp`** — the shared scratch/heartbeat/outbox surface (#2991), also backed at runtime by the `runtime-tmp` named volume mounted into api/worker/watcher (mount does not imply ownership by itself; the Dockerfile still pre-creates and chmods the mount point so a fresh, unmounted `/app/tmp` — e.g. bare-metal or a container without the volume — is also writable).
 - **`/app/runtime`** — the parent of every `runtime/<subdir>/...` receipt/state path defaulted by `app/**` modules (ask synthesis, expansion-gate, agent-memory, relevance, builderops, dispatcher, orientation, panel, proposals — `git grep 'Path("runtime/'`). None of these subdirectories are tracked in git (`.gitignore` lines 51-65), so `/app/runtime` does not exist in the image at all until first write; without the fix it fails the **first** `POST /api/ask` (or any other receipt-emitting request) on every freshly recreated container with `PermissionError: runtime/activation/ask_synthesis_receipts.jsonl` (#3047).
 
+The root `instance-state-init` one-shot also migrates a stale root-owned regular
+`/app/tmp/watcher_heartbeat.json` on the shared runtime volume to the declared runtime
+UID/GID. It atomically publishes a preserved copy from private staging and refuses
+unsafe links, unexpected owners, or a source detected changing. The test overlay mounts the
+same volume at `/app/tmp-test`. Custom heartbeat paths are outside this migration.
+
 **Contract:** the `Dockerfile` bakes each such surface with `RUN mkdir -p /app/<path> && chmod 1777 /app/<path>` immediately after `COPY . .`. `chmod 1777` (world rwx + sticky bit) makes the directory writable and traversable by any uid while still preventing one uid from deleting another's files — the same property `/tmp` relies on system-wide. This is the general chokepoint for the defect class: a new root-owned runtime-writable path gets its own `mkdir -p && chmod 1777` line at that Dockerfile location rather than a bespoke per-module workaround. It applies identically to `dev`/`test`/`prod` because the image is byte-identical across channels (see the identity invariant above) — there is no per-channel variant of this fix.
 
 ## Gateways as managed units
