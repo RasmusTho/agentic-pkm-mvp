@@ -589,19 +589,15 @@ def test_cli_signboard_validate_fails_loud_on_findings(
 def test_signboard_root_is_single_sourced() -> None:
     """The board-root default is spelled in exactly one place.
 
-    Three independent resolutions of the Signboard root (the API route, the
-    full-stack launcher, and the vault-relative dispatcher default) is the
-    divergence #4198 removes. The launchers must derive from
-    ``default_signboard_root`` instead of carrying a home-relative literal of
-    their own. Since #4401 the API route resolves no root at all — it serves the
-    board from the dispatcher store — so it carries neither the literal nor a
-    resolution of its own.
+    Independent resolutions of the Signboard root (the full-stack launcher and
+    the vault-relative dispatcher default) is the divergence #4198 removes. The
+    launchers must derive from ``default_signboard_root`` instead of carrying a
+    home-relative literal of their own.
     """
     repo_root = Path(signboard_module.__file__).resolve().parents[2]
     literal = "BuilderOpsVault"
 
     for relative in (
-        "app/api/routes/signboard.py",
         "scripts/start_full_system.sh",
         "scripts/export_runtime_env.sh",
         "scripts/lib/signboard_root.sh",
@@ -612,15 +608,8 @@ def test_signboard_root_is_single_sourced() -> None:
     assert literal in Path(signboard_module.__file__).read_text(encoding="utf-8")
 
 
-def test_export_remains_the_only_board_root_consumer(monkeypatch, tmp_path) -> None:
-    """The legacy export still resolves the single-sourced root; the API does not.
-
-    The board root exists for ``export-signboard`` only now. The API route must
-    not reintroduce a root: reading back a filesystem copy of the store is the
-    loop #4401 removed.
-    """
-    from app.api.routes import signboard as signboard_route
-
+def test_export_resolves_the_single_sourced_board_root(monkeypatch, tmp_path) -> None:
+    """The legacy export, the only board-root consumer, resolves the single-sourced root."""
     vault_dir = tmp_path / "RouteVault"
     vault_dir.mkdir()
     context = VaultContext(status="selected", active_vault_path=str(vault_dir))
@@ -630,11 +619,6 @@ def test_export_remains_the_only_board_root_consumer(monkeypatch, tmp_path) -> N
 
     monkeypatch.delenv("SIGNBOARD_ROOT", raising=False)
     assert default_signboard_root() == vault_dir.resolve() / DEFAULT_SIGNBOARD_SUBPATH
-
-    for retired in ("signboard_root", "read_signboard", "parse_signboard_markdown"):
-        assert not hasattr(signboard_route, retired)
-    route_source = Path(signboard_route.__file__).read_text(encoding="utf-8")
-    assert "SIGNBOARD_ROOT" not in route_source
 
 
 def test_export_and_validate_commands_announce_themselves_as_legacy() -> None:

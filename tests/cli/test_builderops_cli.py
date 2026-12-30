@@ -5,7 +5,7 @@ from pathlib import Path
 
 from click.testing import CliRunner
 
-from app.cli import cli
+from app.builderops.__main__ import _root as cli
 
 
 def _run(args: list[str]):

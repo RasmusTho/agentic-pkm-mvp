@@ -1,7 +1,8 @@
 """Guard the committed enablement path of the cockpit live GitHub plane (#4484).
 
-The `github-live` source is opt-in: `app/api/routes/cockpit.py :: _github_repo`
-returns `None` unless `COCKPIT_GITHUB_REPO` is set, and `fetch_github_live`
+The Product route that read this binding (`/api/cockpit/registry`) was removed in
+#7097; the Compose binding below is still committed and goes with #7104. The `github-live` source is opt-in: it stays off
+unless `COCKPIT_GITHUB_REPO` is set, and `fetch_github_live`
 refuses before the transport is reached. Until #4484 no committed configuration
 set that key for any channel, so the plane's own stated acceptance form
 (`docs/BUILDEROPS_COCKPIT/GITHUB_LIVE_PLANE.md :: Concretely` — a `fresh`
@@ -10,7 +11,7 @@ source at `localhost:18001/api/cockpit/registry`) was not executable anywhere.
 This file asserts the committed side of that path:
 
 1. the dev channel (the 18001 acceptance form) binds the repo slug on the
-   `api` service, which is the service that serves the cockpit route;
+   `api` service;
 2. the token key the plane needs is documented on the `api` consumer's
    already-declared host-secret env layer, which is how a value reaches that
    container without a new secret mechanism or compose surface — and, since

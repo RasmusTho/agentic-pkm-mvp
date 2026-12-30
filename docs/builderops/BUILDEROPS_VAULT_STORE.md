@@ -375,8 +375,7 @@ scan downloaded.
 The resulting `agent-delivery/` tree holds BMI-01 ticket Markdown for a human to read. It is never
 an automation API or a source of authoritative lease state.
 
-It is **not** the dispatcher Signboard board. The visual Signboard at `/signboard` is served directly
-from the dispatcher SQLite store and reads no Markdown at all (#4401). The legacy
+It is **not** the dispatcher Signboard board. The legacy
 `export-signboard` command still writes a separate, regenerable Markdown board whose cards carry
 `generated_by: dispatcher.signboard` and a different frontmatter schema from these vault tickets.
 Do not point `SIGNBOARD_ROOT` at this vault's `agent-delivery/`, and do not migrate cards between
@@ -406,20 +405,20 @@ Non-Authoritative and Non-Reproducible` for the full consequences.
 Examples:
 
 ```bash
-python -m app.cli builderops create-worklog \
+python -m app.builderops builderops create-worklog \
   --summary "Issue #1501 implementation context" \
   --body "Captured minimal store/CLI implementation context." \
   --task-context '{"issue":"#1501"}' \
   --source-ref github_issue:#1501 \
   --idempotency-key create:awl_example
 
-python -m app.cli builderops create-learning-signal \
+python -m app.builderops builderops create-learning-signal \
   --summary "BuilderOps records need provenance" \
   --content "The minimal store rejects records without source_refs." \
   --signal-type workflow \
   --source-ref github_issue:#1501
 
-python -m app.cli builderops create-promotion-intent \
+python -m app.builderops builderops create-promotion-intent \
   --summary "Draft a follow-up issue" \
   --target-authority-surface github_issue \
   --target-action create \
@@ -429,7 +428,7 @@ python -m app.cli builderops create-promotion-intent \
   --source-ref builderops_object:lrn_example \
   --idempotency-key create:prom_example
 
-python -m app.cli builderops create-docs-freshness-record \
+python -m app.builderops builderops create-docs-freshness-record \
   --summary "DOCS_INDEX BuilderOps entry checked" \
   --doc-ref repo_doc:docs/DOCS_INDEX.md \
   --owner "Documentation role map" \
@@ -444,7 +443,7 @@ python -m app.cli builderops create-docs-freshness-record \
   --next-review-owner "BuilderOps governance" \
   --source-ref repo_doc:docs/DOCS_INDEX.md
 
-python -m app.cli builderops create-roadmap-execution-item \
+python -m app.builderops builderops create-roadmap-execution-item \
   --summary "BuilderOps Vault #1501 is in progress" \
   --roadmap-ref github_issue:#1498 \
   --theme "BuilderOps Vault" \
@@ -459,7 +458,7 @@ python -m app.cli builderops create-roadmap-execution-item \
   --shipped-ref pull_request:#1519 \
   --source-ref github_issue:#1498
 
-python -m app.cli builderops append-receipt \
+python -m app.builderops builderops append-receipt \
   --summary "Created learning signal" \
   --event-type object_created \
   --actor codex \
@@ -470,11 +469,11 @@ python -m app.cli builderops append-receipt \
   --idempotency-key object_created:lrn_example \
   --source-ref github_issue:#1501
 
-python -m app.cli builderops acquire-lease prom_example \
+python -m app.builderops builderops acquire-lease prom_example \
   --actor codex \
   --json
 
-python -m app.cli builderops transition prom_example \
+python -m app.builderops builderops transition prom_example \
   --actor codex \
   --lease-id lease_from_acquire_lease \
   --idempotency-key transition:prom_example:accepted \
@@ -484,8 +483,8 @@ python -m app.cli builderops transition prom_example \
   --receipt-body "Accepted the promotion intent as BuilderOps material." \
   --lifecycle-state accepted
 
-python -m app.cli builderops list --type AgentWorklog
-python -m app.cli builderops read awl_example
+python -m app.builderops builderops list --type AgentWorklog
+python -m app.builderops builderops read awl_example
 ```
 
 Each command accepts `--json` for machine-readable output. References may be supplied as JSON

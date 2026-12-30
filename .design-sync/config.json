@@ -17,7 +17,6 @@
     "preview/density.html": "design-system/yggdrasil/claude-design/preview/density.html",
     "preview/effects-focus.html": "design-system/yggdrasil/claude-design/preview/effects-focus.html",
     "preview/type-ui-scale.html": "design-system/yggdrasil/claude-design/preview/type-ui-scale.html",
-    "preview/colors-foreground.html": "design-system/yggdrasil/claude-design/preview/colors-foreground.html",
-    "ui_kits/builderops-cockpit/existing-surfaces/signboard.css": "app/web/static/signboard.css"
+    "preview/colors-foreground.html": "design-system/yggdrasil/claude-design/preview/colors-foreground.html"
   }
 }

@@ -87,7 +87,7 @@ BUILDEROPS_DB_PATH=/path/to/intended/builderops.sqlite3 \
 
 # Option 2 — explicit venv python from the repo root or a worktree:
 .venv/bin/python3 -m app.builderops builderops list --type LearningSignal --json
-.venv/bin/python3 -m app.cli builderops list --type LearningSignal --json
+.venv/bin/python3 -m app.builderops builderops list --type LearningSignal --json
 ```
 
 `scripts/builderops_cli.sh` walks upward from the script directory to find the

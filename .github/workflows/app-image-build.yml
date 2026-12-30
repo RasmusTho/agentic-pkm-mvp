@@ -9,6 +9,7 @@ on:
     paths:
       - 'app/**'
       - 'scripts/start_api.sh'
+      - 'scripts/product_image_probe.py'
       - 'Dockerfile'
       - '.dockerignore'
       - 'Dockerfile.builderops'
@@ -177,6 +178,14 @@ jobs:
           if [ "${failures}" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Prove the Product image runs without Builder code
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i \
+            "${{ steps.build-identity.outputs.image }}" \
+            python - < scripts/product_image_probe.py
 
       - name: Upload TTS engine proof
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'

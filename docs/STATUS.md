@@ -924,8 +924,8 @@ High-level design rules for this direction now live in `docs/DESIGN_PRINCIPLES.m
   The census and launcher tests verify these repository defaults; live provider acceptance is
   separate from this configuration change.
 - BuilderOps Vault is shipped as a build-plane runtime: `app/builderops/` provides the store,
-  schema, projections, promotion gateway, and boundary layer with CLI and API surfaces, covered by
-  `tests/builderops/`, `tests/cli/test_builderops_cli.py`, and `tests/api/test_builderops_api.py`.
+  schema, projections, promotion gateway, and boundary layer with a CLI surface, covered by
+  `tests/builderops/` and `tests/cli/test_builderops_cli.py`.
   BuilderOps also includes local dry-run epic coordination helpers for `deliver-issue-set`, including
   active Codex dispatch context packs plus retained non-operational Claude compatibility/provenance
   serialization, TCD launch-decision summaries, and
@@ -965,14 +965,12 @@ High-level design rules for this direction now live in `docs/DESIGN_PRINCIPLES.m
   #4080 independently accepted and closed the capability on 2026-07-28. Direction A remains the
   script-free default. The opt-in `ckm overview --cockpit` surface is supported and remains local,
   generated, deterministic, non-authoritative, network-free, and non-mutating.
-- The visual Signboard at `/signboard` is served from the dispatcher store. `/api/signboard/board`
-  builds every card from `store.list_tasks()` per request, derives its columns from
-  `STATUS_COLUMNS`, and reads no files; a card move is a dispatcher write and nothing is exported
-  afterwards. The response carries no filesystem `root`, `SIGNBOARD_ROOT` has no effect on it, and a
-  missing or unreadable store returns HTTP 503 rather than an empty healthy board — the invariant
-  that "no work" and "misconfigured" must not look alike now keys on the store, not on a resolved
-  root (#4401). That retires the projection as a live read path and, with it, the root-resolution and
-  drift defects filed as #4279, #4293, and #4370.
+- The Product application runs without the Builder packages (#7097): `app/builderops`,
+  `app/dispatcher`, and the four Builder operator modules in `app/ops` are excluded from the Product
+  image, an import-linter contract forbids Product code from importing them, and the image workflow
+  starts the built Product image with them absent. The Product-hosted `/signboard`, `/cockpit`,
+  `/api/builderops`, and `/api/devui` routes and `python -m app.cli builderops` are removed. The
+  packages still live under `app/`; moving them is the next step.
 - The dispatcher's Signboard Markdown export (`app/dispatcher/signboard.py`,
   `python -m app.dispatcher export-signboard`) is now **legacy**: both it and `signboard-validate`
   announce themselves as `[LEGACY]` in `--help` and are kept working only for the builder hosts that
