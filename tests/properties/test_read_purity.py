@@ -80,6 +80,7 @@ _ROUTE_PARAMS: dict[str, dict[str, Any]] = {
     "/api/artifacts/note": {"params": {"note_path": "notes/note.md"}},
     "/api/companion/workspace": {"params": {"note_path": "notes/note.md"}},
     "/api/companion/tts/audio/{cache_key}.wav": {"cache_key": "does-not-exist"},
+    "/api/builderops/records/{record_id}": {"record_id": "does-not-exist"},
     "/api/context-bundles/{bundle_id}": {"bundle_id": "does-not-exist"},
     "/api/resurfacing/bundle/{bundle_id}": {"bundle_id": "does-not-exist"},
 }

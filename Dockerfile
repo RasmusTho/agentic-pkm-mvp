@@ -61,10 +61,14 @@ WORKDIR /app
 
 # ffmpeg stays in the RUNTIME stage: the capture/transcription path shells out
 # to it (faster-whisper/yt-dlp media handling). espeak-ng backs the local TTS
-# engines (piper phonemization). git backs app/sync/git.py and the watcher's
-# settings history.
+# engines (piper phonemization). gh backs the BuilderOps cockpit's `github-live`
+# plane: app/builderops/cockpit_github_plane.py :: _run_gh is the single
+# transport every live REST read passes through, and the `api` service that
+# serves /api/cockpit/registry runs from this image, so without the binary the
+# plane refuses on its first call in every channel (#4484). It is a plain
+# trixie/main package — no third-party apt source is added for it.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg espeak-ng git \
+  && apt-get install -y --no-install-recommends ffmpeg espeak-ng gh git \
   && rm -rf /var/lib/apt/lists/*
 
 # Installed third-party packages and their console scripts (uvicorn, alembic,
@@ -75,15 +79,12 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 # Runtime assets only — each COPY below maps to a genuine in-container
 # dependency of the services in docker-compose.yaml:
-# - app/                        the Product application package (includes
-#                               app/alembic migrations + app/alembic.ini used
-#                               by scripts/run_migrations.sh). .dockerignore
-#                               withholds the Builder packages app/builderops
-#                               and app/dispatcher: they ship in
-#                               Dockerfile.builderops.
+# - app/                        the application package (includes app/alembic
+#                               migrations + app/alembic.ini used by
+#                               scripts/run_migrations.sh)
 # - mimer_runtime/              imported directly by app/** (cross_scope, dri, ...)
 # - llm_contract/               neutral model-access contract imported by
-#                               app/components/llm and app/eval
+#                               app/builderops/model_access_resolver.py
 # - schemas/                    JSON schemas resolved via REPO_ROOT at runtime
 #                               (app/episodes/schema.py, app/retrieval/envelope.py, ...)
 # - config/ + configs/          runtime defaults/settings files (config/agent.yaml,
@@ -110,7 +111,7 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 #                               at runtime — scripts.yaml_roundtrip at module
 #                               top level in app/services/companion_note.py,
 #                               app/chat/session_log.py, app/promotion/queue.py,
-#                               ... —
+#                               ... and scripts.validate_* in app/builderops/ —
 #                               with scripts/__init__.py so `scripts` resolves
 #                               as a package. Without these the worker/watcher/
 #                               heimdal services die at boot (ModuleNotFoundError).
@@ -130,6 +131,11 @@ COPY alembic.ini ./
 COPY scripts/start_api.sh scripts/run_migrations.sh \
      scripts/prepare_instance_state_permissions.sh \
      scripts/__init__.py scripts/yaml_roundtrip.py scripts/compose_env.py \
+     scripts/agent_worktree.py scripts/codex_session_relations.py \
+     scripts/git_hygiene.py scripts/openhands_native_libraries.py \
+     scripts/review_before_ci_gate.py scripts/workflow_review_risk.py \
+     scripts/validate_issue_readiness.py scripts/validate_source_anchors.py \
+     scripts/pr_body_generator.py \
      scripts/postmerge_channel_bug.py scripts/postmerge_dev_test.py \
      scripts/postmerge_controller.py \
      ./scripts/
@@ -145,7 +151,7 @@ RUN mkdir -p /app/tmp && chmod 1777 /app/tmp
 # Pre-create /app/runtime with open perms for the same reason (#3047): every
 # `app/**` module that defaults a receipt/state path to a relative
 # `runtime/<subdir>/...` (ask_synthesis, expansion_records, agent_memory,
-# relevance, orientation, panel, proposals — see
+# relevance, builderops, dispatcher, orientation, panel, proposals — see
 # `git grep 'Path("runtime/'` for the current set) resolves it under `/app`
 # (the compose `working_dir`). `/app/runtime` does not exist in the repo (every
 # subdir is `.gitignore`d) so the COPY steps above never bake it; without this

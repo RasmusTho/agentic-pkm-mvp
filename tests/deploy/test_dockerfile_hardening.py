@@ -59,14 +59,15 @@ COMPOSE_RUNTIME_SCRIPTS = ("scripts/start_api.sh", "scripts/run_migrations.sh")
 # importing service crashes at boot (contract 6 in the module docstring).
 RUNTIME_PACKAGE_DIRS = ("app", "mimer_runtime", "companion-ui/companion-app")
 
-
-def _product_runtime_excluded_paths() -> tuple[Path, ...]:
-    """Builder code under app/ that .dockerignore withholds from the Product image."""
-    return tuple(REPO_ROOT / line for line in _dockerignore_patterns() if line.startswith("app/"))
+# BuilderOps has an independent image and Dockerfile.  Its controller modules
+# are intentionally absent from the Product runtime closure; keep this guard
+# aligned with that ownership boundary instead of requiring BuilderOps-only
+# scripts in the Product image.
+PRODUCT_RUNTIME_EXCLUDED_DIRS = (REPO_ROOT / "app" / "builderops",)
 
 
 def _is_product_runtime_path(path: Path) -> bool:
-    return not any(path.is_relative_to(excluded) for excluded in _product_runtime_excluded_paths())
+    return not any(path.is_relative_to(excluded) for excluded in PRODUCT_RUNTIME_EXCLUDED_DIRS)
 
 
 def _runtime_imported_repo_packages() -> set[str]:
@@ -165,6 +166,28 @@ def test_runtime_stage_keeps_ffmpeg_and_compose_entrypoints() -> None:
     ), "image entrypoint/startup behavior must not change"
 
 
+def test_runtime_image_installs_gh_for_the_cockpit_live_plane() -> None:
+    """#4484: the cockpit's `github-live` plane shells out to `gh` in-container.
+
+    `app/builderops/cockpit_github_plane.py :: _run_gh` is the single transport
+    every live REST read passes through, and the `api` service that serves
+    `/api/cockpit/registry` runs from this image. Without the binary in the
+    RUNTIME stage the plane raises `GithubReadError("gh CLI not found ...")` on
+    its first call in every channel, so no configuration can enable it.
+    """
+    text = _dockerfile_text()
+    final_stage = text[text.rindex("FROM ") :]
+    install_lines = [
+        line for line in final_stage.splitlines() if "apt-get install" in line
+    ]
+    assert install_lines, "runtime (final) stage must have an apt-get install layer"
+    assert any(re.search(r"(?<![\w-])gh(?![\w-])", line) for line in install_lines), (
+        "runtime (final) stage must install the gh CLI: it is the only "
+        "transport the cockpit live GitHub plane has (#4484). Installed "
+        f"packages found: {install_lines}"
+    )
+
+
 def test_dockerignore_excludes_dev_only_surfaces() -> None:
     patterns = _dockerignore_patterns()
     for required in ("tests", "docs", ".git", "*.md", "ops", "scripts"):
@@ -218,7 +241,7 @@ def _runtime_imported_scripts_modules() -> set[str]:
 
 
 def test_runtime_imported_scripts_modules_are_baked_into_image() -> None:
-    """Product runtime code imports scripts.yaml_roundtrip at module
+    """Product runtime code imports scripts.yaml_roundtrip and scripts.validate_* at module
     top level (app/services/companion_note.py, app/chat/session_log.py,
     app/promotion/queue.py, ...). BuilderOps controller imports are owned by
     Dockerfile.builderops and are intentionally outside this Product image
@@ -282,12 +305,8 @@ def test_curated_image_scripts_import_production_promotion(
         shutil.copytree(
             REPO_ROOT / package,
             tmp_path / package,
-            ignore=lambda directory, names: [
-                name for name in names
-                if name == "__pycache__" or not _is_product_runtime_path(Path(directory) / name)
-            ],
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
-    assert not (tmp_path / "app/builderops").exists()
     text = _dockerfile_text().replace("\\\n", " ")
     final_stage = text[text.rindex("FROM ") :]
     copied = re.search(r"^\s*COPY\s+([^\n]+)\s+\./scripts/\s*$", final_stage, re.MULTILINE)

@@ -16,7 +16,7 @@ from app.builderops.cockpit_github_plane import (
 )
 from app.builderops.cockpit_registry import build_registry
 from app.builderops.devui_composition import _cockpit_contribution
-from app.builderops.devui_overview_inputs import bind_visual_focus_targets, derive_overview_inputs
+from app.builderops.devui_overview_inputs import derive_overview_inputs
 from app.dispatcher.models import TaskRecord
 from app.dispatcher.store import SqliteStore
 
@@ -701,28 +701,3 @@ def test_owner_context_does_not_join_another_task_reference() -> None:
     )
     assert "task-1" not in repr(work)
     assert work["source_ref"]["locator"] == "/api/cockpit/registry#working"
-
-
-def test_real_now_subject_gets_only_verified_visual_focus_target() -> None:
-    subject = "github:RasmusTho/agentic-pkm-mvp#4836"
-    bound = bind_visual_focus_targets({
-        "now": [
-            {"subject_ref": {"source_id": subject}, "navigation_refs": []},
-            {"subject_ref": {}, "navigation_refs": []},
-        ],
-    })
-
-    assert bound["now"][0]["navigation_refs"] == [
-        {
-            "kind": "focus",
-            "navigation_ref": {
-                "source_type": "devui_focus_route",
-                "source_id": subject,
-                "locator": "/devui/focus?subject=github%3ARasmusTho%2Fagentic-pkm-mvp%234836",
-                "version": "focus-view.v1",
-            },
-            "status": "available",
-            "limitation": None,
-        }
-    ]
-    assert bound["now"][1]["navigation_refs"] == []

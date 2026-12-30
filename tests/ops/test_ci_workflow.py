@@ -2593,6 +2593,7 @@ def test_browser_runtime_supports_exact_ref_dispatch_with_pull_request_qualifica
     for existing_blocking_module in (
         "tests/companion_ui/test_runtime_unavailable_browser.py",
         "tests/companion_ui/test_overlay_history_browser.py",
+        "tests/companion_ui/test_cockpit_journeys.py",
     ):
         assert f"pytest -q {existing_blocking_module}" in browser
 

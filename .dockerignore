@@ -51,23 +51,13 @@ golden
 tools
 claude-skills
 
-# Builder System code ships in Dockerfile.builderops (own .dockerignore), never
-# in the Product image. The app/ops entries are Builder operator modules that
-# import it; importlinter.ini :: builder-packages-protected lists the same four.
-app/builderops
-app/dispatcher
-app/ops/builderops_startup.py
-app/ops/devui_ckm_snapshot.py
-app/ops/devui_component_promotion.py
-app/ops/devui_vm102_runtime_receipts.py
-
 # scripts/ is dev tooling EXCEPT:
 # - the two entrypoints docker-compose.yaml executes inside containers
 #   (migrate -> run_migrations.sh, api/CMD -> start_api.sh), and
 # - the scripts.<module> Python modules app/** imports at RUNTIME
 #   (from scripts.yaml_roundtrip import ... at module top level in
 #   app/services/companion_note.py, app/chat/session_log.py,
-#   app/promotion/queue.py, ...),
+#   app/promotion/queue.py, ...; scripts.validate_* in app/builderops/),
 #   plus scripts/__init__.py so `scripts` resolves as a package — see
 #   tests/deploy/test_dockerfile_hardening.py, which derives this set from
 #   the source imports.
@@ -79,11 +69,20 @@ scripts
 !scripts/__init__.py
 !scripts/yaml_roundtrip.py
 !scripts/compose_env.py
+!scripts/agent_worktree.py
+!scripts/codex_session_relations.py
+!scripts/git_hygiene.py
+!scripts/openhands_native_libraries.py
+!scripts/pr_body_generator.py
+!scripts/review_before_ci_gate.py
+!scripts/workflow_review_risk.py
 # Production promotion reuses the existing image/channel proof readers and
 # their controller dependency; keep the import closure in the curated image.
 !scripts/postmerge_channel_bug.py
 !scripts/postmerge_dev_test.py
 !scripts/postmerge_controller.py
+!scripts/validate_issue_readiness.py
+!scripts/validate_source_anchors.py
 # The BuilderOps PostgreSQL image has one independent bootstrap entrypoint.
 # Re-include only that directory and file; it stages no secret value into the
 # build context or image.

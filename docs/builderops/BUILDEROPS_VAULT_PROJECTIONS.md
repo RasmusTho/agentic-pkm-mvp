@@ -46,14 +46,14 @@ projection-specific fields, `source_refs`, and `receipt_refs` when present.
 Generate all projections:
 
 ```bash
-python -m app.builderops builderops generate-projections \
+python -m app.cli builderops generate-projections \
   --output-dir docs/generated/builderops
 ```
 
 Generate one projection:
 
 ```bash
-python -m app.builderops builderops generate-projections \
+python -m app.cli builderops generate-projections \
   --type learning-summary \
   --output-dir docs/generated/builderops
 ```

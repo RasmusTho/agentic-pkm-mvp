@@ -70,16 +70,16 @@ Terminal intents cannot be accepted, promoted, rejected, or discarded again.
 ## CLI Examples
 
 ```bash
-python -m app.builderops builderops promotion-preview prom_example --json
+python -m app.cli builderops promotion-preview prom_example --json
 
-python -m app.builderops builderops promotion-dry-run prom_example \
+python -m app.cli builderops promotion-dry-run prom_example \
   --actor codex \
   --idempotency-key dry-run:prom_example \
   --json
 
-python -m app.builderops builderops acquire-lease prom_example --actor codex --json
+python -m app.cli builderops acquire-lease prom_example --actor codex --json
 
-python -m app.builderops builderops promotion-transition prom_example \
+python -m app.cli builderops promotion-transition prom_example \
   --decision accepted \
   --actor codex \
   --lease-id lease_from_acquire_lease \

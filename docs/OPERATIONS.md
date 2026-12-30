@@ -1340,12 +1340,10 @@ The [DevUI secret procedure](CLOUD_SECRET_PROVISIONING/README.md#bob-1-devui-git
 owns interpreter setup, preflight, exact paths, durable receipts, and recovery.
 
 ### BuilderOps cockpit live GitHub plane (#4484)
-- **Not active on Product channels since #7097.** The Product image no longer contains Builder code
-  or `gh`, so no Product container reads this plane; the managed DevUI does. The Compose binding,
-  the optional `github.token` layer, and the prerequisite check described below are still committed
-  and are removed by #7104.
-- The cockpit's `github-live` source reads GitHub REST via the `gh` CLI, which
-  `Dockerfile.builderops` installs.
+- The cockpit's `github-live` source reads GitHub REST from **inside the `api` container** via the
+  `gh` CLI, which the runtime image installs (`Dockerfile`, runtime-stage apt layer) alongside
+  `ffmpeg`/`espeak-ng`. Before #4484 the binary was absent, so the plane refused on every channel
+  regardless of configuration.
 - The plane is opt-in per channel. `docker-compose.dev.yml :: api` and
   `docker-compose.prod.yml :: api` bind
   `COCKPIT_GITHUB_REPO=RasmusTho/agentic-pkm-mvp`; `test` deliberately leaves it unset and renders
@@ -1376,7 +1374,9 @@ owns interpreter setup, preflight, exact paths, durable receipts, and recovery.
   provision, install, rotate, deploy, restart, or validate a credential by echoing it.
 - The committed repository binding is not deployment or credential-presence evidence. Only a
   separately governed Demerzel preflight and deployment verification can establish those facts.
-- Rationale: `docs/BUILDEROPS_COCKPIT/GITHUB_LIVE_PLANE.md :: What makes that command answer fresh (#4484)`.
+- Check it with `curl -s localhost:18001/api/cockpit/registry | jq '.sources[] |
+  select(.name=="github-live")'`. Full path and rationale:
+  `docs/BUILDEROPS_COCKPIT/GITHUB_LIVE_PLANE.md :: What makes that command answer fresh (#4484)`.
 
 ### Prepared BuilderOps Linux health probe
 

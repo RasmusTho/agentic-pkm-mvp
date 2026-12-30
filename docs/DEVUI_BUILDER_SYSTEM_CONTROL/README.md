@@ -82,9 +82,6 @@ Inspect uses explicit optional navigation addresses, without probing or forwardi
 - `DEVUI_DIAGNOSTIC_ORIGIN` addresses the existing legacy Product-hosted Cockpit, Signboard GET
   board, operational Signboard recovery, legacy BuilderOps records and Product status diagnostics.
   It is a credential-free HTTPS origin or loopback HTTP origin, with no path/query/fragment.
-  #7097 removed the Product Cockpit, Signboard and BuilderOps record routes, so with this origin set
-  those four links lead to 404 on an updated channel; removing them needs a new independently
-  reviewed constrained-reuse receipt (#7104). Leave the origin unset until then.
 - `DEVUI_CKM_OVERVIEW_URL` optionally addresses an already hosted generated CKM view; CKM has no
   built-in HTTP UI route and its managed provider remains unavailable. The URL cannot contain
   credentials, query/fragment or traversal.
