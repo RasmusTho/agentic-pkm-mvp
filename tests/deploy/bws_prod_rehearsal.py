@@ -200,7 +200,10 @@ def _verify_backup(bundle, originals, targets):
     return _digest(manifest)
 
 
-def _exercise(base, fault, legacy, journal_root):
+def _exercise(base, fault, generation, journal_root):
+    archived = {"legacy": "bws-prod-7059.zip", "pre-retry": "bws-prod-7087.zip"}.get(generation)
+    # PROD never restarts a restored generation whose launcher was replaced.
+    legacy = archived is not None
     from tests.deploy import bws_prod_fixture as fixture
     from app.release_channels import promotion_receipt
     from tests.deploy.bws_prod_fixture import launcher
@@ -213,7 +216,7 @@ def _exercise(base, fault, legacy, journal_root):
     backup.mkdir(mode=0o700)
     control.mkdir(mode=0o755)
     if legacy:
-        with zipfile.ZipFile(REPOSITORY / "tests/deploy/fixtures/bws-prod-7059.zip") as archive:
+        with zipfile.ZipFile(REPOSITORY / "tests/deploy/fixtures" / archived) as archive:
             old_launcher, old_reader = archive.read(BOOTSTRAP), archive.read(READER)
         assert (_digest(old_launcher), _digest(old_reader)) in fixture.transaction._PROD_FENCED_PREDECESSORS
         case.old.write_bytes(old_launcher)
@@ -282,7 +285,8 @@ def _exercise(base, fault, legacy, journal_root):
         for name in (*TOOLING, CONTRACT, "app/ops/postgres_deploy_linux.py"):
             deployed["application", name] = root / name
         if legacy:
-            deployed["application", READER] = root / READER
+            if (root / READER).read_bytes() != (case.root / READER).read_bytes():
+                deployed["application", READER] = root / READER
             deployed["application", BOOTSTRAP] = root / BOOTSTRAP
         originals = {key: _record(path)[:2] for key, path in deployed.items()}
         targets = {key: _record(case.root / (BOOTSTRAP if key == launcher_key else key[1]))[:2]
@@ -494,4 +498,4 @@ if __name__ == "__main__":
     # Protected checkout fixtures can be inside Git on Linux. The durable
     # journal must be outside any checkout even when the host files are there.
     with tempfile.TemporaryDirectory(prefix="bws-journal-") as directory:
-        _exercise(Path.cwd(), sys.argv[1], sys.argv[2] == "legacy", Path(directory).resolve())
+        _exercise(Path.cwd(), sys.argv[1], sys.argv[2], Path(directory).resolve())

@@ -1604,7 +1604,7 @@ exact clean candidate checkout and an already cached, revision-matched image.
 The installed generation must already protect startup and stop-hook cleanup
 across all three channels (#7032). The installer checks the deployed startup and
 cleanup handlers. It recognizes the paired launcher and admission module from
-#7032 or #7059, or the approved candidate's launcher behavior and admission
+#7032, #7059 or #7087, or the approved candidate's launcher behavior and admission
 module bytes. An unmatched bootstrap requires independent qualification.
 The caller checks the
 [production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
