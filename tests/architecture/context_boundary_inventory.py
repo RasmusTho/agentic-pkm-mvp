@@ -35,6 +35,8 @@ ROOT = Path(__file__).resolve().parents[2]
 GLOBAL_RESOLUTION_SYMBOLS = frozenset(
     {
         "get_vault_manager",
+        "load_last_active",
+        "last_active_vault_ref",
         "active_vault_root_or_selection_required",
         "resolve_optional_vault_root",
         # The strict sibling of resolve_optional_vault_root reads the same
@@ -75,7 +77,7 @@ RETIRING_STAGES = frozenset(
         "05B2",
         "05B3",
         "retained:MVR-05C",
-        "retained:MVR-06",
+        "retained:MVR-07A",
         # MCP context semantics and packaging are owned by #3368; until it defines
         # them, the carrier-free MCP journey keeps one named env adapter.
         "retained:#3368",
@@ -139,31 +141,35 @@ _CLI_COMPATIBILITY = (
     "adapters read the legacy env keys or the process selection)"
 )
 _WATCHER_LIFECYCLE = (
-    "background watcher lifecycle reports the boot-time WATCHER_VAULT_PATH binding it idles on; "
-    "background lifecycles are bound per binding in MVR-06 (surfaced by the KD-55D38D90BD05 env-key "
+    "watcher launcher retains the env selector for installs before supervisor handoff; "
+    "after handoff durable binding intent wins (surfaced by the KD-55D38D90BD05 env-key "
     "hardening, not a new read)"
 )
 
 COMPATIBILITY_ADAPTERS: tuple[CompatibilityAdapter, ...] = (
-    _a("app/agents/ask/graph.py", "_compatibility_recall_vault_id", "get_vault_manager", _ASK_LEGACY_RECALL, "retained:MVR-06"),
-    _a("app/agents/ask/graph.py", "_compatibility_recall_vault_root", "get_vault_manager resolve_optional_vault_root", _ASK_LEGACY_RECALL, "retained:MVR-06"),
-    _a(_COMPANION, "_legacy_companion_vault_manager", "get_vault_manager", _COMPANION_LEGACY_READ, "retained:MVR-06"),
-    _a(_COMPANION, "_legacy_configured_vault_root", "resolve_optional_vault_root", _COMPANION_LEGACY_READ, "retained:MVR-06"),
-    _a(_COMPANION, "_legacy_vault_root_env_value", "env:VAULT_ROOT", _COMPANION_LEGACY_READ, "retained:MVR-06"),
-    _a(_COMPANION, "initialize_companion_vault", "get_vault_manager", _COMPANION_PICKER, "retained:MVR-06"),
-    _a(_COMPANION, "reload_companion_vault", "get_vault_manager", _COMPANION_PICKER, "retained:MVR-06"),
-    _a(_COMPANION, "select_companion_vault", "get_vault_manager", _COMPANION_PICKER, "retained:MVR-06"),
-    _a(_COMPANION, "update_companion_vault_setting", "get_vault_manager", _COMPANION_PICKER, "retained:MVR-06"),
-    _a("app/api/routes/vault_resolution.py", "compatibility_selection_window", "active_vault_selection_window", _ROUTE_COMPATIBILITY, "retained:MVR-06"),
-    _a("app/api/routes/vault_resolution.py", "compatibility_vault_root", "resolve_active_vault_root", _ROUTE_COMPATIBILITY, "retained:MVR-06"),
-    _a("app/api/routes/vault_resolution.py", "compatibility_vault_root_or_selection_required", "active_vault_root_or_selection_required", _ROUTE_COMPATIBILITY, "retained:MVR-06"),
-    _a("app/api/routes/vault_resolution.py", "active_vault_root_or_selection_required", "resolve_active_vault_root", _RESOLUTION_PRIMITIVE, "retained:MVR-06"),
-    _a("app/api/routes/vault_resolution.py", "active_vault_selection_window", "get_vault_manager", _RESOLUTION_PRIMITIVE, "retained:MVR-06"),
-    _a("app/api/routes/vault_resolution.py", "resolve_active_vault_root", "get_vault_manager resolve_optional_vault_root", _RESOLUTION_PRIMITIVE, "retained:MVR-06"),
-    _a("app/cli/vault_context.py", "_compatibility_channel_root", "resolve_optional_vault_root", _CLI_COMPATIBILITY, "retained:MVR-06"),
-    _a("app/cli/vault_context.py", "_compatibility_process_selection", "get_vault_manager", _CLI_COMPATIBILITY, "retained:MVR-06"),
-    _a("app/cli/vault_context.py", "_legacy_env_snapshot", "env:EPISODES_VAULT_ROOT env:MCP_VAULT_ROOT env:VAULT_DIR env:VAULT_ROOT env:WATCHER_VAULT_PATH", _CLI_COMPATIBILITY, "retained:MVR-06"),
-    _a("app/cli/watcher.py", "_vault_idle_reason", "env:WATCHER_VAULT_PATH", _WATCHER_LIFECYCLE, "retained:MVR-06"),
+    _a("app/agents/ask/graph.py", "_compatibility_recall_vault_id", "get_vault_manager VaultManager.context load_last_active", _ASK_LEGACY_RECALL, "retained:MVR-07A"),
+    _a("app/agents/ask/graph.py", "_compatibility_recall_vault_root", "get_vault_manager resolve_optional_vault_root VaultManager.context load_last_active", _ASK_LEGACY_RECALL, "retained:MVR-07A"),
+    _a(_COMPANION, "_companion_vault_context_with_lazy_last_active", "VaultManager.context load_last_active", _COMPANION_LEGACY_READ, "retained:MVR-07A"),
+    _a(_COMPANION, "read_companion_vault_context", "VaultManager.context load_last_active", _COMPANION_LEGACY_READ, "retained:MVR-07A"),
+    _a(_COMPANION, "read_companion_vault_settings", "VaultManager.context load_last_active", _COMPANION_LEGACY_READ, "retained:MVR-07A"),
+    _a(_COMPANION, "_vault_identity_state", "VaultManager.context", _COMPANION_LEGACY_READ, "retained:MVR-07A"),
+    _a(_COMPANION, "_legacy_companion_vault_manager", "get_vault_manager", _COMPANION_LEGACY_READ, "retained:MVR-07A"),
+    _a(_COMPANION, "_legacy_configured_vault_root", "resolve_optional_vault_root", _COMPANION_LEGACY_READ, "retained:MVR-07A"),
+    _a(_COMPANION, "_legacy_vault_root_env_value", "env:VAULT_ROOT", _COMPANION_LEGACY_READ, "retained:MVR-07A"),
+    _a(_COMPANION, "initialize_companion_vault", "get_vault_manager", _COMPANION_PICKER, "retained:MVR-07A"),
+    _a(_COMPANION, "reload_companion_vault", "get_vault_manager VaultManager.context load_last_active", _COMPANION_PICKER, "retained:MVR-07A"),
+    _a(_COMPANION, "select_companion_vault", "get_vault_manager", _COMPANION_PICKER, "retained:MVR-07A"),
+    _a(_COMPANION, "update_companion_vault_setting", "get_vault_manager VaultManager.context", _COMPANION_PICKER, "retained:MVR-07A"),
+    _a("app/api/routes/vault_resolution.py", "compatibility_selection_window", "active_vault_selection_window", _ROUTE_COMPATIBILITY, "retained:MVR-07A"),
+    _a("app/api/routes/vault_resolution.py", "compatibility_vault_root", "resolve_active_vault_root", _ROUTE_COMPATIBILITY, "retained:MVR-07A"),
+    _a("app/api/routes/vault_resolution.py", "compatibility_vault_root_or_selection_required", "active_vault_root_or_selection_required", _ROUTE_COMPATIBILITY, "retained:MVR-07A"),
+    _a("app/api/routes/vault_resolution.py", "active_vault_root_or_selection_required", "resolve_active_vault_root", _RESOLUTION_PRIMITIVE, "retained:MVR-07A"),
+    _a("app/api/routes/vault_resolution.py", "active_vault_selection_window", "get_vault_manager", _RESOLUTION_PRIMITIVE, "retained:MVR-07A"),
+    _a("app/api/routes/vault_resolution.py", "resolve_active_vault_root", "get_vault_manager resolve_optional_vault_root VaultManager.context load_last_active", _RESOLUTION_PRIMITIVE, "retained:MVR-07A"),
+    _a("app/cli/vault_context.py", "_compatibility_channel_root", "resolve_optional_vault_root", _CLI_COMPATIBILITY, "retained:MVR-07A"),
+    _a("app/cli/vault_context.py", "_compatibility_process_selection", "get_vault_manager VaultManager.context load_last_active", _CLI_COMPATIBILITY, "retained:MVR-07A"),
+    _a("app/cli/vault_context.py", "_legacy_env_snapshot", "env:EPISODES_VAULT_ROOT env:MCP_VAULT_ROOT env:VAULT_DIR env:VAULT_ROOT env:WATCHER_VAULT_PATH", _CLI_COMPATIBILITY, "retained:MVR-07A"),
+    _a("app/cli/watcher.py", "_vault_idle_reason", "env:WATCHER_VAULT_PATH", _WATCHER_LIFECYCLE, "retained:MVR-07A"),
     _a("app/mcp/vault_tools.py", "_compatibility_env_vault_root", "env:MCP_VAULT_ROOT env:VAULT_DIR resolve_optional_vault_root", _MCP_COMPATIBILITY, "retained:#3368"),
 )
 
@@ -376,6 +382,7 @@ def _assigned_environ_aliases(tree: ast.Module, imported: set[str]) -> set[str]:
 
 class _Scanner(ast.NodeVisitor):
     def __init__(self) -> None:
+        self.managers = {"get_vault_manager", "VaultManager", "_GLOBAL_MANAGER", "_legacy_companion_vault_manager"}
         self.aliases: dict[str, str] = {}
         self.stack: list[str] = []
         self.found: dict[str, set[str]] = {}
@@ -401,6 +408,10 @@ class _Scanner(ast.NodeVisitor):
         self._scoped(node, node.name)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module == "app.vault.app_local" or (
+            node.module == "app.vault" and any(alias.name == "app_local" for alias in node.names)
+        ):
+            self._record("app.vault.app_local")
         # An import alone is not a lookup; remember aliases so a renamed symbol
         # is still recognised when it is used.
         for alias in node.names:
@@ -412,12 +423,36 @@ class _Scanner(ast.NodeVisitor):
             elif alias.name == "environ" and alias.asname:
                 self.env_aliases[alias.asname] = "environ"
 
+    def _manager(self, node: ast.expr) -> bool:
+        if isinstance(node, ast.NamedExpr):
+            return self._manager(node.value)
+        if isinstance(node, ast.Call):
+            return self._manager(node.func)
+        if isinstance(node, ast.IfExp):
+            return self._manager(node.body) or self._manager(node.orelse)
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str) and node.value.rsplit(".", 1)[-1] == "VaultManager"
+        if isinstance(node, ast.Name):
+            return node.id in self.managers
+        return isinstance(node, ast.Attribute) and node.attr in self.managers
+
+    def _context(self, receiver: ast.expr, name: str) -> None:
+        if name in {"context", "_context"} and self._manager(receiver):
+            self._record(f"VaultManager.{name}")
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.name == "app.vault.app_local":
+                self._record("app.vault.app_local")
+
     def visit_Name(self, node: ast.Name) -> None:
         canonical = self.aliases.get(node.id, node.id)
         if canonical in GLOBAL_RESOLUTION_SYMBOLS:
             self._record(canonical)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self._context(node.value, node.attr)
         if node.attr in GLOBAL_RESOLUTION_SYMBOLS:
             self._record(node.attr)
         self.generic_visit(node)
@@ -469,6 +504,9 @@ class _Scanner(ast.NodeVisitor):
         # ``getenv(...)``, ``env_str(...)`` and ``os.environ.get/pop/setdefault``.
         # A bare literal (an error argument, a docstring) is not a lookup.
         func = node.func
+        if (isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)):
+            self._context(node.args[0], node.args[1].value)
         key = node.args[0] if node.args else next(
             (kw.value for kw in node.keywords if kw.arg in ENV_READ_KEYWORDS), None
         )
@@ -514,6 +552,33 @@ def scan_source(source: str, filename: str = "<memory>") -> dict[str, frozenset[
 
     tree = ast.parse(source, filename=filename)
     scanner = _Scanner()
+    # Resolve aliased imports, local assignments, typed parameters and stored fields
+    # before visiting reads. Other objects also have a .context property.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in scanner.managers and alias.asname:
+                    scanner.managers.add(alias.asname)
+    if "VaultManager" in source or "get_vault_manager" in source or "_legacy_companion_vault_manager" in source:
+        scanner.managers.update({"manager", "vault_manager", "mgr"})
+        if filename == "app/vault/manager.py":
+            scanner.managers.add("self")
+        changed = True
+        while changed:
+            before = len(scanner.managers)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value and scanner._manager(node.value):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            scanner.managers.add(target.id)
+                        elif isinstance(target, ast.Attribute):
+                            scanner.managers.add(target.attr)
+                if isinstance(node, ast.arg) and node.annotation and scanner._manager(node.annotation):
+                    scanner.managers.add(node.arg)
+                if isinstance(node, ast.AnnAssign) and scanner._manager(node.annotation) and isinstance(node.target, ast.Name):
+                    scanner.managers.add(node.target.id)
+            changed = len(scanner.managers) != before
     scanner.env_tuples = _module_env_tuples(tree)
     imported_environ = {
         alias.asname
