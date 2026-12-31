@@ -437,6 +437,38 @@ def test_refused_audio_is_never_stored_later(monkeypatch: pytest.MonkeyPatch) ->
     assert meeting_ledger.build_gap_report(session.session_id)["received"] == [2]
 
 
+def test_consent_withdrawn_during_recovery_drops_all_waiting_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review P1: a refusal met while catching up covers the whole backlog."""
+    from app.heimdal.consent_ledger import ConsentRefusedError
+    from app.heimdal.media_ingress import MediaAdmissionError
+
+    outage = _Outage(monkeypatch)
+    session = _session()
+    outage.error = RuntimeError("the database is restarting")
+    _say(session, *(f"Waiting {n}." for n in range(5)))
+    assert session.waiting_segments == 5
+
+    # The live segment is stored; consent is withdrawn while it is being transcribed.
+    outage.error = None
+    refused = MediaAdmissionError("refused")
+    refused.__cause__ = ConsentRefusedError("no active grant")
+    real_derive = session._derive
+
+    def derive_then_withdraw(seq: int, media: bytes) -> None:
+        real_derive(seq, media)
+        outage.error = refused
+
+    monkeypatch.setattr(session, "_derive", derive_then_withdraw)
+    _say(session, "Live.")
+    assert (session.waiting_segments, session.lost_segments) == (0, 5)
+
+    outage.error = None  # given again: nothing from before may be stored now
+    assert session.close() == 6
+    assert meeting_ledger.build_gap_report(session.session_id)["received"] == [5]
+
+
 def test_waiting_audio_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.meeting_context import desktop_session
 

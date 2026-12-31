@@ -333,6 +333,10 @@ class DesktopMeetingSession:
             try:
                 self._store(segment)
             except Exception as exc:  # noqa: BLE001 - it keeps waiting, or its slot stays a gap
+                if _caused_by(exc, ConsentRefusedError):
+                    logger.warning("desktop meeting consent refused; waiting audio is dropped")
+                    self._drop_waiting()  # as for a live segment, all of it
+                    return
                 self._waiting.remove(segment)
                 if _may_be_stored_later(exc):
                     self._waiting.append(segment)  # last, so it never blocks the others
