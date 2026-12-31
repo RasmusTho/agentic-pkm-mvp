@@ -496,8 +496,8 @@ def pytest_configure(config) -> None:
 # explicit-or-nothing.
 #
 # The prod refusal lives in `pytest_configure`, NOT in a collection hook. Test
-# modules run connection probes at import time (`tests/stores/
-# test_capabilities_matrix.py` evaluates `pg_available()` in a `skipif`, which
+# modules can run connection probes at import time (`tests/conftest_guards/
+# import_time_probe.py` evaluates `pg_available()` in a `skipif`, which
 # opens a real connection), and every import happens *after* collection starts.
 # A collection-time check therefore refuses only after the suite has already
 # dialled production. `pytest_configure` runs before the first test module is

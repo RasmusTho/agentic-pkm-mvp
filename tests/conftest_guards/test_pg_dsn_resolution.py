@@ -12,7 +12,7 @@ Two deliberate choices make the proofs load-bearing rather than decorative:
   string. The failure-string form passes whether or not a server answered,
   which is exactly backwards for a guard whose worst case is a *successful*
   connection to production.
-* The child collects both a real scratch-factory module and the suite's known
+* The child collects both a real scratch-factory module and a dedicated
   import-time Postgres probe, so destructive fixture setup and collection-time
   connection behavior are both inside the blast radius of the assertion.
 """
@@ -37,7 +37,7 @@ SCRATCH_FACTORY_TARGET = "tests/migrations/test_store_schema_parity.py"
 # A module that probes Postgres at *import* time, via a skipif that calls
 # pg_available(). Collection imports it, so it is the reason the guard cannot
 # live in a collection hook.
-IMPORT_TIME_PROBE_TARGET = "tests/stores/test_capabilities_matrix.py"
+IMPORT_TIME_PROBE_TARGET = "tests/conftest_guards/import_time_probe.py"
 
 BUILDEROPS_POSTGRES_TARGET = (
     "tests/builderops/control_plane/test_postgres_leases.py"
