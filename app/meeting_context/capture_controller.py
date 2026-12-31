@@ -146,8 +146,9 @@ class QueuedSessionSink:
     """Capture sink and listener that hand all session work to one worker thread.
 
     Chunks and state changes keep their order in one queue, so a pause flushes exactly the audio
-    captured before it. A failure in the session (admission, ASR, retrieval) is recorded and
-    shown; the session has already spent that segment's slot, so finalization reports the gap.
+    captured before it. The session itself keeps and retries audio it could not store (#7175).
+    Any other failure in it is recorded and shown; the session has already spent that segment's
+    slot, so finalization reports the gap.
     """
 
     def __init__(self, session: DesktopMeetingSession) -> None:
@@ -290,6 +291,9 @@ class MeetingCaptureController:
             "error": capture.error,
             "processing_error": meeting.sink.last_error,
             "admitted_segments": meeting.session.admitted_segments,
+            "waiting_segments": meeting.session.waiting_segments,
+            "lost_segments": meeting.session.lost_segments,
+            "transcription_failing": meeting.session.transcription_failing,
             "closed": meeting.closed,
             "finalization": meeting.finalization,
             "unsaved_meetings": [

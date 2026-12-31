@@ -16,6 +16,9 @@ existing slice entry point; the runner adds no storage and no second write path:
    both sidecar hosts read. A card rests only on segments that were admitted and derived. A card
    that was not reselected is marked as moved on, so the board withholds it 60 s later (D4). The
    S7 recorder times every card and refresh.
+   Audio the hub could not store (for example during a database outage) is kept in memory, within
+   a bound, and stored under its own slot once a later segment is stored, or at close (#7175).
+   Audio refused for a permanent reason, such as missing consent, is never kept.
 3. **Stop and finalize.** :meth:`DesktopMeetingSession.close` flushes the buffer and closes the
    ledger session with its final sequence count. :meth:`DesktopMeetingSession.finalize` writes
    the finalized transcript to the vault through the existing finalization path. That write runs
@@ -47,6 +50,7 @@ from app.heimdal import (
     meeting_ledger,
     meeting_projection,
 )
+from app.heimdal.consent_ledger import ConsentRefusedError
 from app.heimdal.desktop_audio_capture import (
     CHANNELS,
     SAMPLE_RATE_HZ,
@@ -79,6 +83,10 @@ MAX_SEGMENT_SECONDS = 19.0
 #: Recent turns kept for the bundle; the bundle applies its own time window on top.
 RECENT_TURN_CAP = 12
 CARD_BODY_CHARS = 400
+#: Audio waiting to be stored again, at most (more than an hour of 16 kHz mono 16-bit PCM).
+MAX_WAITING_AUDIO_BYTES = 128 * 1024 * 1024
+#: Waiting segments stored after one live segment, so catching up never holds back live cards.
+RECOVERED_PER_SEGMENT = 3
 
 BundleAssembler = Callable[[MeetingBundleRequest], MeetingBundleResult]
 Authorize = Callable[[str], AbstractContextManager[Any]]
@@ -118,6 +126,32 @@ def _clamp(score: float) -> float:
     return max(0.0, min(1.0, float(score)))
 
 
+@dataclass(frozen=True)
+class _WaitingSegment:
+    """A captured segment the hub could not store yet; its slot in the session is spent."""
+
+    seq: int
+    media: bytes
+    captured_at: str
+    duration_ms: int
+
+
+def _caused_by(exc: BaseException, *kinds: type[BaseException]) -> bool:
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, kinds):
+            return True
+        cause = cause.__cause__
+    return False
+
+
+def _may_be_stored_later(exc: BaseException) -> bool:
+    """False for a refusal that must stand: no consent, erased evidence or invalid audio."""
+    return not _caused_by(
+        exc, ConsentRefusedError, media_ingress.MediaEvidenceErasedError, ValueError
+    )
+
+
 class DesktopMeetingSession:
     """One live desktop meeting: admission sink, card routing, close and finalization."""
 
@@ -155,6 +189,9 @@ class DesktopMeetingSession:
         self._last_refresh_at: datetime | None = None
         self._closed = False
         self._admitted = 0
+        self._waiting: list[_WaitingSegment] = []
+        self._lost = 0
+        self._transcription_failing = False
         self._timed_cards: set[str] = set()
         # Local-only ASR (D2): the S4 engine binding refuses any non-local provider.
         self._asr = StreamingAsrAdapter(
@@ -221,46 +258,97 @@ class DesktopMeetingSession:
         duration_ms = round(len(pcm) * 1000 / (SAMPLE_RATE_HZ * CHANNELS * SAMPLE_WIDTH_BYTES))
         if duration_ms <= 0:
             return
-        media = _wav(pcm)
-        captured_at = self._buffer_started_at or self._clock()
+        segment = _WaitingSegment(
+            seq=seq,
+            media=_wav(pcm),
+            captured_at=(self._buffer_started_at or self._clock()).isoformat(),
+            duration_ms=duration_ms,
+        )
         # Wall time the segment's last audio arrived (a chunk is delivered once it was read): the
         # D4 card latency bar is measured from here, so admission and local ASR count against it.
         audio_ended_at = self._last_chunk_at or self._clock()
+        # The slot is spent even when nothing is stored, so the ledger's final count leaves a
+        # visible gap: lost audio is never finalized as a complete meeting.
+        self._next_seq = seq + 1
         try:
-            media_ingress.admit_media_bytes(
-                media,
-                capture_id=media_ingress.desktop_segment_capture_id(
-                    self.device_id, self.session_id, seq
-                ),
-                content_sha256=capture_adapter.compute_content_identity(media),
-                kind="audio",
-                captured_at=captured_at.isoformat(),
-                device_id=self.device_id,
-                schema_version=1,
-                session_id=self.session_id,
-                session_seq=seq,
-                trace_id=self._trace_id,
-                ingress_source=meeting_ledger.SOURCE_DESKTOP,
-                desktop_duration_ms=duration_ms,
-            )
+            self._store(segment)
         except Exception as exc:
-            # The slot is spent even though nothing was admitted, so the ledger's final count
-            # leaves a visible gap: lost audio is never finalized as a complete meeting.
-            self._next_seq = seq + 1
             self._quality.record_fallback(
                 self.session_id, capability="capture", kind="error", error=exc
             )
-            raise
-        self._next_seq = seq + 1
-        self._admitted += 1
-        self._derive(seq, media)
-        turn = self._derived_turn(seq, audio_ended_at)
-        if turn is None:
-            # Not derived (ASR failed or produced no speech): no card may rest on this segment.
+            waiting_bytes = sum(len(item.media) for item in self._waiting)
+            if (
+                not _may_be_stored_later(exc)
+                or waiting_bytes + len(segment.media) > MAX_WAITING_AUDIO_BYTES
+            ):
+                self._lost += 1
+                if _caused_by(exc, ConsentRefusedError):
+                    # Withdrawn consent covers the waiting audio too, also if it is given again.
+                    self._drop_waiting()
+                raise
+            self._waiting.append(segment)
+            logger.warning(
+                "desktop meeting segment %s was not stored; %s waiting", seq, len(self._waiting)
+            )
             return
-        self._turns.append((seq, turn))
-        del self._turns[:-RECENT_TURN_CAP]
-        self.refresh()
+        try:
+            self._derive(seq, segment.media)
+            turn = self._derived_turn(seq, audio_ended_at)
+            if turn is None:
+                # Not derived (ASR failed or produced no speech): no card may rest on it.
+                return
+            self._turns.append((seq, turn))
+            del self._turns[:-RECENT_TURN_CAP]
+            self.refresh()
+        finally:
+            self._store_waiting(RECOVERED_PER_SEGMENT)
+
+    def _store(self, segment: _WaitingSegment) -> None:
+        """Store one segment in its slot. Repeating it for the same slot stores it once."""
+        media_ingress.admit_media_bytes(
+            segment.media,
+            capture_id=media_ingress.desktop_segment_capture_id(
+                self.device_id, self.session_id, segment.seq
+            ),
+            content_sha256=capture_adapter.compute_content_identity(segment.media),
+            kind="audio",
+            captured_at=segment.captured_at,
+            device_id=self.device_id,
+            schema_version=1,
+            session_id=self.session_id,
+            session_seq=segment.seq,
+            trace_id=self._trace_id,
+            ingress_source=meeting_ledger.SOURCE_DESKTOP,
+            desktop_duration_ms=segment.duration_ms,
+        )
+        self._admitted += 1
+
+    def _drop_waiting(self) -> None:
+        self._lost += len(self._waiting)
+        self._waiting.clear()
+
+    def _store_waiting(self, limit: int) -> None:
+        """Try up to ``limit`` waiting segments again; transcribe those stored, without cards."""
+        for segment in self._waiting[:limit]:
+            try:
+                self._store(segment)
+            except Exception as exc:  # noqa: BLE001 - it keeps waiting, or its slot stays a gap
+                self._waiting.remove(segment)
+                if _may_be_stored_later(exc):
+                    self._waiting.append(segment)  # last, so it never blocks the others
+                else:
+                    self._lost += 1
+                logger.warning("desktop meeting segment %s is still not stored", segment.seq)
+                continue
+            self._waiting.remove(segment)
+            try:
+                self._derive(segment.seq, segment.media)
+            except Exception:  # noqa: BLE001 - the audio is stored; only its text is missing
+                logger.warning(
+                    "desktop meeting segment %s was stored late but not transcribed",
+                    segment.seq,
+                    exc_info=True,
+                )
 
     def _derive(self, seq: int, media: bytes) -> None:
         """Transcribe one admitted segment locally and record it as the segment's derivation."""
@@ -279,6 +367,7 @@ class DesktopMeetingSession:
                     if not segment.provisional and segment.text
                 ]
             except Exception as exc:
+                self._transcription_failing = True
                 self._quality.record_fallback(
                     self.session_id, capability="asr", kind="error", error=exc
                 )
@@ -289,6 +378,7 @@ class DesktopMeetingSession:
                     error=type(exc).__name__,
                 )
                 return
+        self._transcription_failing = False
         meeting_projection.record_desktop_derivation(
             session_id=self.session_id,
             session_seq=seq,
@@ -387,8 +477,23 @@ class DesktopMeetingSession:
     def admitted_segments(self) -> int:
         return self._admitted
 
+    @property
+    def waiting_segments(self) -> int:
+        """Captured segments that are not stored yet and will be tried again."""
+        return len(self._waiting)
+
+    @property
+    def lost_segments(self) -> int:
+        """Captured segments that will never be stored; each is a gap in the transcript."""
+        return self._lost
+
+    @property
+    def transcription_failing(self) -> bool:
+        """Whether the latest transcription attempt failed; the audio itself is stored."""
+        return self._transcription_failing
+
     def close(self) -> int:
-        """Flush, then close the ledger session with its final sequence count.
+        """Flush, store what still waits, then close the ledger session with its final count.
 
         The count covers every segment slot, including one whose admission failed, so the
         finalized transcript marks that audio as missing instead of reading as complete.
@@ -400,12 +505,15 @@ class DesktopMeetingSession:
                 self.flush()
             except Exception:  # noqa: BLE001 - the failed slot is already counted as a gap.
                 logger.warning("desktop meeting final flush failed; the segment is left as a gap")
+            self._store_waiting(len(self._waiting))
             meeting_ledger.close_meeting_session(
                 session_id=self.session_id,
                 final_seq_count=self._next_seq,
                 desktop_device_id=self.device_id,
             )
             self._closed = True
+            # A closed session takes no more audio: what still waits is a gap now.
+            self._drop_waiting()
             return self._next_seq
 
     def transcript_locator(self, vault_root: Path) -> str:
