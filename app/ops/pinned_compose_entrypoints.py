@@ -1,8 +1,9 @@
 """Check a candidate against the launch commands of the pinned channel Compose roots (#6992).
 
-DEV and TEST do not start a new image with that image's own ``docker-compose.yaml``. The deploy
-supervisor runs the Compose files of the deploy root it was installed from, which can be many
-merges older than the candidate. On 2026-12-25 a merge made ``python -m app.workers.outbox_worker``
+A deploy root installed before #7153 does not start a new image with that image's own
+``docker-compose.yaml``. The deploy supervisor runs the Compose files of the source installation,
+which can be many merges older than the candidate. Retire this module when every DEV and TEST root
+installs the deployed version's own Compose files. On 2026-12-25 a merge made ``python -m app.workers.outbox_worker``
 exit at once while those roots still ran it, and eleven DEV deploys failed at the health stage.
 
 This module records which entrypoints the pinned roots run (a snapshot committed under

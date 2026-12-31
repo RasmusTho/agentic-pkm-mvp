@@ -426,6 +426,87 @@ write_pin() {
   }
 }
 
+# The repository files that a DEV or TEST Compose call reads from the deploy root (#7153).
+# On a supervised host they belong to the pinned version: the pin and these files name the
+# same commit. Host tooling (this script and everything else the supervisor runs) changes
+# only with a source installation. tests/architecture/test_channel_compose_files.py keeps
+# this list complete.
+CHANNEL_COMPOSE_FILES=(
+  docker-compose.yaml
+  docker-compose.dev.yml
+  docker-compose.test.yml
+  docker-compose.bws.yml
+  docker-compose.bws-external.yml
+  docker-compose.full-host-vault.yml
+  docker-compose.legacy-vault.yml
+  docker-compose.test-vault.yml
+  docker-compose.scalar-rollback.yml
+  config/runtime.defaults.env
+  ops/scalar-rollback/nginx.conf
+  scripts/postgres_entrypoint.sh
+)
+
+# Never PROD, and never a developer checkout: only the supervisor sets this context.
+compose_files_follow_version() {
+  case "${channel}" in dev|test) ;; *) return 1 ;; esac
+  [ "${HOST_SECRET_PROVIDER:-}" = bws ] && [ -n "${BWS_DEPLOY_OPERATION_ID:-}" ]
+}
+
+install_version_compose_files() (
+  # Make the root's Compose files equal to the files of one commit. Every file is read from
+  # Git before the first one changes. A file that the commit does not have is removed, so a
+  # version can drop an unused overlay without a source installation first.
+  sha="${1:?version sha required}"
+  compose_files_follow_version || exit 0
+  staging="$(mktemp -d "${pin_file}.compose.XXXXXX")" || exit 1
+  trap 'rm -rf -- "${staging}"' EXIT
+  git -C "${ROOT}" ls-tree "${sha}" -- "${CHANNEL_COMPOSE_FILES[@]}" >"${staging}/tree" || exit 1
+  for path in "${CHANNEL_COMPOSE_FILES[@]}"; do
+    # `mv` onto a directory would move the file into it.
+    [ ! -d "${ROOT}/${path}" ] || exit 1
+    mkdir -p "$(dirname "${staging}/files/${path}")" || exit 1
+    mode="$(awk -F '\t' -v path="${path}" '$2 == path { print substr($1, 1, 6) }' "${staging}/tree")" || exit 1
+    # The supervisor runs with umask 0077, so set the committed mode explicitly.
+    case "${mode}" in
+      '') continue ;;
+      100644) mode=0644 ;;
+      100755) mode=0755 ;;
+      *) exit 1 ;;
+    esac
+    git -C "${ROOT}" show "${sha}:${path}" >"${staging}/files/${path}" || exit 1
+    chmod "${mode}" "${staging}/files/${path}" || exit 1
+  done
+  for path in "${CHANNEL_COMPOSE_FILES[@]}"; do
+    if [ ! -f "${staging}/files/${path}" ]; then
+      rm -f -- "${ROOT}/${path}" || exit 1
+    elif ! cmp -s "${staging}/files/${path}" "${ROOT}/${path}"; then
+      mkdir -p "$(dirname "${ROOT}/${path}")" || exit 1
+      mv -f -- "${staging}/files/${path}" "${ROOT}/${path}" || exit 1
+    fi
+  done
+)
+
+admit_version_compose_files() {
+  # Install and check the target's Compose files just before its pin is written, while every
+  # service still runs. On any refusal the previous version's files return.
+  local rc=0
+  if ! install_version_compose_files "${target_sha}"; then
+    rc=78
+  elif ! dev_test_environment_env_file_clobber_preflight; then
+    rc=90
+  elif ! compose config --quiet; then
+    rc=78
+  fi
+  [ "${rc}" -ne 0 ] || return 0
+  deploy_failure_reason compose_files_refused
+  if [ -n "${current_sha}" ] && ! install_version_compose_files "${current_sha}"; then
+    echo "Compose files of ${target_sha} refused; restoring those of ${current_sha} failed; services were not stopped" >&2
+  else
+    echo "Compose files of ${target_sha} refused; previous version kept; services were not stopped" >&2
+  fi
+  return "${rc}"
+}
+
 resolve_target_sha() {
   local sha="$1"
   if [ -n "${sha}" ]; then
@@ -1729,6 +1810,10 @@ rollback_failed_startup() {
   fi
   if [ -n "${current_sha}" ]; then
     echo "${reason} (status ${original_status}); attempting rollback to previous pin" >&2
+    if ! install_version_compose_files "${current_sha}"; then
+      echo "rollback Compose file restore failed for previous pin ${current_sha}; retaining the target pin" >&2
+      return 0
+    fi
     if ! write_pin "${pin_file}" "${current_sha}" "${current_digest}" "${current_activation_scope}"; then
       echo "rollback pin restore failed for previous pin ${current_sha}" >&2
       return 0
@@ -1791,6 +1876,9 @@ raise SystemExit(status)
 }
 
 restore_pre_migration_deploy_pin() {
+  if [ -n "${current_sha}" ]; then
+    install_version_compose_files "${current_sha}" || return $?
+  fi
   if [ "${CURRENT_PIN_SNAPSHOT_TAKEN}" = "1" ]; then
     if [ "${CURRENT_PIN_SNAPSHOT_EXISTED}" = "1" ]; then
       [ -n "${CURRENT_PIN_SNAPSHOT_FILE}" ] && \
@@ -2519,8 +2607,10 @@ fi
 
 # Same deploy-only-by-contract posture as the prod gate above (#4230): dev and
 # test never previously ran any Compose environment:-vs-env_file: precedence
-# check before mutation.
-if { [ "${channel}" = "dev" ] || [ "${channel}" = "test" ]; } && [ "${action}" = "deploy" ]; then
+# check before mutation. Where the Compose files follow the version, the same check runs
+# on the target's files in admit_version_compose_files (#7153).
+if { [ "${channel}" = "dev" ] || [ "${channel}" = "test" ]; } && [ "${action}" = "deploy" ] && \
+    ! compose_files_follow_version; then
   dev_test_environment_env_file_clobber_preflight || exit 90
 fi
 
@@ -2556,6 +2646,9 @@ export DEPLOY_EMBEDDING_REBUILD_REQUIRED_ACK
 capture_remote_mcp_services || exit $?
 
 DEPLOY_FAILURE_STAGE=pin_write
+if [ "${action}" = "deploy" ] && compose_files_follow_version; then
+  admit_version_compose_files || exit $?
+fi
 if [ "${action}" = "deploy" ] && [ "${HOST_SECRET_PROVIDER:-}" = bws ]; then
   snapshot_previous_pin_before_deploy || exit $?
 fi

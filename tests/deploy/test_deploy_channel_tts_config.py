@@ -146,6 +146,12 @@ def test_governed_runtime_env_supplies_tts_selectors_to_compose(tmp_path: Path, 
     assert "command=config" in blocked_config.stderr
     assert str(tts_root) not in blocked_config.stdout + blocked_config.stderr
 
+    # Validation without rendering is the one other `config` call that passes (#7153).
+    quiet_config = run_wrapper("config", "--quiet")
+    assert quiet_config.returncode == 0, quiet_config.stderr
+    assert "f" * 64 not in quiet_config.stdout + quiet_config.stderr
+    assert run_wrapper("config", "--quiet", "--services").returncode == 92
+
     fence_config = tmp_path / "effective-fence.yml"
     fence_config.touch(mode=0o600)
     handoff_env = env.copy()

@@ -883,6 +883,10 @@ commands of the Compose roots that DEV and TEST pin, recorded in
 rename that made eleven DEV deploys fail at the health stage on 2026-12-25. The census reads
 source and runs `--help` for the pinned `app.cli` command paths, so it takes a few seconds.
 
+Since #7153 a DEV or TEST deployment installs the deployed version's own Compose files. This check
+stays until every DEV and TEST installation has that behavior; see
+`docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Compose files follow the deployed version`.
+
 ## Post-merge heavy tests
 
 Owner decision (verbal, 2026-10-16, recorded in #6154): heavy test sets do not run on the PR path. They run after merge on the ygg verification VM (option B, #6158), with the repository controller now qualifying `dev` before test promotion (#6227); a GitHub-hosted run remains only as the missing-verdict fallback.

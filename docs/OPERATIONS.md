@@ -1043,8 +1043,9 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   Pinned Compose deployments that still invoke `python -m app.workers.outbox_worker`
   replace that process with the same CLI entrypoint. Retire this compatibility path
   once all channel deployment roots and rollback configurations use the CLI directly.
-- DEV and TEST start every candidate under the Compose files of their installed deploy root,
-  not the candidate's own (#6992). `config/deploy/pinned_compose_entrypoints.json` lists the
+- An installation from before #7153 starts every DEV or TEST candidate under the Compose files of
+  its installed deploy root, not the candidate's own (#6992). Later installations use the deployed
+  version's own files. Until every host has one, `config/deploy/pinned_compose_entrypoints.json` lists the
   entrypoints those roots run, and `tests/architecture/test_pinned_compose_entrypoints.py`
   refuses a PR whose tree no longer provides one (`pinned_entrypoint_missing`,
   `pinned_entrypoint_exits`, `pinned_entrypoint_not_runnable`,

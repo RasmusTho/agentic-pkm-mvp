@@ -1487,6 +1487,37 @@ adoption. It does not cover standalone rerun containers, separate Karakeep or
 scalar-rollback-only services, application-owned files, or accumulated images.
 The PROD configuration and Docker daemon defaults are unchanged.
 
+### Compose files follow the deployed version
+
+A supervised DEV or TEST deployment starts each version with that version's own Compose files
+(#7153, owner decision 2026-12-31). The channel pin and the installed Compose files name the same
+commit. Before this, a new image started with the Compose files of an older source installation.
+
+| What | Changes when |
+| --- | --- |
+| The files in `CHANNEL_COMPOSE_FILES` in `scripts/deploy_channel.sh`: the base file, the overlays, and the repository files that they read by relative path | On every DEV or TEST deployment, from the Git objects of the deployed commit |
+| Host tooling: `scripts/deploy_channel.sh`, the other scripts and the supervisor's own source | Only with an approved source installation |
+| Host settings and state: the channel pin's own settings, `runtime.env`, secrets, vaults and volumes | Never through a deployment's Compose files |
+
+The script installs the files in stage `pin_write`, before it writes the pin and while every service
+still runs. Then it checks them: `docker compose config --quiet` must accept them, and they must not
+blank a value that `runtime.env` supplies. If a check fails, the previous version's files return, the
+pin does not change and no service stops. The deployment then ends with class
+`compose_files_refused`.
+
+A later failure that restores the previous pin also restores that version's Compose files before it
+starts the services again. A failure that keeps the new pin, for example after a migration, keeps the
+new files.
+
+A file that the deployed commit does not have is removed from the root. If a version needs a
+repository file that is not in the list, install the updated `scripts/deploy_channel.sh` first;
+`tests/architecture/test_channel_compose_files.py` fails until the list names the file.
+
+PROD keeps its installed Compose files, and so does every deployment that the supervisor did not
+start. The behavior begins on a host with the first source installation that contains it. Until then,
+and as long as any DEV or TEST installation lacks it, the check in
+`docs/development/TEST_STRATEGY_HOT_PATH.md :: Pinned Compose entrypoints` stays necessary.
+
 ### Explicit native principal cutover (DEV/TEST)
 
 The native BWS host entrypoint accepts `--principal-cutover` for an explicitly initiated
@@ -3030,8 +3061,8 @@ datagram containing only `MESSAGE`, fixed `PRIORITY`, and fixed `SYSLOG_IDENTIFI
 one allowlisted code, else `command_failed` (#6823): `source_projection` has its own reasons, and
 every other stage accepts the step names of `prepare_instance_state_deployment` (for example
 `writer_inventory` when the host-wide writer census is not empty, or `fence_plan`, `writer_stop`,
-`deployment_prove`) and `remote_mcp_capture_failed`, `remote_mcp_retire_failed` and
-`remote_mcp_restore_failed`. A missing, duplicated or unknown marker is `command_failed`. The journal
+`deployment_prove`), `compose_files_refused`, and `remote_mcp_capture_failed`,
+`remote_mcp_retire_failed` and `remote_mcp_restore_failed`. A missing, duplicated or unknown marker is `command_failed`. The journal
 derives its trusted unit metadata; callers supply no trusted fields, raw output, arguments,
 environment, endpoints, paths, or secret values. Socket absence, refusal, or saturation remains
 best-effort diagnostic loss and never changes the original refusal, pending operation, lock, or
