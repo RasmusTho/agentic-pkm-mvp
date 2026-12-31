@@ -19,7 +19,7 @@ import subprocess
 from typing import Any
 
 from app.ops.acceptance_durations import assemble_and_retain
-from app.ops.acceptance_memory import MemoryLimit
+from app.ops.acceptance_memory import MemoryLimit, cpu_weight_applied, cpu_weight_args
 from app.ops.heavy_acceptance import (
     DURATION_PREFIX, PROFILE_DEADLINE, RESULT_PREFIX, HeavyAcceptanceError, classify, identity,
 )
@@ -207,7 +207,7 @@ class HeavyAcceptanceRunner:
                        'PYTHONPYCACHEPREFIX': BYTECODE_CACHE, 'PYTHONUNBUFFERED': '1', 'LANG': 'C.UTF-8'}
         container = self._docker(
             'create', '--name', self.name + '-tests', *labels,
-            '--log-driver', 'json-file', '--log-opt', 'max-size=50m', '--log-opt', 'max-file=3',
+            '--log-driver', 'json-file', '--log-opt', 'max-size=50m', '--log-opt', 'max-file=3', *cpu_weight_args(),
             *(self.memory_limit.docker_args() if self.memory_limit is not None else []),
             '--init',
             '--network', 'none', '--read-only', '--cap-drop', 'ALL',
@@ -228,6 +228,7 @@ class HeavyAcceptanceRunner:
             or config.get('Init') is not True
             or config.get('ReadonlyRootfs') is not True or config.get('CapDrop') != ['ALL']
             or config.get('Binds') or config.get('PortBindings')
+            or not cpu_weight_applied(config)
             or (self.memory_limit is not None and not self.memory_limit.applied(config))
             or any(m.get('Type') not in {'bind', 'tmpfs'} for m in row.get('Mounts', []))
             or any(str(m.get('Source', '')).endswith('docker.sock') for m in row.get('Mounts', []))):

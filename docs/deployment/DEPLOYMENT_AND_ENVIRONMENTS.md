@@ -1209,6 +1209,16 @@ No full-profile peak or live adoption is established by this repository change. 
 tests, unrelated containers, daemon/kernel overhead and uncontrolled writers remain outside these
 limits, and a sample or individual cgroup limit is not an absolute reservation against global OOM.
 
+The same disposable containers (PG database, PG tests and heavy) are always created with
+`--cpu-shares 8192`, so they get CPU before idle product services when the guest is saturated
+(#6810). The service containers keep the default weight and are never paused, stopped or
+reconfigured. The weight only orders contending work: it is neither a cap nor a reservation, and an
+idle gate leaves all CPU to the services. Each runner reads the applied value back through Docker
+before start and refuses the run on a mismatch. Docker converts shares to cgroup-v2 `cpu.weight`:
+runc 1.3.4 gives 532 against the default 100, while older runc maps small values such as 2048 below
+the default. The installed supervisor creates these containers, so the weight takes effect on a
+channel only after a source installation that contains it.
+
 The controller dispatches `.github/workflows/post-merge-heavy-tests.yml` once with the bounded
 verdict, using the existing Actions read/write, Contents read, Metadata read client only. A durable
 intent precedes the heavy run and the dispatch: a crash during the run is conservatively refused,

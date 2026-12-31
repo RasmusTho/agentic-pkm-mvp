@@ -990,6 +990,7 @@ class _FakeDocker:
         self.repository = repository
         self.oom = False
         self.limit_mismatch = False
+        self.cpu_mismatch = False
         self.finished = False
         self.init_value = init_value
         self.attach_deadline = False
@@ -1057,6 +1058,12 @@ class _FakeDocker:
                 "CapDrop": ["ALL"],
                 "Memory": memory + int(self.limit_mismatch),
                 "MemorySwap": swap,
+                "CpuShares": (
+                    int(self.created[self.created.index("--cpu-shares") + 1])
+                    if "--cpu-shares" in self.created
+                    else 0
+                )
+                - int(self.cpu_mismatch),
             }
             if self.init_value is not _MISSING_INIT:
                 host_config["Init"] = self.init_value
@@ -1237,6 +1244,30 @@ def test_runner_refuses_unqualified_init_before_start(tmp_path, monkeypatch, ini
     with pytest.raises(heavy.HeavyAcceptanceError, match="heavy_container_unqualified"):
         runner.verify()
     assert not any(call[1:3] == ["start", "--attach"] for call in fake.calls)
+    assert fake.container is None and not runner.directory.exists()
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_acceptance_cpu_weight_leaves_services_untouched(tmp_path, monkeypatch, mismatch):
+    output = heavy.RESULT_PREFIX + json.dumps(_summary()) + "\n"
+    runner, fake = _runner(tmp_path, monkeypatch, output)
+    fake.cpu_mismatch = mismatch
+    if mismatch:
+        with pytest.raises(heavy.HeavyAcceptanceError, match="heavy_container_unqualified"):
+            runner.verify()
+    else:
+        assert runner.verify()["result"] == "passed"
+    assert fake.created[fake.created.index("--cpu-shares") + 1] == "8192"
+    docker_calls = [call[1:] for call in fake.calls if call[0] == "docker"]
+    assert docker_calls
+    # The weight is set at creation of the owned container only. Nothing
+    # reconfigures, pauses, stops or restarts any container.
+    assert {call[0] for call in docker_calls} <= {"image", "container", "create", "inspect", "start", "rm"}
+    owned = "c" * 64
+    for call in docker_calls:
+        if call[0] in {"start", "rm", "inspect"}:
+            assert call[-1] == owned
+    assert any(call[0] == "start" for call in docker_calls) is not mismatch
     assert fake.container is None and not runner.directory.exists()
 
 

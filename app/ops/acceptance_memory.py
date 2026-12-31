@@ -1,4 +1,7 @@
-"""Optional, root-owned memory budgets for disposable DEV/TEST acceptance."""
+"""Resource policy for disposable DEV/TEST acceptance containers.
+
+The memory budgets are optional and root-owned; the CPU weight is fixed.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,6 +16,19 @@ from typing import Any
 CONFIG_ROOT = Path('/etc/yggdrasil/bws-deploy')
 MIN_MEMORY = 6 * 1024**2  # Docker's documented minimum.
 MAX_INTEGER = 2**63 - 1
+# Product services run without a share, which cgroup v2 reads as cpu.weight 100.
+# Docker converts shares to a weight, and older runc maps 2048 to 79, below that
+# default. 8192 stays well above it under both the old and the new conversion.
+ACCEPTANCE_CPU_SHARES = 8192
+
+
+def cpu_weight_args() -> list[str]:
+    return ['--cpu-shares', str(ACCEPTANCE_CPU_SHARES)]
+
+
+def cpu_weight_applied(config: Any) -> bool:
+    return (isinstance(config, dict) and type(config.get('CpuShares')) is int
+            and config['CpuShares'] == ACCEPTANCE_CPU_SHARES)
 
 
 class AcceptanceMemoryError(ValueError):
