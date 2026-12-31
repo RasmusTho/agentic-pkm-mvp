@@ -1470,7 +1470,7 @@ def _old_disk_state(config: Any, request: dict[str, str]) -> dict[str, object]:
 
 def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]:
     """Read the exact tracked app/scripts Python tree without importing candidate code."""
-    from app.ops.bws_control_installation import _RETIRED_6862
+    from app.ops.bws_control_installation import _RETIRED_6862, _RETIRED_7122
 
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         _refuse()
@@ -1506,7 +1506,7 @@ def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]
             if kind == "tree":
                 # A directory at a retirement path is a conflict even when it
                 # contains no Python blobs and would disappear from the inventory.
-                if mode != "040000" or path in _RETIRED_6862:
+                if mode != "040000" or path in _RETIRED_6862 or path in _RETIRED_7122:
                     _refuse()
                 continue
             if mode not in {"100644", "100755"}:
@@ -1667,7 +1667,7 @@ def candidate_manifest(
     backup_root: Any, git_show: Any, git_source_files: Any = None, git_file_mode: Any = None,
 ) -> tuple[tuple[Any, ...], dict[tuple[str, str], bytes], dict[str, Any]]:
     """Build an exact candidate delta from an old disk snapshot and Git tree."""
-    from app.ops.bws_control_installation import Change, _RETIRED_6862
+    from app.ops.bws_control_installation import Change, _pinned_retirement
     from app.ops.bws_installation_lifecycle import _LifecycleCloseUncertain
     from app.ops.host_secret_contract import load_host_secret_contract_bytes
 
@@ -1798,17 +1798,18 @@ def candidate_manifest(
                 _refuse()
             missing = old_paths - candidate_paths
             if missing:
-                if root_name != "application" or missing != set(_RETIRED_6862):
+                pinned = _pinned_retirement(missing)
+                if root_name != "application" or pinned is None:
                     _refuse()
                 for relative in sorted(missing):
                     key = (root_name, relative)
                     original = old_by_key[key]
-                    if original["mode"] != 0o644 or original["sha256"] != _RETIRED_6862[relative]:
+                    if original["mode"] != 0o644 or original["sha256"] != pinned[relative]:
                         _refuse()
                     # Keep retirement in the post-stop target group. An empty
                     # payload alone is a normal file, only a null digest retires.
                     payloads[key] = b""
-                    changes.append(Change(root_name, relative, _RETIRED_6862[relative], 0o644, None, 0o644))
+                    changes.append(Change(root_name, relative, pinned[relative], 0o644, None, 0o644))
             for relative in sorted(target_paths):
                 candidate_raw, candidate_mode = candidate_file_data[relative]
                 key = (root_name, relative)

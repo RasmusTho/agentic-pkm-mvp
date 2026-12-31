@@ -163,7 +163,7 @@ _DEPLOY_TOOLING_MODES: Mapping[str, int] = {
     "scripts/lib/instance_state_deployment.sh": 0o644,
 }
 # The 17 Python blobs removed by #6862, read from parent 7efe12f4ea4dc79b10e1183cc243b58271141293.
-# Only this complete application-root set can be retired by the full-source installer.
+# The full-source installer can retire only complete pinned application-root sets.
 _RETIRED_6862: Mapping[str, str] = {
     "app/capture/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "app/capture/writer.py": "7f37fba2e88b3ae7c7da10171ee7ae80478a1cb5e262ecb4725a941e53f94897",
@@ -183,6 +183,12 @@ _RETIRED_6862: Mapping[str, str] = {
     "app/writeback/bundle_proposal.py": "6c555875ebc454af1610fb6bd81d01c38682464d655bee6693463e3588ddffa5",
     "app/writeback/production_proposal.py": "4b7ff31eeb24005638544c9470ef2f2bb8959938d748d148c0e81c55225ce9bd",
 }
+# The three Python blobs removed by #7122, read from parent 2318505dfc1d7c5e365e357715af60bcf91a1616.
+_RETIRED_7122: Mapping[str, str] = {
+    "app/builderops/delivery_plan_compiler.py": "5ff72b0f98432dc1a89b598156445465e05ff0856a9706a34c80b5e4038bba74",
+    "app/builderops/delivery_reducer.py": "e063afec4c7d269c30ee2b8df061622a70e49a904c8b9fb06c75cf6b0920ee71",
+    "app/builderops/delivery_runner.py": "625329d3dcf501df056fbb27e7c44ddcfcbd36b38cb50cc3457dcc01276bbc7c",
+}
 # Reserve a conservative sum of transient descriptors in the fixed source
 # lifecycle: one retained runtime FD, all seven parent-side descriptors that
 # subprocess.Popen may hold while starting a DEV/TEST service command with
@@ -194,6 +200,13 @@ _SOURCE_DESCRIPTOR_TRANSIENT_RESERVE = 9
 
 def _refuse(reason: str) -> NoReturn:
     raise InstallationRefused(reason)
+
+
+def _pinned_retirement(paths: set[str]) -> dict[str, str] | None:
+    """Return the pinned digests only when paths is exactly one or both complete sets."""
+    pinned = {path: digest for group in (_RETIRED_6862, _RETIRED_7122)
+              if set(group) <= paths for path, digest in group.items()}
+    return pinned if pinned and set(pinned) == paths else None
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
@@ -234,7 +247,8 @@ def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
     if len(set(keys)) != len(keys) or set(payloads) != set(keys):
         _refuse("manifest_refused")
     retired = {(c.root, c.path) for c in changes if c.after_sha256 is None}
-    if retired and (not allow_retirement or retired != {("application", name) for name in _RETIRED_6862}):
+    pinned = _pinned_retirement({path for _, path in retired}) or {}
+    if retired and (not allow_retirement or retired != {("application", name) for name in pinned}):
         _refuse("manifest_refused")
     paths = []
     for root in (*roots.values(), backup):
@@ -283,7 +297,7 @@ def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
         if not allowed or type(change.mode) is not int or not mode_ok or not before_ok:
             _refuse("manifest_refused")
         if change.after_sha256 is None:
-            if (change.before_sha256 != _RETIRED_6862[change.path]
+            if (change.before_sha256 != pinned[change.path]
                     or change.before_mode != 0o644 or change.mode != 0o644
                     or type(data) is not bytes or data != b""):
                 _refuse("manifest_refused")
