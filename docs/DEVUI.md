@@ -166,8 +166,8 @@ them into a universal object hierarchy or a shared lifecycle state machine.
 | Concern | Existing authority or contract |
 | --- | --- |
 | Meaning and scope | Owner docs, ADRs, task specifications, GitHub Issues, and `IssueScope` |
-| Delivery proposal and approval | `DeliveryRequest`, `DeliveryPreview`, `ApprovalEvidence`, and `DeliveryInitiation.v2` |
-| Execution | Workflow receipts, attempts, worker context/invocation/result contracts, BuilderOps journal/outbox |
+| Delivery proposal and approval | The selected workflow's own preview and approval. The proposed `Delivery*` schemas were retired with #4163. |
+| Execution | Workflow receipts, attempts, execution routing records, BuilderOps journal/outbox |
 | Result facts | GitHub/Git/CI/review/merge readback and typed receipts |
 | Capability learning | CKM-derived/provenance-bound evidence and BuilderOps retrospective records |
 | Owner view | This read-only, rebuildable composition envelope |
@@ -217,10 +217,9 @@ in particular merge is not delivery, delivery is not promotion, and **Ready to t
 owner trial nor acceptance. Owner-tried and owner-accepted remain future typed receipts until their
 governing authority exists.
 
-Claude and Codex handoffs use the existing durable chain
-`WorkerContextPack → WorkerInvocation → provider/session carrier → WorkerResultV2`
-`(with StructuredWorkerResult) → Receipt`. Provider/session identifiers and model metadata are
-provenance only. Resumption reads the BuilderOps journal, typed receipts, and live provider readback;
+Claude and Codex handoffs use the selected workflow's own context, attempt and result records. The
+worker schemas proposed for this chain were removed with #4163. Provider/session identifiers and
+model metadata are provenance only. Resumption reads the BuilderOps journal, typed receipts, and live provider readback;
 it never treats chat history as delivery authority.
 
 ### Decision-support and information-depth contract
@@ -589,7 +588,7 @@ reference. A model explanation or a technical label can explain a fact; it canno
 | Fact kind | Canonical producer and authority | Identity and revision | Authorization and readback | Invalidation and projection |
 | --- | --- | --- | --- | --- |
 | `owner_ask` | The existing authenticated action boundary, from `TypedCommandProposal.v1` / `DeliveryRequest.v1` and its `DeliveryPreview.v1`; a Human Exception is the owner-decision category, not the fact store. | `subject_ref`, proposal/request id, preview hash, source snapshot refs, and expiry. | The owner principal is checked by the action boundary. Read back the initiation receipt or typed refusal; `Start/Hold` is the first bounded confirmation pair. | Changed subject, scope, source, or expiry withdraws the ask. devUI may project the pending ask and its consequence of waiting only from the returned source. |
-| `ready_to_try` | The deployment/verification owner, using an exact `DeliveryReceipt.v2` or equivalent BuilderOps deployment/readiness receipt. | Candidate source/image/config identity, target environment, verification revision, and receipt id. | The deployment owner proves health/read-only smoke, rollback identity, and absence of blocking evidence. Read back the receipt and current candidate identity. | A new candidate, environment, failed health/readback, or stale receipt withdraws readiness. Merge, Issue closure, availability, or a model claim never substitutes for it. |
+| `ready_to_try` | The deployment/verification owner, using an exact BuilderOps deployment/readiness receipt. | Candidate source/image/config identity, target environment, verification revision, and receipt id. | The deployment owner proves health/read-only smoke, rollback identity, and absence of blocking evidence. Read back the receipt and current candidate identity. | A new candidate, environment, failed health/readback, or stale receipt withdraws readiness. Merge, Issue closure, availability, or a model claim never substitutes for it. |
 | `owner_trial` | The existing authenticated BuilderOps service's separate [candidate-bound outcome contract](builderops/BUILDEROPS_VAULT_OBJECT_MODEL.md#candidate-bound-owner-outcome-contract-fca-09), implemented by FCA-05/#5404; withdrawn until the writer and source admission are verified. | Exact subject/repository, candidate source/image/config, environment/readiness receipt, profile/AC revision, owner confirmation and observation time. | Only an authenticated, explicitly confirmed owner submission records `tried` or `unable_to_try` plus the bounded observation/limitation refs. Read the immutable outcome receipt and current source binding. | Changed binding or unavailable evidence withdraws current trial projection; the old receipt remains history. Trial does not decide acceptance. |
 | `owner_acceptance` | The same separate outcome writer with `fact_kind: owner_acceptance`; ADR-0065 supplies no acceptance authority. | The complete candidate/environment/readiness/profile/AC binding, exact criterion scope, owner confirmation, decision time and predecessor/trial refs. | Explicit owner `accepted`/`rejected` only. Whole-profile acceptance requires all required criteria and the matching current `tried` receipt; rejection can explicitly have no trial. | Changed candidate/profile/authority/limits or a corrected trial withdraws current acceptance. Corrections require new owner confirmation and append-only source lineage; timestamps never settle conflicts. |
 
@@ -990,8 +989,8 @@ Delivered now:
 - admitted local GET `/api/devui/overview`, rebuilding live composition once and invoking the
   delivered Overview composer with only trusted, source-ordered Cockpit `working` candidates,
   delivered by #4744 / PR #4772 and #4834;
-- the independent fast lane and shared delivery contracts from #4164 and #4165. The unused
-  compiler, reducer and runner from #4166 and #4167 were removed when #4163 was retired;
+- the independent fast lane from #4164 and the shared hashing helpers from #4165. The unused
+  schemas, compiler, reducer and runner from #4165–#4167 were removed when #4163 was retired;
 - BSC-01 through BSC-03 pure, nonvisual inventory, workflow/capability, and coverage/deviation
   composers; the [Builder System Control ledger](DEVUI_BUILDER_SYSTEM_CONTROL/README.md#current-to-target-truth)
   owns their partial scope;
