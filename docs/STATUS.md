@@ -157,9 +157,9 @@ explicit gaps. Builder Vault carries the operational handoff and private evidenc
 a descriptive status view; application deployment, release eligibility and capability acceptance
 remain with their existing owners.
 
-**Builder delivery (2026-12-30, repository).** The unused plan compiler, reducer and runner
-from [the retired delivery plan](DETERMINISTIC_DELIVERY_ORCHESTRATION/README.md) were removed.
-Independent Issue dispatch and shared delivery contracts remain in use. The separate
+**Builder delivery (2026-12-31, repository).** The unused plan compiler, reducer, runner and message
+schemas from [the retired delivery plan](DETERMINISTIC_DELIVERY_ORCHESTRATION/README.md) were removed.
+Independent Issue dispatch and the shared hashing helpers remain in use. The separate
 [temporal-intention proposal](BUILDEROPS_TEMPORAL_INTENTION_AUTHORITY/README.md) closed at
 privacy preflight. It introduced no lifecycle writer or collection service.
 

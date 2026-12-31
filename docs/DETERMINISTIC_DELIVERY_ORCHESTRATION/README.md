@@ -5,14 +5,15 @@ Owner: Builder System governance
 Temporal class: historical
 Review cadence: on reconsideration
 Source of truth: GitHub for delivery history and the current repository for retained code
-Last reviewed: 2026-12-30
+Last reviewed: 2026-12-31
 
 # Deterministic Delivery Orchestration
 
 The owner retired the delivery engine under #4163 in favour of the OpenHands work in #6600.
-The independent fast lane (#4164) and shared contracts (#4165) remain in use. The unused
-plan compiler (#4166), reducer and runner (#4167) were removed after delivery. The remaining
-work (#4168, #4169, #4170 and #4466) closed as not planned.
+The independent fast lane (#4164) remains in use. From the contracts task (#4165), only the shared
+value types and canonical hashing remain. The unused message schemas, plan compiler (#4166),
+reducer and runner (#4167) were removed after delivery. The remaining work (#4168, #4169, #4170
+and #4466) closed as not planned.
 
 Preview, retry limits, owner states and delivery measurements now belong to #6600, #6618,
 #4741 and #5850 respectively. The design and tests named below describe the original proposal.

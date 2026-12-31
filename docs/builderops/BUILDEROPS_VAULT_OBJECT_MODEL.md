@@ -672,7 +672,7 @@ existing source contracts and, where a durable transition must be recorded, by a
 | Fact | Existing carrier | BuilderOps responsibility | Not implied |
 | --- | --- | --- | --- |
 | `owner_ask` | `TypedCommandProposal.v1` / `DeliveryRequest.v1` + `DeliveryPreview.v1` | Preserve source refs, proposal hash, expiry, action-boundary receipt, and refusal/withdrawal reason. | A model suggestion, Human Exception label, or preview authorizes execution. |
-| `ready_to_try` | Exact deployment/verification `DeliveryReceipt.v2` or equivalent runtime receipt | Preserve candidate/environment/source revision, health/read-only smoke, rollback identity, and current readback. | Merge, closure, availability, or image presence means ready. |
+| `ready_to_try` | Exact deployment/verification runtime receipt | Preserve candidate/environment/source revision, health/read-only smoke, rollback identity, and current readback. | Merge, closure, availability, or image presence means ready. |
 | `owner_trial` | `BuilderOpsReceipt` with the separate `builder_owner_outcome.v1` payload below, after its writer is admitted | Preserve the authenticated owner actor, exact candidate/readiness/profile binding, bounded observation and correction lineage. | A screenshot, model response, temporal-intention disposition or agent status is a trial. |
 | `owner_acceptance` | The same existing receipt carrier with `fact_kind: owner_acceptance`, after its writer is admitted | Preserve the owner's explicit accepted/rejected decision, exact criterion/profile version and trial basis. | A successful test, deployment, BuilderDecision or `owner_trial` is owner acceptance. |
 

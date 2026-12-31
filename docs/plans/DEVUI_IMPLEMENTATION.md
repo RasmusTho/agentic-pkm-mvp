@@ -100,11 +100,11 @@ it. See `docs/audits/BUILDER_SYSTEM_INTENT_EVIDENCE_GOVERNANCE_2026-08-10.md`.
 | Builder System Control | Owner docs, process map, skill contracts, bounded capability declarations, source-owned intent/decision/evidence joins, BuilderOps/live evidence | BSC-01..03 pure nonvisual inputs delivered; source-connected route/UI, previews and whole lens remain targets |
 | Proposal/preview | Exact workflow preview bound to the approved scope | The DDO compiler was retired with #4163 |
 | Lawful transitions | Authenticated workflow commands | The workflow must prove authority for each effect |
-| Worker | Context, invocation and result contracts | Shared schemas remain. The DDO runner and reducer were removed. |
+| Worker | The selected workflow's context, attempt and result records | The DDO worker schemas, runner and reducer were removed. |
 | Durable state/effects | BuilderOps PostgreSQL transaction/outbox/fencing kernel | Dedicated control plane activated per #5181's 2026-09-12 receipt; complete client-authority cutover and selected workflow effects require their own proof |
 | Live status | `DeliveryRunView.v1` | Specified target, not delivered |
 | Delivery truth | GitHub/dispatcher/Git/CI/review/merge/closure | Existing authority |
-| Results | `DeliveryReceipt.v2` and attempt-terminal evidence | Receipt seam delivered; complete attempt terminality target |
+| Results | Workflow receipts and attempt-terminal evidence | `DeliveryReceipt.v2` was removed with #4163; complete attempt terminality target |
 | Visual base | Yggdrasil Design System and tested Cockpit patterns | PR #5157 supplies the connected read-only repository shell; #4982 supplies illustrative unified-journey design evidence. Fixture-bound BSC validation, complete accessibility, VM102 deployment, and owner acceptance remain separate targets |
 
 The [current-state owner](../DEVUI.md#current-state-and-target) binds these distinctions to the
