@@ -12,7 +12,8 @@ CURRENT_PIN_SNAPSHOT_FILE=""
 CURRENT_PIN_SNAPSHOT_TAKEN=0
 CURRENT_PIN_SNAPSHOT_EXISTED=0
 CURRENT_PIN_SNAPSHOT_PRESERVE=0
-# 1 from the first change of the target's Compose files until its pin is written (#7153).
+# 1 while the installed Compose files can differ from the version that the pin names: from
+# their first change, in a deploy or a rollback, until that version's pin is written (#7153).
 COMPOSE_FILES_AWAIT_PIN=0
 # One bounded reason for the failing step (#6823). source_projection prints its own
 # reason marker (native_source_failure); every other stage reports this one, if set.
@@ -492,16 +493,16 @@ install_version_compose_files() (
 )
 
 restore_pinned_compose_files() {
-  # The run ended after it changed the Compose files and before it wrote the target's pin,
-  # so no service has stopped. Put back the files of the version that the pin names.
+  # The run ended after it changed the Compose files and before it wrote the pin that goes
+  # with them. The pin decides: install the files of the version that it names.
   local pinned_sha=""
   COMPOSE_FILES_AWAIT_PIN=0
-  [ -f "${pin_file}" ] || return 0
+  compose_files_follow_version && [ -f "${pin_file}" ] || return 0
   if pinned_sha="$(read_pin "${pin_file}")" && [ -n "${pinned_sha}" ] && \
       install_version_compose_files "${pinned_sha}"; then
-    echo "Compose files of the pinned version ${pinned_sha} restored; services were not stopped" >&2
+    echo "Compose files of the pinned version ${pinned_sha} restored" >&2
   else
-    echo "restoring the Compose files of the pinned version failed; services were not stopped" >&2
+    echo "restoring the Compose files of the pinned version failed" >&2
     return 1
   fi
 }
@@ -1828,6 +1829,7 @@ rollback_failed_startup() {
   fi
   if [ -n "${current_sha}" ]; then
     echo "${reason} (status ${original_status}); attempting rollback to previous pin" >&2
+    COMPOSE_FILES_AWAIT_PIN=1
     if ! install_version_compose_files "${current_sha}"; then
       echo "rollback Compose file restore failed for previous pin ${current_sha}; retaining the target pin" >&2
       return 0
@@ -1836,6 +1838,7 @@ rollback_failed_startup() {
       echo "rollback pin restore failed for previous pin ${current_sha}" >&2
       return 0
     fi
+    COMPOSE_FILES_AWAIT_PIN=0
     APP_IMAGE_DIGEST_SUFFIX="${current_digest:+@${current_digest}}"
     export APP_IMAGE_DIGEST_SUFFIX
     if [ "${action}" = "deploy" ] && \
@@ -1895,6 +1898,7 @@ raise SystemExit(status)
 
 restore_pre_migration_deploy_pin() {
   if [ -n "${current_sha}" ]; then
+    COMPOSE_FILES_AWAIT_PIN=1
     install_version_compose_files "${current_sha}" || return $?
   fi
   if [ "${CURRENT_PIN_SNAPSHOT_TAKEN}" = "1" ]; then
@@ -1907,6 +1911,7 @@ restore_pre_migration_deploy_pin() {
       rm -f -- "${pin_file}" || return $?
     fi
     CURRENT_PIN_SNAPSHOT_TAKEN=0
+    COMPOSE_FILES_AWAIT_PIN=0
   else
     return 78
   fi

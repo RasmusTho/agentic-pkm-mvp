@@ -1507,7 +1507,7 @@ the files of the version that the pin still names. No service has stopped at tha
 
 A later failure that restores the previous pin also restores that version's Compose files before it
 starts the services again. A failure that keeps the new pin, for example after a migration, keeps the
-new files.
+new files. If the previous pin itself cannot be restored, the script puts the new version's files back.
 
 A file that the deployed commit does not have is removed from the root. If a version needs a
 repository file that is not in the list, install the updated `scripts/deploy_channel.sh` first;

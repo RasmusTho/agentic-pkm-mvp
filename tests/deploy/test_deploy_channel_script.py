@@ -9880,8 +9880,7 @@ def test_unusable_candidate_compose_files_are_refused_before_services_stop(
 
     assert result.returncode == returncode, result.stdout + result.stderr
     assert f"Compose files of {target_sha} refused" in result.stderr
-    assert (f"Compose files of the pinned version {current_sha} restored; services were not stopped"
-            in result.stderr)
+    assert f"Compose files of the pinned version {current_sha} restored" in result.stderr
     assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=pin_write" in result.stderr
     assert "YGGDRASIL_DEPLOY_FAILURE_REASON=compose_files_refused" in result.stderr
     assert pin.read_bytes() == pin_before
@@ -9911,6 +9910,29 @@ def test_compose_files_return_when_the_pin_cannot_be_written(tmp_path: Path, unw
     assert pin.read_bytes() == pin_before
     assert _installed_compose_versions(root) == {"current"}
     assert not _compose_versions_for(env, " pull ")
+
+
+@pytest.mark.parametrize("failure", ["image_pull", "source_preflight"])
+def test_compose_files_follow_the_target_pin_when_its_rollback_fails(tmp_path: Path, failure: str) -> None:
+    root, env, _current_sha, target_sha = _compose_version_harness(tmp_path)
+    env.update({
+        "image_pull": {"FAKE_DOCKER_FAIL_MATCH": " pull ", "DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS": "0"},
+        "source_preflight": {"FAKE_OLLAMA_UP_RC": "43"},
+    }[failure])
+    # The target's pin is written; every later write of the pin fails.
+    pin = root / "config/deploy/dev.env"
+    mv = tmp_path / "bin/mv"
+    mv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "${{!#}}" = "{pin}" ] && grep -q "{target_sha}" "{pin}"; then exit 91; fi\n'
+        'exec /bin/mv "$@"\n', encoding="utf-8")
+    mv.chmod(0o755)
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode != 0
+    assert _read_pin_tag(pin) == target_sha, result.stderr
+    assert _installed_compose_versions(root) == {"target"}, result.stderr
 
 
 @pytest.mark.parametrize("channel,supervised", [("prod", True), ("dev", False), ("test", False)])
