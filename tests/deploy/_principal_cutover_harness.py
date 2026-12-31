@@ -183,6 +183,11 @@ class NativeShellBoundary:
                 print((REPO / args[-1].split(':', 1)[1]).read_text(), end='')
             elif 'cat-file' in args:
                 assert args[-2] == '-e'
+            elif 'ls-tree' in args and 'docker-compose.yaml' in args:
+                # The Compose files of the deployed version (#7153); `show` above serves them.
+                for name in args[args.index('--') + 1:]:
+                    mode = '100755' if os.access(REPO / name, os.X_OK) else '100644'
+                    print(f'{mode} blob {"0" * 40}\t{name}')
             else:
                 assert 'ls-tree' in args or 'diff' in args
         elif kind == 'psql':
