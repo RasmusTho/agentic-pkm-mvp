@@ -3551,6 +3551,9 @@ def test_builderops_pg_selection_runs_in_actions_lane(tmp_path: Path) -> None:
     assert notify["if"] == "${{ !cancelled() && github.event_name == 'push' }}"
     assert notify["permissions"] == {"contents": "read", "issues": "write"}
     assert "--builderops-pg" in notify["steps"][-1]["run"]
+    # An overlapping older run must not change the alert that a newer SHA owns.
+    script = notify["steps"][-1]["run"]
+    assert script.index('"$head" != "$SHA"') < script.index("gh issue list")
 
 
 def test_full_suite_lane_skips_deferred_heavy_shards(tmp_path: Path) -> None:

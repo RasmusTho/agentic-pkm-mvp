@@ -130,7 +130,7 @@ The Builder System PG acceptance run is red on `main` at `{sha}`: {run_url}
 
 Job result: `{result}`
 
-This is the only place where these tests run against PostgreSQL. They do not gate DEV or TEST. Later red runs comment on this Issue. The next green run on `main` closes it.
+This is the only place where these tests run against PostgreSQL. They are not part of the `postmerge-pg.v2` channel gate. Later red runs comment on this Issue. The next green run on `main` closes it.
 
 ## Scope
 

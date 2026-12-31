@@ -38,8 +38,16 @@ from app.services.audit import audit_event
 # AC1 — real Postgres (pytest.mark.pg)
 # ---------------------------------------------------------------------------
 
+@pytest.fixture
+def migrated_pg(monkeypatch: pytest.MonkeyPatch):
+    from tests.helpers.migrated_pg import migrated_database
+
+    with migrated_database(monkeypatch) as dsn:
+        yield dsn
+
+
 @pytest.mark.pg
-def test_audit_row_written_on_action() -> None:
+def test_audit_row_written_on_action(migrated_pg: str) -> None:
     """An audit_event call against a live pg writes at least one audit row.
 
     Requires DATABASE_URL/DB_DSN to name a reachable non-production Postgres —
@@ -92,7 +100,7 @@ def test_audit_row_written_on_action() -> None:
 
 
 @pytest.mark.pg
-def test_audit_row_written_for_object_scoped_action() -> None:
+def test_audit_row_written_for_object_scoped_action(migrated_pg: str) -> None:
     """The real promotion-gate path: an object-scoped audit row is still written.
 
     The `audit.object_id` FK references the legacy `objects` table, but the

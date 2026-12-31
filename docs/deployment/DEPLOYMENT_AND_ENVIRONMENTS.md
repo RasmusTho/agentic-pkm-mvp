@@ -985,8 +985,8 @@ The profile is `postmerge-pg.v2` (#6813). It runs the 52 product selectors in tw
 - The other shard still finishes after a failure, so one run reports every failing test.
 - The tests container runs with Docker's init process, because the parent ends owned process groups and
   something must reap their orphans. The runner checks this before start.
-- The 13 Builder System selectors run in `.github/workflows/postmerge-builderops-pg.yml` and do not gate
-  a channel. See `docs/development/TEST_STRATEGY_HOT_PATH.md :: Builder System PG acceptance`.
+- The 13 Builder System selectors run in `.github/workflows/postmerge-builderops-pg.yml` and are not
+  part of v2. See `docs/development/TEST_STRATEGY_HOT_PATH.md :: Builder System PG acceptance`.
 
 #### Changing the PG acceptance profile
 
@@ -999,11 +999,15 @@ It then runs the 65 v1 selectors in one process and returns a v1 envelope. Actio
 v1 channel receipts. A merge alone therefore changes nothing on DEV or TEST. The order is:
 
 1. Merge. The v1 chain keeps running unchanged, and the Builder System workflow starts.
-2. Let the running candidate finish through TEST, then pause the controller. In that pause, install the
-   DEV and TEST supervisor sources and the controller tooling from one reviewed SHA that contains v2.
-   Switch all three before resuming: a v2 plan is refused by a v1 supervisor and the reverse.
+2. Let the running candidate finish through TEST, then pause the controller. Before you install, read
+   the controller checkpoint: it must be terminal on TEST. The new tooling cannot resume a v1 stage that
+   is `started` or `pending`. In that pause, install the DEV and TEST supervisor sources and the
+   controller tooling from one reviewed SHA that contains v2. Switch all three before resuming: a v2
+   plan is refused by a v1 supervisor and the reverse.
 3. Resume. The next candidate runs v2 on both channels. A v1 DEV pass cannot admit TEST under v2, so do
-   not pause between the DEV and TEST stages. A finished v1 TEST stage stays valid.
+   not pause between the DEV and TEST stages. A finished v1 TEST stage stays valid. From the first v2
+   operation the change is roll-forward only: v1 source cannot read a v2 request or receipt in the
+   journal, so repair a problem with a newer v2 source, not by reinstalling v1.
 4. Remove the v1 bridge (`pg_acceptance._serve_v1_supervisor`, `V1_SELECTORS`) and the v1 branch in
    `postmerge_dev_test._require_recorded_pass`. The pinned retained profiles stay.
 

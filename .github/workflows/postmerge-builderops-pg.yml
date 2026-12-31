@@ -1,7 +1,7 @@
 name: Builder System PG acceptance
 
 # The Builder System PG selection (#6813). A product deployment never runs the
-# builder control plane, so these tests do not gate DEV or TEST. They run here for
+# builder control plane, so these tests are not part of the `postmerge-pg.v2` gate. They run here for
 # every main SHA, and on a pull request only when scripts/select_pr_tests.py says
 # that the diff touches them. A red main opens one rolling alert Issue.
 # No deployment credentials: the only database is the job's own service container.
@@ -128,6 +128,12 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # Runs of different SHAs overlap. Only the head of main may open or close the alert.
+          head="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          if [[ "$head" != "$SHA" ]]; then
+            echo "main is already at $head; its own run owns the alert."
+            exit 0
+          fi
           title="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import post_merge_heavy_tests_alert as a; print(a.BUILDEROPS_PG_ALERT_TITLE)')"
           export ALERT_TITLE="$title"
           existing="$(gh issue list --repo "$REPO" --state open --label type:bug --limit 200 \

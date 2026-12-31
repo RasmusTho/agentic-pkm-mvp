@@ -943,7 +943,8 @@ runs, so they do not gate a channel once every installation runs `postmerge-pg.v
 - The job has no deployment credentials and no access to a channel.
 
 A new `pg` test under `tests/builderops/` needs an entry in `BUILDER_SYSTEM_SELECTORS`, or it runs
-nowhere. That list is outside `SELECTION_HASH`. A change to `SELECTORS` is a new channel profile and
+nowhere. That list is outside `SELECTION_HASH`. While an installed supervisor still runs
+`postmerge-pg.v1`, change neither list: the v1 bridge would refuse and turn DEV and TEST red. A change to `SELECTORS` is a new channel profile and
 needs a coordinated installation; see `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md`.
 
 ## Historical selector replay
