@@ -64,7 +64,9 @@ Shipped mapping — `app/instance/local_operator_principal.py`, `app/auth.py`:
   the raw key never reaches durable state, a log, a receipt, or a cache key), and
   `remote_mcp_grant` (ADR-0070: established only by the separate remote MCP ingress after it
   verified the host grant; bound only by the governed `principal-add-subject` command, never by
-  bootstrap or cutover). A proxy,
+  bootstrap or cutover). A fifth subject, `agent_sso_token` (ADR-0072), is established only after
+  the runtime verified an agent's token and found the agent on the host-owned list for that same
+  request. It acts for the same role but is never stored in the role record. A proxy,
   forwarding, or client header can claim none of them; `resolve_auth_subject` and
   `require_loopback_or_api_key` share one decision path so the admitting subject and the
   admission decision cannot diverge.
@@ -171,7 +173,42 @@ Current implementation:
   loopback or is listed in the opt-in `COMPANION_TRUSTED_PROXY_HOSTS` allowlist, so a configured
   same-host docker-bridge gateway can preserve loopback-local operation without letting arbitrary
   callers spoof loopback.
+- agent sign-in with SSO access tokens (ADR-0072) is implemented in `app/api/agent_sso.py` and is off
+  unless `MIMER_AGENT_SSO_CONFIG_PATH` names a host-owned file; see the next section
 - rate limiting is implemented via `slowapi` where routers apply explicit limit decorators
+
+### Agent sign-in with SSO tokens (ADR-0072)
+
+The sign-in service says *who* an agent is. The runtime decides what the agent may do.
+
+- **Off by default.** Without `MIMER_AGENT_SSO_CONFIG_PATH`, an `Authorization` header is ignored and
+  loopback and API-key behaviour is unchanged. No channel sets the variable yet; enabling it in a
+  channel is a separate rollout.
+- **Configuration.** One JSON file, owned by the runtime user with mode 0600:
+  `schema` (`mimer_agent_sso.v1`), `channel` (`dev`, `test` or `prod`; must match the running channel),
+  `issuer`, `audience`, `jwks_url` (both URLs `https`), and `agents`, a list of
+  `{subject, name, scopes}`. `subject` is the stable subject from the provider, never a name or
+  e-mail. `name` is the runtime's own label for logs and receipts. Real values stay on the host, not in
+  this repository.
+- **A presented token is always judged.** An invalid token gets 401, a valid token for an unlisted
+  agent or an ungranted route gets 403, and a token that cannot be checked gets 503. None of them
+  falls back to loopback or the API key in the same request.
+- **Checks.** Asymmetric signature (RS256, ES256, ES384, ES512; RSA keys of at least 2048 bits), exact
+  issuer, exactly this channel's audience, expiry, and a lifetime of at most 10 minutes. The accepted
+  clock difference is 60 seconds.
+- **Outage.** Signing keys are cached and refreshed every 5 minutes. If the sign-in service is down,
+  cached keys keep working for at most one hour; after that agent tokens get 503. Requests without a
+  token never depend on the service, so the owner cannot be locked out.
+- **Revocation.** The agent list is read on every request. Removing an agent from the file refuses its
+  next request, also when the sign-in service is down.
+- **Scopes.** `SCOPE_ROUTES` in `app/api/agent_sso.py` is the complete list of routes that an agent
+  can reach (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 4). Local administration refuses an
+  agent, whatever address it calls from.
+- **Attribution.** Admissions and refusals are logged with the agent name and a reason, never with
+  token material. A capture's `capture.inbox.appended` event names the agent.
+- **What this does not do.** Routes that need no authentication today still need none. A token
+  identifies and restricts the agent that presents it; it does not stop a caller that presents none
+  (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 9, F2).
 
 Current configuration surface:
 - `API_KEY`
