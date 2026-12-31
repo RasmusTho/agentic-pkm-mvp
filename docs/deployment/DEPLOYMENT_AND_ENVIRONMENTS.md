@@ -2109,11 +2109,18 @@ selected checkout and source/control roots, plus required in-root anchors, retai
 `0700`/`0755` checks. Sticky/shared or writable ancestors, symlinks, foreign owners, and a `0750`
 selected root still refuse; no-follow identity and file-mode checks are unchanged.
 
-The full-source transaction permits one specific retirement (#7033). The files present
-only in the old application Python inventory must match all 17 Python files removed by #6862.
-The installer checks their exact paths and SHA-256 digests from Git parent
-`7efe12f4ea4dc79b10e1183cc243b58271141293`, single-link regular file identities, root ownership and
-mode `0644`. Partial sets, extra removals, candidate conflicts and any change to these originals
+The full-source transaction permits two specific retirements. The files present only in the old
+application Python inventory must be exactly one of these complete sets, or both:
+
+- all 17 Python files removed by #6862 (#7033), pinned from Git parent
+  `7efe12f4ea4dc79b10e1183cc243b58271141293`
+- the three files `app/builderops/delivery_plan_compiler.py`, `delivery_reducer.py` and
+  `delivery_runner.py` removed by #7122 (#7149), pinned from Git parent
+  `2318505dfc1d7c5e365e357715af60bcf91a1616`
+
+There is no general rule. A later PR that deletes a Python file under `app` or `scripts` blocks the
+next source installation until its files are pinned here with owner approval. The installer checks
+exact paths and SHA-256 digests, single-link regular file identities, root ownership and mode `0644`. Partial sets, extra removals, candidate conflicts and any change to these originals
 refuse installation. A normal upgrade with no removals follows the existing path. The generic file
 installer, control root, other file types and directories receive no removal permission.
 
