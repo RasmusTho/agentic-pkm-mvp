@@ -1086,9 +1086,57 @@ class _ProductionHarness:
         )
 
 
+class IssueDeliveryBaseRepositories:
+    """Commit each base repository once; every caller works in its own copy."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._templates: dict[tuple[str, frozenset[str]], tuple[Path, str]] = {}
+
+    def copy_to(self, target: Path, *, origin: str, artifacts: frozenset[str]) -> str:
+        key = (origin, artifacts)
+        if key not in self._templates:
+            self._templates[key] = self._commit_template(origin, artifacts)
+        template, base_sha = self._templates[key]
+        shutil.copytree(template, target)
+        # The copied index still describes the template's inodes.
+        self._git(target, "update-index", "-q", "--refresh")
+        return base_sha
+
+    def _commit_template(self, origin: str, artifacts: frozenset[str]) -> tuple[Path, str]:
+        template = self._root / f"base-{len(self._templates)}"
+        template.mkdir()
+        self._git(template, "init", "--initial-branch=main")
+        self._git(template, "config", "user.email", "test@example.com")
+        self._git(template, "config", "user.name", "Host Executor Test")
+        (template / "tracked.txt").write_text("base\n", encoding="utf-8")
+        for artifact in artifacts:
+            path = template / artifact
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / artifact, path)
+        self._git(template, "add", ".")
+        self._git(template, "commit", "-m", "base")
+        self._git(template, "remote", "add", "origin", origin)
+        return template, self._git(template, "rev-parse", "HEAD")
+
+    @staticmethod
+    def _git(repository: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repository), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+
+@pytest.fixture(scope="session")
+def issue_delivery_base_repositories(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> IssueDeliveryBaseRepositories:
+    return IssueDeliveryBaseRepositories(tmp_path_factory.mktemp("issue-delivery-base"))
+
+
 @pytest.fixture
 def issue_delivery_production_harness(
     issue_delivery_pg_store: PostgresBuilderOpsStore,
+    issue_delivery_base_repositories: IssueDeliveryBaseRepositories,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> Callable[..., _ProductionHarness]:
@@ -1121,56 +1169,17 @@ def issue_delivery_production_harness(
         case = tmp_path / f"production-{counter}"
         checkout = case / "checkout"
         worktree = case / "worktrees" / "issue-delivery"
-        checkout.mkdir(parents=True)
-        subprocess.run(
-            ["git", "init", "--initial-branch=main", str(checkout)],
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(checkout), "config", "user.email", "test@example.com"],
-            check=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(checkout), "config", "user.name", "Host Executor Test"],
-            check=True,
-        )
-        (checkout / "tracked.txt").write_text("base\n", encoding="utf-8")
+        case.mkdir()
         # The approved workflow manifest is a source-commit contract.  The
         # production fixture therefore places every exact approved artifact in
         # its real checkout before creating the pinned base commit; a host
         # live-binding reader may verify those bytes rather than trusting the
         # coordinator checkout or a substituted artifact map.
-        for artifact in (() if bifrost else FRESH_EXECUTION_DEPENDENCIES):
-            source = REPO_ROOT / artifact
-            destination_path = checkout / artifact
-            destination_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination_path)
-        subprocess.run(["git", "-C", str(checkout), "add", "tracked.txt"], check=True)
-        subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
-        subprocess.run(
-            ["git", "-C", str(checkout), "commit", "-m", "base"],
-            check=True,
-            capture_output=True,
+        base_sha = issue_delivery_base_repositories.copy_to(
+            checkout,
+            origin="https://github.com/rasmustho/bifrost.git" if bifrost else "https://github.com/RasmusTho/agentic-pkm-mvp.git",
+            artifacts=frozenset() if bifrost else frozenset(FRESH_EXECUTION_DEPENDENCIES),
         )
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(checkout),
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/rasmustho/bifrost.git" if bifrost else "https://github.com/RasmusTho/agentic-pkm-mvp.git",
-            ],
-            check=True,
-        )
-        base_sha = subprocess.run(
-            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
         registry = _production_registry(case, bifrost=bifrost)
         owner = _production_client(issue_delivery_pg_store, registry, "owner-pg-token")
         client = _production_client(issue_delivery_pg_store, registry, "operation-pg-token")
@@ -1210,18 +1219,11 @@ def issue_delivery_production_harness(
             from app.builderops.control_plane.issue_delivery import delivery_source_pair
             from tests.builderops.test_control_plane_issue_delivery import _bifrost_manifest
             workflow_root = case / "trusted-hub"
-            workflow_root.mkdir()
-            subprocess.run(["git", "init", "--initial-branch=main", str(workflow_root)], check=True, capture_output=True)
-            for key, val in (("user.email", "test@example.com"), ("user.name", "Host Test")):
-                subprocess.run(["git", "-C", str(workflow_root), "config", key, val], check=True)
-            for path in set(FRESH_EXECUTION_DEPENDENCIES) | ({"app/builderops/claude_issue_delivery.py"} if claude else set()):
-                target = workflow_root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(REPO_ROOT / path, target)
-            subprocess.run(["git", "-C", str(workflow_root), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(workflow_root), "commit", "-m", "trusted workflow"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(workflow_root), "remote", "add", "origin", f"https://github.com/{REPOSITORY}.git"], check=True)
-            workflow_sha = subprocess.run(["git", "-C", str(workflow_root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            workflow_sha = issue_delivery_base_repositories.copy_to(
+                workflow_root,
+                origin=f"https://github.com/{REPOSITORY}.git",
+                artifacts=frozenset(FRESH_EXECUTION_DEPENDENCIES) | ({"app/builderops/claude_issue_delivery.py"} if claude else frozenset()),
+            )
             template = _bifrost_manifest()
             if host_candidate:
                 template["contract_version"] = "fca-issue-delivery.v4" if claude else "fca-issue-delivery.v3"
