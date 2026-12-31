@@ -138,6 +138,7 @@ class DockerBoundary:
                 'State': {'OOMKilled': False, 'ExitCode': 0, 'Running': False},
                 'HostConfig': {'NetworkMode': arguments[arguments.index('--network') + 1],
                                'ReadonlyRootfs': '--read-only' in arguments, 'CapDrop': ['ALL'],
+                               'Init': '--init' in arguments and self.fault != 'init_mismatch',
                                'Memory': (int(arguments[arguments.index('--memory') + 1])
                                           if '--memory' in arguments else 0) + int(self.fault == 'memory_mismatch'),
                                'MemorySwap': int(arguments[arguments.index('--memory-swap') + 1])
@@ -202,6 +203,15 @@ def _native_source_absent(monkeypatch, channel, operation_id):
         assert kwargs == {'timeout': 15}
         return ''
     monkeypatch.setattr(linux, '_command', command)
+
+
+def test_tests_container_without_init_is_refused_before_start(tmp_path, monkeypatch):
+    runner, boundary, _sha, _operation_id = _runner(tmp_path, monkeypatch)
+    boundary.fault = 'init_mismatch'
+    with pytest.raises(profile.PgAcceptanceError):
+        runner.verify()
+    assert not [args for args, _timeout in boundary.commands if args[:2] == ('start', '--attach')]
+    assert boundary.containers == {}
 
 
 @pytest.mark.parametrize('mismatch', [None, 'db', 'tests'])
@@ -295,11 +305,215 @@ def test_ci_entrypoint_enforces_real_pytest_results(tmp_path, case, expected):
     (tmp_path / 'test_required.py').write_text(
         'import pytest\n@pytest.mark.pg\ndef test_required():\n    ' +
         ("pytest.skip('required dependency absent')" if case == 'skip' else 'assert True') + '\n')
-    source = "from app.ops import pg_acceptance as p; p.SELECTORS=('" + (
-        'missing.py' if case == 'missing' else 'test_required.py') + "',); p.MINIMUM_SELECTED=1; raise SystemExit(p.main(['--ci']))"
+    required = 'missing.py' if case == 'missing' else 'test_required.py'
+    source = (f"from app.ops import pg_acceptance as p; p.SELECTORS=('{required}',); "
+              "p._create_shard_databases=lambda url, count: ['postgresql://unused'] * count; "
+              "raise SystemExit(p.main(['--ci']))")
     result = subprocess.run([sys.executable, '-c', source], cwd=tmp_path,
                             env={**os.environ, 'PYTHONPATH': str(ROOT)}, capture_output=True, text=True)
     assert result.returncode == expected, result.stdout + result.stderr
+
+
+def _required_module(tmp_path, monkeypatch, body, *, name='test_required.py'):
+    """Real worker processes over a small module; only the databases are not created."""
+    tree = tmp_path / 'tree'
+    tree.mkdir(exist_ok=True)
+    (tree / name).write_text('import json, os, pytest\npytestmark = pytest.mark.pg\n' + body)
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv('PYTHONPATH', str(ROOT))
+    monkeypatch.setenv('DATABASE_URL', 'postgresql://app:secret@127.0.0.1:5432/app_test')
+    monkeypatch.setattr(profile, '_create_shard_databases', lambda url, count: [
+        profile.shard_database_url(url, index) for index in range(count)])
+    return tree
+
+
+FOUR_NODES = '\n'.join(f'def test_{name}():\n    pass' for name in 'abcd') + '\n'
+
+
+def test_sharded_run_refuses_node_set_mismatch(tmp_path, monkeypatch):
+    nodes = ('a.py::one', 'a.py::two', 'b.py::three')
+    plan = (('a.py::one', 'a.py::two'), ('b.py::three',))
+    first = {'nodes': sorted(plan[0]), 'passed': sorted(plan[0])}
+    second = {'nodes': ['b.py::three'], 'passed': ['b.py::three']}
+    result = profile.aggregate_shards(nodes, plan, [first, second])
+    # The report hash is the single-process one: sharding cannot change what a pass means.
+    assert result == {'selected': 3, 'passed': 3, 'report_hash': profile._report_hash(nodes)}
+    renamed = {'nodes': ['b.py::renamed'], 'passed': ['b.py::renamed']}
+    for collected, planned, results in (
+            (nodes, plan, [first, None]),  # a shard that crashed, timed out or refused
+            (nodes, plan, [first]),  # a shard that never reported
+            (nodes, plan, [first, first]),  # a duplicated shard
+            (nodes, plan, [first, renamed]),
+            (nodes, plan, [first, {**second, 'passed': []}]),  # skipped or not finished
+            (nodes, plan, [{**first, 'passed': ['a.py::one', 'a.py::one']}, second]),
+            (nodes, plan, [first, {**second, 'extra': True}]),
+            (nodes, plan[:1], [first]),  # a plan that lost a node
+            (nodes, (*plan, plan[1]), [first, second, second]),  # a plan that repeats a node
+            ((*nodes, nodes[0]), plan, [first, second]),
+            ((), (), [])):
+        with pytest.raises(profile.PgAcceptanceError):
+            profile.aggregate_shards(collected, planned, results)
+    with pytest.raises(profile.PgAcceptanceError):
+        profile.plan_shards((*nodes, nodes[0]), 2)
+    for shards in (1, 2, 3, 4):
+        parts = profile.plan_shards(nodes, shards)
+        assert sorted(node for part in parts for node in part) == sorted(nodes) and len(parts) <= shards
+
+    # The same refusals through real collection and real shard processes.
+    _required_module(tmp_path, monkeypatch, FOUR_NODES)
+    run = lambda: profile.run_sharded(('test_required.py',), 2)  # noqa: E731
+    assert run()['passed'] == 4
+    actual = profile.plan_shards
+    for change in (lambda parts: (parts[0], parts[1][:-1]),
+                   lambda parts: (parts[0], (*parts[1], parts[0][0])),
+                   lambda parts: (parts[0], (*parts[1][:-1], 'test_required.py::test_renamed'))):
+        with monkeypatch.context() as patch:
+            patch.setattr(profile, 'plan_shards', lambda found, shards, change=change: change(actual(found, shards)))
+            with pytest.raises(profile.PgAcceptanceError):
+                run()
+    for outcome in ("pytest.skip('absent')", "pytest.xfail('known')", 'assert False', 'os._exit(0)', 'os.kill(os.getpid(), 9)'):
+        _required_module(tmp_path, monkeypatch, FOUR_NODES + f'def test_e():\n    {outcome}\n')
+        with pytest.raises(profile.PgAcceptanceError):
+            run()
+
+
+def test_each_shard_gets_its_own_database(tmp_path, monkeypatch):
+    import psycopg
+    executed = []
+
+    class Connection:
+        def __init__(self, url):
+            self.url = url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def execute(self, statement):
+            executed.append((self.url, statement if isinstance(statement, str) else statement.as_string(None)))
+
+    monkeypatch.setattr(psycopg, 'connect', lambda url, autocommit: Connection(url))
+    base = 'postgresql://app:secret@127.0.0.1:5432/app_test'
+    assert profile._create_shard_databases(base, 2) == [base + '_0', base + '_1']
+    assert executed == [
+        (base, 'DROP DATABASE IF EXISTS "app_test_0" WITH (FORCE)'), (base, 'CREATE DATABASE "app_test_0"'),
+        (base, 'DROP DATABASE IF EXISTS "app_test_1" WITH (FORCE)'), (base, 'CREATE DATABASE "app_test_1"'),
+        (base + '_0', 'CREATE EXTENSION IF NOT EXISTS vector'), (base + '_1', 'CREATE EXTENSION IF NOT EXISTS vector')]
+    # Scratch databases are dropped, so only the disposable loopback server is accepted.
+    for foreign in ('postgresql://app@db.example.invalid/app_test', 'postgresql://app@127.0.0.1/app',
+                    'postgresql://app@127.0.0.1/app_test?host=db', 'sqlite:///app_test', ''):
+        executed.clear()
+        with pytest.raises(profile.PgAcceptanceError):
+            profile._create_shard_databases(foreign, 2)
+        assert not executed
+
+    seen = tmp_path / 'seen'
+    seen.mkdir()
+    monkeypatch.setenv('SEEN', str(seen))
+    _required_module(tmp_path, monkeypatch, """
+@pytest.mark.parametrize('case', range(4))
+def test_environment(case):
+    keys = ('DATABASE_URL', 'DB_DSN', 'VAULT_ROOT', 'VAULT_ROOT_TEST', 'TEST_VAULT_ROOT')
+    row = {**{key: os.environ[key] for key in keys}, 'pid': os.getpid()}
+    assert os.path.isdir(row['VAULT_ROOT'])
+    with open(os.path.join(os.environ['SEEN'], str(case)), 'w') as handle:
+        json.dump(row, handle)
+""")
+    assert profile.run_sharded(('test_required.py',), 2)['passed'] == 4
+    rows = [json.loads(path.read_text()) for path in seen.iterdir()]
+    assert len(rows) == 4 and all(row['DATABASE_URL'] == row['DB_DSN'] for row in rows)
+    assert all(row['VAULT_ROOT'] == row['VAULT_ROOT_TEST'] == row['TEST_VAULT_ROOT'] for row in rows)
+    # One process, one database and one vault per shard; none uses the shared `app_test`.
+    assert {row['DATABASE_URL'] for row in rows} == {base + '_0', base + '_1'}
+    assert len({row['pid'] for row in rows}) == len({row['VAULT_ROOT'] for row in rows}) == 2
+    assert len({(row['pid'], row['DATABASE_URL'], row['VAULT_ROOT']) for row in rows}) == 2
+
+
+def test_pinned_historical_profiles_survive_selector_change(monkeypatch):
+    sha, operation_id = 'a' * 40, str(uuid4())
+
+    def receipt(binding, selected=65):
+        return {**_result(sha, 'dev', operation_id), 'profile_version': binding['version'],
+                'selection_hash': binding['selection_hash'], 'selected': selected, 'passed': selected}
+
+    def check(value, binding):
+        profile.require_historical_pass(value, sha, DIGEST, 'dev', operation_id, binding)
+
+    for change in (False, True):
+        if change:
+            # The next selector change moves every current value. The pins must not follow it.
+            monkeypatch.setattr(profile, 'SELECTORS', profile.SELECTORS[:10])
+            monkeypatch.setattr(profile, 'MINIMUM_SELECTED', 10)
+            monkeypatch.setattr(profile, 'SELECTION_HASH', profile._selection_hash(60, selectors=profile.SELECTORS))
+            monkeypatch.setattr(profile, 'PROFILE_VERSION', 'postmerge-pg.v9')
+            monkeypatch.setattr(profile, 'CURRENT_BINDING', {
+                'version': profile.PROFILE_VERSION, 'selection_hash': profile.SELECTION_HASH})
+        for binding in (C2_BINDING, V1_BINDING):
+            assert profile.retained_profile(binding).binding == binding
+            check(receipt(binding), binding)
+            for value in (receipt(binding, 64), receipt({**binding, 'version': 'postmerge-pg.v2'}),
+                          receipt(V1_BINDING if binding is C2_BINDING else C2_BINDING),
+                          {**receipt(binding), 'channel': 'test'}):
+                with pytest.raises(profile.PgAcceptanceError):
+                    check(value, binding)
+            # Retained history never becomes current acceptance.
+            with pytest.raises(profile.PgAcceptanceError):
+                profile.require_pass(receipt(binding), sha, DIGEST, 'dev', operation_id)
+        for unknown in ({**V1_BINDING, 'version': 'postmerge-pg.v2'}, {**V1_BINDING, 'selection_hash': '0' * 64}, None):
+            with pytest.raises(profile.PgAcceptanceError):
+                check(receipt(V1_BINDING), unknown)
+
+
+def test_v2_image_serves_an_installed_v1_supervisor(tmp_path, monkeypatch):
+    sha, operation_id = 'a' * 40, str(uuid4())
+    runs = []
+    verify = profile.verify_resources
+    monkeypatch.setattr(profile, 'verify_resources', lambda manifest, *, binding: verify(
+        manifest, root=ROOT, binding=binding))
+    outcome = {'selected': 70, 'passed': 70, 'report_hash': 'e' * 64}
+    monkeypatch.setattr(profile, 'run_pytest', lambda **options: runs.append(('single', options)) or outcome)
+    monkeypatch.setattr(profile, 'run_sharded', lambda *args, **options: runs.append(('sharded', args)) or outcome)
+    monkeypatch.setattr(profile, 'Path', lambda value: tmp_path / 'vault' if value == '/scratch/vault' else Path(value))
+
+    def serve(binding):
+        runs.clear()
+        path = tmp_path / 'manifest.json'
+        path.write_text(json.dumps({
+            **profile.identity(sha, DIGEST, 'dev', operation_id), 'profile_version': binding['version'],
+            'selection_hash': binding['selection_hash'], 'resource_tree': 'd' * 40, 'app_image_id': IMAGE_ID,
+            'files': {'app/__init__.py': hashlib.sha256((ROOT / 'app/__init__.py').read_bytes()).hexdigest()}}))
+        return profile._run_manifest(path)
+
+    result = serve(V1_BINDING)
+    kind, options = runs[0]
+    # All 65 v1 selectors in one process, and the envelope that the v1 supervisor requires.
+    assert kind == 'single' and len(runs) == 1 and options['selectors'] == profile.V1_SELECTORS
+    assert set(profile.V1_SELECTORS) == {*profile.SELECTORS, *profile.BUILDER_SYSTEM_SELECTORS}
+    assert len(profile.V1_SELECTORS) == 65
+    profile.require_historical_pass(result, sha, DIGEST, 'dev', operation_id, V1_BINDING)
+    with pytest.raises(profile.PgAcceptanceError):
+        profile.require_pass(result, sha, DIGEST, 'dev', operation_id)
+
+    current = serve(profile.CURRENT_BINDING)
+    assert runs == [('sharded', (profile.SELECTORS, profile.SHARDS))]
+    profile.require_pass(current, sha, DIGEST, 'dev', operation_id)
+    # A shard parent that cannot reap orphans refuses instead of running.
+    with monkeypatch.context() as patch:
+        patch.setattr(profile.os, 'getpid', lambda: 1)
+        with pytest.raises(profile.PgAcceptanceError):
+            serve(profile.CURRENT_BINDING)
+        assert not runs and serve(V1_BINDING)['result'] == 'passed'
+    for foreign in (C2_BINDING, {**V1_BINDING, 'selection_hash': '0' * 64}):
+        with pytest.raises(profile.PgAcceptanceError):
+            serve(foreign)
+        assert not runs
+    # A changed selection is never reported under the v1 hash.
+    monkeypatch.setattr(profile, 'V1_SELECTORS', profile.V1_SELECTORS[:-1])
+    with pytest.raises(profile.PgAcceptanceError):
+        serve(V1_BINDING)
+    assert not runs
 
 
 def test_production_runner_isolates_database_vault_and_credentials(tmp_path, monkeypatch):
@@ -314,6 +528,8 @@ def test_production_runner_isolates_database_vault_and_credentials(tmp_path, mon
     assert tests[tests.index('--network') + 1].startswith('container:')
     assert '--publish' not in db and '--network=host' not in tests
     assert '--read-only' in tests and '--cap-drop' in tests and 'no-new-privileges' in tests
+    # Docker's init reaps the orphans of the shard processes; it must precede the image.
+    assert tests.index('--init') < tests.index(runner.image) and '--init' not in db
     assert '/usr/bin/env' in tests and '-i' in tests
     assert 'VAULT_ROOT=/scratch/vault' in tests
     assert 'persistent-private-secret-canary' not in json.dumps(calls)
@@ -871,27 +1087,33 @@ def test_profile_budget_identity_rejects_old_receipts(tmp_path, monkeypatch):
     receipt.require_profile(plan)
 
 
-LEGACY_PROFILE_DEADLINE = 3600
-LEGACY_SELECTION_HASH = 'ee37e3f865bfcdcb3de2345030bc5df7ab396a72de55d94f280e961887e4c381'
+C2_BINDING = {'version': 'postmerge-pg.v1',  # 3600 s
+              'selection_hash': 'ee37e3f865bfcdcb3de2345030bc5df7ab396a72de55d94f280e961887e4c381'}
+V1_BINDING = {'version': 'postmerge-pg.v1',  # 5400 s, the last single-process profile
+              'selection_hash': '9c68f479110b818be957f5a6808fe70549b6d6eab9fc20569eb79b7d70362718'}
+RETAINED_BINDING = C2_BINDING
+
+
+@pytest.fixture(params=[C2_BINDING, V1_BINDING], ids=['c2', 'v1'])
+def each_retained_profile(request, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], 'RETAINED_BINDING', request.param)
 
 
 def _legacy_terminal_fixture(
     tmp_path, *, channel='dev', terminal_result='committed', operation_id=None,
 ):
-    """Install one exact retained C2 request/receipt pair without using bind_request."""
+    """Install one exact retained request/receipt pair without using bind_request."""
     operation_id = operation_id or str(uuid4())
     revision = 'a' * 40
     plan = DeployPlan(channel, revision, ('db', 'api'), ('postgres-db', 'postgres-api'),
                       image_digest=DIGEST, automatic=True)
     raw_plan = plan.payload()
-    raw_plan['verification_profile'] = {
-        'version': profile.LEGACY_PROFILE_VERSION,
-        'selection_hash': LEGACY_SELECTION_HASH,
-    }
+    raw_plan['verification_profile'] = dict(RETAINED_BINDING)
     acceptance = None
     if terminal_result == 'committed':
         acceptance = _result(revision, channel, operation_id)
-        acceptance['selection_hash'] = LEGACY_SELECTION_HASH
+        acceptance['profile_version'] = RETAINED_BINDING['version']
+        acceptance['selection_hash'] = RETAINED_BINDING['selection_hash']
     receipt = DeployReceipt(operation_id, channel, 'deploy', terminal_result, terminal_result,
                             pg_acceptance=acceptance)
     journal = DeployJournal(tmp_path / 'native-history', channel)
@@ -908,6 +1130,7 @@ def _legacy_terminal_fixture(
     return journal, operation_id, plan, raw_plan, receipt
 
 
+@pytest.mark.usefixtures('each_retained_profile')
 def test_legacy_terminal_profile_history_allows_fresh_current_prepare(tmp_path):
     for channel in ('dev', 'test'):
         journal, operation_id, _legacy_plan, raw_plan, receipt = _legacy_terminal_fixture(
@@ -936,6 +1159,7 @@ def test_legacy_terminal_profile_history_allows_fresh_current_prepare(tmp_path):
         assert journal.operation_request(operation_id)[0]['plan'] == json.loads(json.dumps(raw_plan))
 
 
+@pytest.mark.usefixtures('each_retained_profile')
 def test_legacy_terminal_profile_history_allows_real_supervisor_fresh_worker(
     tmp_path, monkeypatch, admitted_bws_caller,
 ):
@@ -991,11 +1215,10 @@ def test_legacy_terminal_profile_history_allows_real_supervisor_fresh_worker(
         assert (journal.directory / f'{old_id}.receipt.json').read_bytes() == old_receipt_bytes
         retained_old = journal.operation_request(old_id)
         assert retained_old is not None and retained_old[1].revision == old_plan.revision
-        assert retained_old[1].verification_profile == {
-            'version': profile.LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-        }
+        assert retained_old[1].verification_profile == RETAINED_BINDING
 
 
+@pytest.mark.usefixtures('each_retained_profile')
 def test_legacy_terminal_profile_history_refuses_failed_bootstrap_before_publication(
     tmp_path, monkeypatch, admitted_bws_caller,
 ):
@@ -1041,6 +1264,7 @@ def test_legacy_terminal_profile_history_refuses_failed_bootstrap_before_publica
         journal.read()
 
 
+@pytest.mark.usefixtures('each_retained_profile')
 def test_legacy_terminal_profile_history_qualifies_source_preflight(tmp_path):
     from app.ops import native_source_admission
 
@@ -1083,6 +1307,7 @@ def test_legacy_terminal_profile_history_qualifies_source_preflight(tmp_path):
         assert snapshot.planned_installation == runtime.planned_installation
 
 
+@pytest.mark.usefixtures('each_retained_profile')
 def test_legacy_terminal_profile_history_refuses_invalid_or_replayed_pairs(tmp_path, monkeypatch):
     def expect_refusal(journal, operation):
         before = {path.name: path.read_bytes() for path in journal.directory.iterdir()}
@@ -1151,7 +1376,8 @@ def test_legacy_terminal_profile_history_refuses_invalid_or_replayed_pairs(tmp_p
         fresh_journal.write(fresh_id, stage)
     before_bad_receipt = {path.name: path.read_bytes() for path in fresh_journal.directory.iterdir()}
     bad_current_result = _result(current_plan.revision, 'dev', fresh_id)
-    bad_current_result['selection_hash'] = LEGACY_SELECTION_HASH
+    bad_current_result['profile_version'] = RETAINED_BINDING['version']
+    bad_current_result['selection_hash'] = RETAINED_BINDING['selection_hash']
     expect_refusal(fresh_journal, lambda: fresh_journal.write(
         fresh_id, 'committed', bad_current_result,
     ))
@@ -1329,7 +1555,7 @@ def test_legacy_terminal_profile_history_refuses_invalid_or_replayed_pairs(tmp_p
 
 from app.ops import acceptance_durations as durations  # noqa: E402
 
-PINNED_SELECTION_HASH = '9c68f479110b818be957f5a6808fe70549b6d6eab9fc20569eb79b7d70362718'
+PINNED_SELECTION_HASH = '0e819467277a2dd4529a1066dbd5864fb2d0e6ba2ad1ba72d7252a8b4910df29'
 
 
 def _streamed_pg_durations(tmp_path):
@@ -1588,6 +1814,17 @@ def test_stuck():
         assert report['exit_code'] == code and report['started_nodes'] == report['finished_nodes'] + 1
         assert failures.journal_messages(report) == [
             f'native PG acceptance failure: node={stuck} phase=running class={expected} exception=none']
+
+
+def test_failure_report_names_every_shard_test_that_never_finished(tmp_path, monkeypatch):
+    prefix = profile.FAILURE_PREFIX
+    rows = [{'kind': 'started', 'node': 'tests/a.py::test_a'}, {'kind': 'started', 'node': 'tests/b.py::test_b'},
+            {'kind': 'finished', 'node': 'tests/a.py::test_a'}, {'kind': 'started', 'node': 'tests/a.py::test_c'}]
+    streamed = ''.join(prefix + json.dumps(row) + '\n' for row in rows).encode()
+    report = _failed_run(tmp_path, monkeypatch, streamed, case='deadline')
+    assert report['failures'] == [{'node': node, 'phase': None, 'class': 'profile_deadline', 'exception': None}
+                                  for node in ('tests/b.py::test_b', 'tests/a.py::test_c')]
+    assert report['failure_count'] == 2 and report['rejected_lines'] == 0
 
 
 def test_failure_report_is_bounded_and_secret_free(tmp_path, monkeypatch):
