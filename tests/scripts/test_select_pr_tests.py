@@ -1954,6 +1954,11 @@ def test_product_embedding_adapters_select_their_regression_coverage() -> None:
         ("tests/agents/test_reviewer_single_note.py", "vault", "app/agents/reviewer/agent.py"),
         ("tests/agents/test_set_evaluator.py", "llm_eval", "app/components/reasoning/facade.py"),
         (
+            "tests/agents/pilot_agent/test_pilot_agent_reason_node.py",
+            "llm_eval",
+            "app/agents/pilot_agent/nodes/reason.py",
+        ),
+        (
             "tests/boundaries/test_domain_separation_defaults.py",
             "memory_retrieval",
             "app/components/retrieval.py",
