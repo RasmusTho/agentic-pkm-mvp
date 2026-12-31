@@ -3614,6 +3614,48 @@ def test_prove_quiescent_retries_disappearing_linux_pid_with_complete_new_census
     assert len(proc_list_reads) == 3
 
 
+def test_prove_quiescent_waits_out_a_burst_of_exiting_processes(monkeypatch, tmp_path) -> None:
+    """Processes exiting right after the writer stop delay the proof, not refuse it."""
+
+    controller = writer_inventory.ProcessRecord(
+        pid=900,
+        ppid=1,
+        pgid=900,
+        start_token="linux:" + "a" * 64,
+        argv=("deploy_channel.sh",),
+    )
+    spoiled = 6
+    proc_list_reads = _install_fake_linux_proc_listing(
+        monkeypatch, [], pids_by_read=[[901 + index] for index in range(spoiled)]
+    )
+
+    def exiting_process(pid, boot_id, *, fail_closed_on_gone=False):
+        del pid, boot_id, fail_closed_on_gone
+        raise writer_inventory._LinuxCensusIncomplete("native process enumeration failed")
+
+    pauses: list[float] = []
+    monkeypatch.setattr(writer_inventory.time, "sleep", pauses.append)
+    monkeypatch.setattr(writer_inventory, "_linux_record", exiting_process)
+    monkeypatch.setattr(writer_inventory.sys, "platform", "linux")
+    monkeypatch.setattr(writer_inventory, "_read_linux_boot_id", lambda: "boot-fixture")
+    monkeypatch.setattr(writer_inventory, "_record_for_pid", lambda *args, **kwargs: controller)
+    monkeypatch.setattr(writer_inventory, "_docker_writers", lambda: [])
+    monkeypatch.setattr(writer_inventory, "controller_namespace_digest", lambda *args: "b" * 64)
+    output = tmp_path / "inventory.json"
+
+    writer_inventory.prove_quiescent(
+        controller_pid=controller.pid,
+        controller_start_token=controller.start_token,
+        output=output,
+    )
+
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["domains"] == {"dev": [], "native": [], "prod": [], "test": []}
+    assert pauses == [writer_inventory.LINUX_CENSUS_RETRY_SECONDS] * spoiled
+    # Six spoiled lists, then one complete list for each of the two snapshots.
+    assert len(proc_list_reads) == spoiled + 2
+
+
 def test_prove_quiescent_cli_refuses_controller_loss_after_census_retry(
     monkeypatch, tmp_path
 ) -> None:
@@ -3712,6 +3754,7 @@ def test_linux_record_malformed_identity_stays_terminal_when_pid_vanishes(monkey
 
 
 def test_prove_quiescent_exhausted_census_churn_writes_no_proof(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(writer_inventory.time, "sleep", lambda seconds: None)
     proc_list_reads = _install_fake_linux_proc_listing(monkeypatch, [901])
     monkeypatch.setattr(writer_inventory.sys, "platform", "linux")
     monkeypatch.setattr(writer_inventory, "_read_linux_boot_id", lambda: "boot-fixture")
