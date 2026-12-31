@@ -46,6 +46,7 @@ from app.builderops.control_plane.api_models import (
     RowDerivedPostEffectPendingRequest,
     RowDerivedPostEffectReconcileRequest,
 )
+from app.builderops.control_plane.agent_sso import CONFIG_FILE_ENV, AgentSsoSignIn
 from app.builderops.control_plane.auth import (
     Credential,
     CredentialConfigurationError,
@@ -73,6 +74,7 @@ from app.builderops.control_plane.store import (
     _issue_delivery_admission_capability,
     _issue_delivery_operation_capability,
 )
+from app.middleware.sso_tokens import TokenRefused
 from app.middleware.trace import TraceIdMiddleware
 from app.builderops.devui_conversation_port import canonical_context_pack_bytes, validate_context_pack_bytes
 from app.builderops.devui_model_inquiry_command import approval_manifest, build_command_proposal, canonical_hash, validate_approval_identity, validate_command_proposal
@@ -362,12 +364,18 @@ def _credential_dependency(
     rate_limiter: CredentialRateLimiter,
     *required_scopes: str,
 ) -> Callable[..., Credential]:
-    def require_credential(
+    async def require_credential(
         authorization: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> Credential:
         token = authorization.credentials if authorization and authorization.scheme.lower() == "bearer" else None
         try:
-            credential = registry.authenticate(token)
+            credential = await registry.admit(token)
+        except TokenRefused as refused:
+            raise HTTPException(
+                status_code=refused.status_code,
+                detail=refused.detail,
+                headers={"WWW-Authenticate": "Bearer"} if refused.status_code == 401 else None,
+            ) from refused
         except CredentialConfigurationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -2664,7 +2672,11 @@ def production_app() -> FastAPI:
     # Deliberately does not call initialize(): the dedicated migration gate owns
     # schema changes before the API process may become ready.
     store = production_store(database_environment(os.environ))
-    credentials = CredentialRegistry(manifest)
+    # Off unless the host names a list of admitted agents (ADR-0072).
+    agent_sso = os.getenv(CONFIG_FILE_ENV, "").strip()
+    credentials = CredentialRegistry(
+        manifest, agent_sso=AgentSsoSignIn(agent_sso) if agent_sso else None
+    )
     return create_app(store=store, credentials=credentials)
 
 
