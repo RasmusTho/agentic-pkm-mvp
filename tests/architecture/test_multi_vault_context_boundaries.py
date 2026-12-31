@@ -145,7 +145,7 @@ def test_gate_fails_on_injected_unlisted_global_lookup() -> None:
     measured = scan_production_entrypoints()
     measured[("app/api/routes/injected.py", "brand_new_route")] = injected["brand_new_route"]
     unlisted, stale = compare_to_allowlist(measured, COMPATIBILITY_ADAPTERS)
-    assert unlisted == ["app/api/routes/injected.py :: brand_new_route -> ['get_vault_manager']"]
+    assert unlisted == ["app/api/routes/injected.py :: brand_new_route -> ['VaultManager.context', 'get_vault_manager']"]
     assert not stale
 
 
@@ -654,3 +654,67 @@ def test_background_consumers_use_lifecycle_seam() -> None:
             ):
                 found.add((relative, node.name))
     assert found == _ALLOWED_BACKGROUND_BINDING_GENERATION_TYPES, sorted(found)
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "from app.vault import app_local as old",
+        "import app.vault.app_local as old",
+        "from app.vault.app_local import KnownVaultRef",
+    ],
+)
+def test_app_local_import_bridge_has_no_production_consumer(lookup: str) -> None:
+    assert scan_source(lookup) == {"<module>": {"app.vault.app_local"}}
+
+
+def test_production_consumers_use_context_seam() -> None:
+    """MVR-07A extends the request gate to all runtime and operational modules.
+
+    The scope + resolution symbol is the unit of debt, never a package exemption.
+    """
+    approved = {adapter_key(entry): entry.symbols for entry in COMPATIBILITY_ADAPTERS}
+    for line in Path(__file__).with_name("single_vault_adapters.inventory").read_text().splitlines():
+        if line and not line.startswith("#"):
+            kind, module, scope, *symbols = line.split()
+            assert kind in {"legacy", "lifecycle", "bootstrap", "fixture"} and symbols
+            assert (module, scope) not in approved
+            approved[module, scope] = frozenset(symbols)
+    measured = {}
+    for folder in ("app", "scripts"):
+        for path in (ROOT / folder).rglob("*.py"):
+            module = path.relative_to(ROOT).as_posix()
+            source = path.read_text(encoding="utf-8")
+            for scope, hits in scan_source(source, module).items():
+                measured[module, scope] = hits
+    mismatches = {
+        key: (measured.get(key), approved.get(key))
+        for key in measured.keys() | approved.keys()
+        if measured.get(key) != approved.get(key)
+    }
+    assert not mismatches, f"unapproved or stale global resolution (actual, named): {mismatches}"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "from app.vault.manager import VaultManager as V\nread = V().context",
+        "from app.vault.manager import VaultManager as V\nread = V.context.fget",
+        "import app.vault.manager as vm\nloader = vm.get_vault_manager\nread = loader()._context",
+        "from app.vault.manager import VaultManager\ndef f(x: 'VaultManager'): return x.context",
+        "from app.vault.manager import get_vault_manager as g\nread = (v := g()).context",
+        "from app.vault.manager import VaultManager as V\nread = V.context.fget",
+        "import app.vault.manager as vm\nreader = vm.get_vault_manager\nread = reader()._context",
+        "from app.vault.manager import get_vault_manager as factory\nx = factory()\ny = x\nread = y._context",
+        "from app.vault.manager import VaultManager\ndef f(m: VaultManager): return m.context",
+        "import app.vault.manager as vm\ndef f(): return vm.get_vault_manager().context",
+        "from app.vault.manager import VaultManager as V\nread = getattr(V(), '_context')",
+        "from app.vault.manager import VaultManager\nclass Owner:\n"
+        "    def __init__(self): self.pick = VaultManager()\n"
+        "    def read(self): return self.pick.context",
+    ],
+)
+def test_real_vault_manager_context_accessor_cannot_escape_inventory(snippet: str) -> None:
+    found = set().union(*scan_source(snippet).values())
+    assert found & {"VaultManager.context", "VaultManager._context"}
+    assert not scan_source("def request(carrier): return carrier.context")
