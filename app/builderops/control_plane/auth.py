@@ -8,7 +8,7 @@ import json
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +23,11 @@ if TYPE_CHECKING:
 class CredentialConfigurationError(RuntimeError):
     """Raised when the host-owned credential configuration is unusable."""
 
+
+#: Decisions that belong to a person. SSO identifies agents, so its list can never grant them.
+HUMAN_ONLY_SCOPES = frozenset(
+    {"owner_outcomes:confirm", "issue_delivery:approve", "inquiries:approve"}
+)
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}")
 _REPOSITORY_SCOPE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -114,6 +119,14 @@ def parse_permissions(raw: dict[str, Any]) -> Permissions:
     return Permissions(scopes, repositories, all_repositories_raw, principal_kind)
 
 
+@dataclass
+class ReservedNames:
+    """Manifest names an SSO agent may never use; a revoked credential keeps its names."""
+
+    credential_ids: set[str] = field(default_factory=set)
+    people: set[str] = field(default_factory=set)
+
+
 class CredentialRegistry:
     """Resolve revocable credentials from host secret files on every request.
 
@@ -136,7 +149,7 @@ class CredentialRegistry:
     def _fingerprint(secret: str) -> str:
         return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
-    def _entries(self) -> list[tuple[Credential, str]]:
+    def _entries(self, reserved: ReservedNames | None = None) -> list[tuple[Credential, str]]:
         try:
             document = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -181,6 +194,10 @@ class CredentialRegistry:
                 raise CredentialConfigurationError("duplicate BuilderOps credential id")
             credential_ids.add(credential_id)
             permissions = parse_permissions(raw)
+            if reserved is not None:
+                reserved.credential_ids.add(credential_id)
+                if permissions.principal_kind == "human" or permissions.scopes & HUMAN_ONLY_SCOPES:
+                    reserved.people.add(principal)
             revoked = raw.get("revoked", False)
             if type(revoked) is not bool:
                 raise CredentialConfigurationError("invalid BuilderOps credential metadata")
@@ -266,15 +283,16 @@ class CredentialRegistry:
         if sso is None or bearer is None or not looks_like_token(bearer):
             return await run_in_threadpool(self.authenticate, bearer)
 
-        def manifest() -> tuple[Credential | None, list[Credential]]:
-            entries = self._entries()
-            return self._manifest_match(bearer, entries), [entry for entry, _ in entries]
+        reserved = ReservedNames()
 
-        match, credentials = await run_in_threadpool(manifest)
+        def manifest() -> Credential | None:
+            return self._manifest_match(bearer, self._entries(reserved))
+
+        match = await run_in_threadpool(manifest)
         if match is not None:
             return match
         try:
-            return await sso.admit(bearer, credentials)
+            return await sso.admit(bearer, reserved)
         except TokenRefused:
             self.record_failure()
             raise
@@ -295,8 +313,9 @@ class CredentialRegistry:
 
     def current_credential(self, credential_id: str) -> Credential | None:
         """Re-read non-secret permission metadata, including revocation/rotation."""
-        manifest = [credential for credential, _ in self._entries()]
-        agents = self._agent_sso.agents(manifest) if self._agent_sso is not None else []
+        reserved = ReservedNames()
+        manifest = [credential for credential, _ in self._entries(reserved)]
+        agents = self._agent_sso.agents(reserved) if self._agent_sso is not None else []
         return next(
             (item for item in (*manifest, *agents) if item.credential_id == credential_id), None
         )
@@ -383,10 +402,11 @@ class CredentialRegistry:
         return False
 
     def status(self) -> dict[str, Any]:
-        entries = [credential for credential, _secret in self._entries()]
+        reserved = ReservedNames()
+        entries = [credential for credential, _secret in self._entries(reserved)]
         with self._lock:
             failures = self._failures
-        agent_sso = {} if self._agent_sso is None else {"agent_sso": self._agent_sso.status(entries)}
+        agent_sso = {} if self._agent_sso is None else {"agent_sso": self._agent_sso.status(reserved)}
         return {
             **agent_sso,
             "configured": True,

@@ -224,13 +224,16 @@ checks, key cache and outage behaviour are the ones above, from the shared
   `jwks_url`, and `agents`, a list of `{subject, id, principal, scopes, repositories}`. Optional
   `all_repositories` and `principal_kind` (`agent` or `service`) follow the manifest's rules. The provider
   must be used for BuilderOps only.
+- **File access.** The list holds no secrets, but it grants access. Only the host administrator may be
+  able to write to it; the service does not check the file mode.
 - **Agents only.** The whole list is refused if an entry is a person, uses a person's principal, reuses a
-  manifest credential's `id`, or asks for `owner_outcomes:confirm`, `issue_delivery:approve` or
+  manifest credential's `id` (also a revoked one), or asks for `owner_outcomes:confirm`, `issue_delivery:approve` or
   `inquiries:approve`.
 - **Answers.** 401 for an invalid token, 403 for an unlisted agent or a missing scope or repository, and
   503 when the list is unusable or the token cannot be checked. A refused token is not tried any other way.
 - **Emergency access.** Manifest credentials are checked first and never depend on SSO or its list. Keep at
-  least one working operator credential in the manifest.
+  least one working operator credential there, with a principal that no agent uses, because the rate limit
+  is per principal.
 - **Revocation.** Remove the agent from the list. Its next request is refused, also when SSO is down.
 - **Rollback.** Unset the variable and restart the API. The manifest is unchanged by SSO.
 - **Durable content.** While SSO is on, text that contains a signed token is refused like any other

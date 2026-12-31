@@ -195,23 +195,36 @@ def test_unacceptable_tokens_are_refused_without_fallback(rig: Rig, token, expec
         {"scopes": ["records:write", "owner_outcomes:confirm"]},
         # An agent may not act under a person's name, or shadow a manifest credential.
         {"principal": "owner:person"},
+        {"principal": "owner:revoked"},
+        {"principal": "approver:without-kind"},
         {"id": "client"},
+        {"id": "revoked"},
+        {"principal": "has space"},
         {"scopes": []},
         {"repositories": ["not-a-repository"]},
     ],
 )
 def test_sso_list_refuses_human_principals_and_grants(rig: Rig, change: dict) -> None:
     manifest = json.loads(rig.registry.manifest_path.read_text())
-    manifest["credentials"].append(
+    person = {
+        "id": "owner", "principal": "owner:person", "principal_kind": "human",
+        "secret_ref": "host-secret:owner", "verifier_sha256": "a" * 64, "token_length": 40,
+        "scopes": ["records:write"], "rotation_generation": 1,
+    }
+    manifest["credentials"] += [
+        person,
+        {**person, "id": "revoked", "principal": "owner:revoked", "revoked": True},
         {
-            "id": "owner", "principal": "owner:person", "principal_kind": "human",
-            "secret_ref": "host-secret:owner", "verifier_sha256": "a" * 64, "token_length": 40,
-            "scopes": ["records:write"], "rotation_generation": 1,
-        }
-    )
+            **person, "id": "approver", "principal": "approver:without-kind",
+            "principal_kind": "agent", "verifier_sha256": "b" * 64,
+            "scopes": ["inquiries:approve"],
+        },
+    ]
     rig.registry.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     assert rig.claim(_bearer()).status_code == 200
 
+    rig.list({**WORKER, "subject": "first", "id": "first", "principal": "agent:first"}, WORKER)
+    assert rig.claim(_bearer()).status_code == 200
     rig.list({**WORKER, **change})
     assert rig.claim(_bearer()).status_code == 503
     assert rig.registry.current_credential("sso-worker") is None
@@ -234,9 +247,13 @@ def test_manifest_credentials_work_during_an_sso_outage(rig: Rig) -> None:
     assert rig.claim(MANIFEST).status_code == 200
 
     rig.up = True
-    rig.path.write_text("{", encoding="utf-8")
+    for broken in ("{", "[" * 200_000):
+        rig.path.write_text(broken, encoding="utf-8")
+        assert rig.claim(_bearer()).status_code == 503
+        assert rig.claim(MANIFEST).status_code == 200
+        assert rig.registry.current_credential("client") is not None
+    rig.list(WORKER, {**WORKER, "id": "second", "principal": "agent:second"})  # one subject twice
     assert rig.claim(_bearer()).status_code == 503
-    assert rig.claim(MANIFEST).status_code == 200
     assert rig.registry.status()["agent_sso"] == {"usable": False, "agents": []}
 
     rig.path.unlink()

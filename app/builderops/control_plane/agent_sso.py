@@ -12,16 +12,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
 from app.builderops.control_plane.auth import (
+    HUMAN_ONLY_SCOPES,
     IDENTIFIER,
     Credential,
     CredentialConfigurationError,
+    ReservedNames,
     parse_permissions,
 )
 from app.middleware.sso_tokens import (
@@ -37,28 +39,20 @@ _LOG = logging.getLogger("builderops.agent_sso")
 CONFIG_FILE_ENV = "BUILDEROPS_AGENT_SSO_CONFIG_FILE"
 CONFIG_SCHEMA = "builderops_agent_sso.v1"
 
-#: Decisions that belong to a person. SSO identifies agents, so its list can never grant them.
-HUMAN_ONLY_SCOPES = frozenset(
-    {"owner_outcomes:confirm", "issue_delivery:approve", "inquiries:approve"}
-)
-
 
 class _AgentList:
     """The provider settings and admitted agents, checked against the credential manifest."""
 
-    def __init__(self, raw: Any, manifest: Iterable[Credential]) -> None:
+    def __init__(self, raw: Any, reserved: ReservedNames) -> None:
         if not isinstance(raw, dict) or raw.get("schema") != CONFIG_SCHEMA:
             raise ValueError("schema")
         self.issuer = https_url(raw["issuer"])
         self.jwks_url = https_url(raw["jwks_url"])
         self.audience = required_text(raw["audience"])
         self.agents: dict[str, Credential] = {}
-        manifest = list(manifest)
-        taken_ids = {credential.credential_id for credential in manifest}
         # An agent may keep the principal of its own manifest credential, but never a person's.
-        taken_principals = {
-            credential.principal for credential in manifest if credential.principal_kind == "human"
-        }
+        taken_ids = set(reserved.credential_ids)
+        taken_principals = set(reserved.people)
         for entry in raw["agents"]:
             subject = required_text(entry["subject"])
             credential_id = required_text(entry["id"])
@@ -97,17 +91,18 @@ class AgentSsoSignIn:
         self._path = Path(config_path)
         self._verifier = TokenVerifier(fetch)
 
-    def _load(self, manifest: Iterable[Credential]) -> _AgentList:
+    def _load(self, reserved: ReservedNames) -> _AgentList:
         try:
-            return _AgentList(json.loads(self._path.read_text(encoding="utf-8")), manifest)
+            return _AgentList(json.loads(self._path.read_text(encoding="utf-8")), reserved)
         except (
-            OSError, ValueError, KeyError, TypeError, AttributeError, CredentialConfigurationError,
+            OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+            CredentialConfigurationError,
         ) as exc:
             raise unavailable("config_unusable") from exc
 
-    async def admit(self, token: str, manifest: Iterable[Credential]) -> Credential:
+    async def admit(self, token: str, reserved: ReservedNames) -> Credential:
         try:
-            listed = await run_in_threadpool(self._load, manifest)
+            listed = await run_in_threadpool(self._load, reserved)
             subject = await self._verifier.subject(
                 token,
                 issuer=listed.issuer,
@@ -123,17 +118,17 @@ class AgentSsoSignIn:
         _LOG.info("agent_sso op=admit outcome=admitted agent=%s", agent.credential_id)
         return agent
 
-    def agents(self, manifest: Iterable[Credential]) -> list[Credential]:
+    def agents(self, reserved: ReservedNames) -> list[Credential]:
         """The agents admitted right now; none when the list is unusable."""
 
         try:
-            return list(self._load(manifest).agents.values())
+            return list(self._load(reserved).agents.values())
         except TokenRefused:
             return []
 
-    def status(self, manifest: Iterable[Credential]) -> dict[str, Any]:
+    def status(self, reserved: ReservedNames) -> dict[str, Any]:
         try:
-            agents = self._load(manifest).agents.values()
+            agents = self._load(reserved).agents.values()
         except TokenRefused:
             return {"usable": False, "agents": []}
         return {
@@ -151,4 +146,4 @@ class AgentSsoSignIn:
         }
 
 
-__all__ = ["AgentSsoSignIn", "CONFIG_FILE_ENV", "CONFIG_SCHEMA", "HUMAN_ONLY_SCOPES"]
+__all__ = ["AgentSsoSignIn", "CONFIG_FILE_ENV", "CONFIG_SCHEMA"]
