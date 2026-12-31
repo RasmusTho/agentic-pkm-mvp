@@ -12,6 +12,8 @@ CURRENT_PIN_SNAPSHOT_FILE=""
 CURRENT_PIN_SNAPSHOT_TAKEN=0
 CURRENT_PIN_SNAPSHOT_EXISTED=0
 CURRENT_PIN_SNAPSHOT_PRESERVE=0
+# 1 from the first change of the target's Compose files until its pin is written (#7153).
+COMPOSE_FILES_AWAIT_PIN=0
 # One bounded reason for the failing step (#6823). source_projection prints its own
 # reason marker (native_source_failure); every other stage reports this one, if set.
 DEPLOY_FAILURE_REASON=""
@@ -43,6 +45,9 @@ deploy_channel_failure_diagnostic() {
 }
 deploy_channel_exit() {
   local status="${1:?exit status required}"
+  if [ "${COMPOSE_FILES_AWAIT_PIN}" = 1 ] && [ "${BASH_SUBSHELL}" -eq 0 ]; then
+    restore_pinned_compose_files || true
+  fi
   if [ -n "${PREVIOUS_PIN_SNAPSHOT_FILE:-}" ] && \
       [ "${PREVIOUS_PIN_SNAPSHOT_PRESERVE:-0}" != "1" ]; then
     rm -f -- "${PREVIOUS_PIN_SNAPSHOT_FILE}" >/dev/null 2>&1 || true
@@ -486,10 +491,27 @@ install_version_compose_files() (
   done
 )
 
+restore_pinned_compose_files() {
+  # The run ended after it changed the Compose files and before it wrote the target's pin,
+  # so no service has stopped. Put back the files of the version that the pin names.
+  local pinned_sha=""
+  COMPOSE_FILES_AWAIT_PIN=0
+  [ -f "${pin_file}" ] || return 0
+  if pinned_sha="$(read_pin "${pin_file}")" && [ -n "${pinned_sha}" ] && \
+      install_version_compose_files "${pinned_sha}"; then
+    echo "Compose files of the pinned version ${pinned_sha} restored; services were not stopped" >&2
+  else
+    echo "restoring the Compose files of the pinned version failed; services were not stopped" >&2
+    return 1
+  fi
+}
+
 admit_version_compose_files() {
   # Install and check the target's Compose files just before its pin is written, while every
-  # service still runs. On any refusal the previous version's files return.
+  # service still runs. The exit handler puts the pinned version's files back if the run ends
+  # before the pin is written, on a refusal here or on any later failure.
   local rc=0
+  COMPOSE_FILES_AWAIT_PIN=1
   if ! install_version_compose_files "${target_sha}"; then
     rc=78
   elif ! dev_test_environment_env_file_clobber_preflight; then
@@ -499,11 +521,7 @@ admit_version_compose_files() {
   fi
   [ "${rc}" -ne 0 ] || return 0
   deploy_failure_reason compose_files_refused
-  if [ -n "${current_sha}" ] && ! install_version_compose_files "${current_sha}"; then
-    echo "Compose files of ${target_sha} refused; restoring those of ${current_sha} failed; services were not stopped" >&2
-  else
-    echo "Compose files of ${target_sha} refused; previous version kept; services were not stopped" >&2
-  fi
+  echo "Compose files of ${target_sha} refused" >&2
   return "${rc}"
 }
 
@@ -2646,11 +2664,11 @@ export DEPLOY_EMBEDDING_REBUILD_REQUIRED_ACK
 capture_remote_mcp_services || exit $?
 
 DEPLOY_FAILURE_STAGE=pin_write
-if [ "${action}" = "deploy" ] && compose_files_follow_version; then
-  admit_version_compose_files || exit $?
-fi
 if [ "${action}" = "deploy" ] && [ "${HOST_SECRET_PROVIDER:-}" = bws ]; then
   snapshot_previous_pin_before_deploy || exit $?
+fi
+if [ "${action}" = "deploy" ] && compose_files_follow_version; then
+  admit_version_compose_files || exit $?
 fi
 if [ "${action}" = "deploy" ] && \
     { [ "${MIGRATIONS_CHECKED}" -gt 0 ] || \
@@ -2674,6 +2692,7 @@ elif [ -n "${current_sha}" ] && { [ "${current_sha}" != "${target_sha}" ] || [ "
 fi
 if [ "${scalar_rollback}" != "1" ]; then
   write_pin "${pin_file}" "${target_sha}" "${image_digest}" "${activation_scope}"
+  COMPOSE_FILES_AWAIT_PIN=0
 fi
 rollback_target_recreated=0
 

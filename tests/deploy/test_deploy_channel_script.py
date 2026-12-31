@@ -9869,7 +9869,7 @@ def test_unusable_candidate_compose_files_are_refused_before_services_stop(
                   "      HEIMDAL_CAPTURE_WATCH_DIR: ${HEIMDAL_CAPTURE_WATCH_DIR:-}\n",
                 encoding="utf-8")
 
-    root, env, _current_sha, target_sha = _compose_version_harness(
+    root, env, current_sha, target_sha = _compose_version_harness(
         tmp_path, change_target=change_target)
     if fault == "invalid":
         env["FAKE_DOCKER_FAIL_MATCH"] = "config --quiet"
@@ -9879,7 +9879,9 @@ def test_unusable_candidate_compose_files_are_refused_before_services_stop(
     result = _run_deploy(root, env, target_sha)
 
     assert result.returncode == returncode, result.stdout + result.stderr
-    assert "previous version kept; services were not stopped" in result.stderr
+    assert f"Compose files of {target_sha} refused" in result.stderr
+    assert (f"Compose files of the pinned version {current_sha} restored; services were not stopped"
+            in result.stderr)
     assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=pin_write" in result.stderr
     assert "YGGDRASIL_DEPLOY_FAILURE_REASON=compose_files_refused" in result.stderr
     assert pin.read_bytes() == pin_before
@@ -9887,6 +9889,28 @@ def test_unusable_candidate_compose_files_are_refused_before_services_stop(
     assert _installed_compose_versions(root) == {"current"}
     assert not [event for event in _deploy_events(env) if event.startswith("docker ")
                 and any(command in event for command in (" stop ", " up ", " pull ", " run ", " rm "))]
+
+
+@pytest.mark.parametrize("unwritable", ["dev.previous.env", "dev.env"])
+def test_compose_files_return_when_the_pin_cannot_be_written(tmp_path: Path, unwritable: str) -> None:
+    root, env, current_sha, target_sha = _compose_version_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    pin_before = pin.read_bytes()
+    mv = tmp_path / "bin/mv"
+    mv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "${{!#}}" = "{root}/config/deploy/{unwritable}" ]; then exit 91; fi\n'
+        'exec /bin/mv "$@"\n', encoding="utf-8")
+    mv.chmod(0o755)
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode == 91, result.stdout + result.stderr
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=pin_write" in result.stderr
+    assert f"Compose files of the pinned version {current_sha} restored" in result.stderr
+    assert pin.read_bytes() == pin_before
+    assert _installed_compose_versions(root) == {"current"}
+    assert not _compose_versions_for(env, " pull ")
 
 
 @pytest.mark.parametrize("channel,supervised", [("prod", True), ("dev", False), ("test", False)])

@@ -1501,9 +1501,9 @@ commit. Before this, a new image started with the Compose files of an older sour
 
 The script installs the files in stage `pin_write`, before it writes the pin and while every service
 still runs. Then it checks them: `docker compose config --quiet` must accept them, and they must not
-blank a value that `runtime.env` supplies. If a check fails, the previous version's files return, the
-pin does not change and no service stops. The deployment then ends with class
-`compose_files_refused`.
+blank a value that `runtime.env` supplies. If a check fails, the deployment ends with class
+`compose_files_refused`. If the script ends for any reason before the new pin is written, it puts back
+the files of the version that the pin still names. No service has stopped at that point.
 
 A later failure that restores the previous pin also restores that version's Compose files before it
 starts the services again. A failure that keeps the new pin, for example after a migration, keeps the
