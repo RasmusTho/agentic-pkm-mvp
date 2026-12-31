@@ -1182,7 +1182,10 @@ def test_installation_retains_no_writable_descriptor_on_published_files(case):
             assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
 
 
-_RETIREMENTS = [("_RETIRED_6862",), ("_RETIRED_7122",), ("_RETIRED_6862", "_RETIRED_7122")]
+_RETIREMENTS = [
+    ("_RETIRED_6862",), ("_RETIRED_7122",), ("_RETIRED_7150",),
+    ("_RETIRED_7122", "_RETIRED_7150"), ("_RETIRED_6862", "_RETIRED_7122", "_RETIRED_7150"),
+]
 
 
 def _retirement_case(case, monkeypatch, sets=("_RETIRED_6862",)):
