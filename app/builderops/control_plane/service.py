@@ -6,7 +6,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from collections.abc import Mapping
 from typing import Any
 
@@ -363,7 +363,7 @@ def _credential_dependency(
     registry: CredentialRegistry,
     rate_limiter: CredentialRateLimiter,
     *required_scopes: str,
-) -> Callable[..., Credential]:
+) -> Callable[..., Awaitable[Credential]]:
     async def require_credential(
         authorization: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> Credential:
