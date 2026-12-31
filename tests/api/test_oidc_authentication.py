@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 import app.auth as auth_module
 from app.api.routes import capture
@@ -196,7 +200,9 @@ def test_token_validation_matrix(client) -> None:
         "shared secret": _token(key="shared-secret-shared-secret-32b", kid="shared", algorithm="HS256"),
         "algorithm other than the key's": _token(algorithm="RS512"),
         "expired": _token(iat=_now(-400), exp=_now(-100)),
-        "issued in the future": _token(iat=_now(120), exp=_now(400)),
+        "issued in the future": _token(iat=_now(75), exp=_now(400)),
+        "just past the clock difference": _token(iat=_now(-300), exp=_now(-65)),
+        "never expires": _token(exp=float("inf")),
         "lives too long": _token(exp=_now(601)),
         "no expiry": _token(drop=("exp",)),
         "no issue time": _token(drop=("iat",)),
@@ -265,6 +271,7 @@ def test_owner_access_survives_a_broken_configuration_and_an_outage(
         {"channel": "prod"},
         {"issuer": "http://sso.example.invalid/"},
         {"jwks_url": "http://sso.example.invalid/jwks/"},
+        {"jwks_url": "https://sso.example.invalid:abc/jwks/"},
         {"audience": ""},
         {"agents": [{"subject": SUBJECT, "name": "reader", "scopes": ["mimer.everything"]}]},
         {"agents": [{"subject": SUBJECT, "name": "a b", "scopes": []}]},
@@ -338,34 +345,124 @@ def test_tokens_are_never_logged(client, caplog) -> None:
         assert part not in caplog.text
 
 
+def _get(keys: SigningKeys, key_id: str):
+    return asyncio.run(keys.get(key_id))
+
+
 def test_signing_keys_are_cached_rotated_and_expire(provider) -> None:
     now = [0.0]
     keys = SigningKeys(JWKS_URL, fetch=provider, clock=lambda: now[0])
-    assert keys.get("k1").key_id == keys.get("k2").key_id.replace("2", "1") == "k1"
+    assert [_get(keys, name).key_id for name in ("k1", "k2")] == ["k1", "k2"]
     assert provider.calls == 1
 
     # Invented key ids cannot make the API hammer the sign-in service.
     for _ in range(5):
         with pytest.raises(TokenRefused) as unknown:
-            keys.get("k9")
+            _get(keys, "k9")
         assert unknown.value.status_code == 401
     assert provider.calls == 1
 
     # A rotated key is picked up, and a withdrawn one stops working.
     now[0] = KEY_RETRY_SECONDS + 1
     provider.document = {"keys": [_public(_OTHER, "k9", "RS256")]}
-    assert keys.get("k9").key_id == "k9"
+    assert _get(keys, "k9").key_id == "k9"
     with pytest.raises(TokenRefused):
-        keys.get("k1")
+        _get(keys, "k1")
 
     # An outage is survived with the cached keys, but not for ever.
     provider.up = False
     now[0] += KEY_REFRESH_SECONDS + 1
-    assert keys.get("k9").key_id == "k9"
+    assert _get(keys, "k9").key_id == "k9"
     now[0] += KEY_MAX_AGE_SECONDS
     with pytest.raises(TokenRefused) as expired:
-        keys.get("k9")
+        _get(keys, "k9")
     assert expired.value.status_code == 503
+
+
+def test_a_hanging_download_delays_nobody_without_a_token(config_path, monkeypatch) -> None:
+    """More callers with invented key ids than request threads, while the service hangs."""
+
+    release, started = threading.Event(), []
+
+    def hang(_url: str) -> bytes:
+        started.append(1)
+        release.wait(60)
+        return json.dumps(KEY_SET).encode()
+
+    app = AgentSignIn(_echo_app(), fetch=hang)
+    app._keys[JWKS_URL] = SigningKeys(JWKS_URL, fetch=hang, wait_seconds=30)
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5))
+        async with httpx.AsyncClient(transport=transport, base_url="http://api") as http:
+            stuck = [
+                asyncio.create_task(http.get("/search", headers=_bearer(_token(kid=f"x{n}"))))
+                for n in range(60)
+            ]
+            try:
+                while not started:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.2)
+                owner = await asyncio.wait_for(http.get("/admin"), timeout=10)
+                assert owner.status_code == 200
+                assert not any(task.done() for task in stuck)
+                # A caller that gives up does not end the download for the others.
+                stuck[0].cancel()
+            finally:
+                release.set()
+            answers = await asyncio.gather(*stuck[1:])
+            assert {answer.status_code for answer in answers} == {401}
+            assert (await http.get("/search", headers=_bearer(_token()))).status_code == 200
+
+    asyncio.run(scenario())
+    assert len(started) == 1
+
+
+def test_a_download_that_outlasts_the_wait_uses_only_keys_still_in_date(provider) -> None:
+    now, hanging, release = [0.0], [False], threading.Event()
+
+    def fetch(url: str) -> bytes:
+        if hanging[0]:
+            release.wait(60)
+        return provider(url)
+
+    keys = SigningKeys(JWKS_URL, fetch=fetch, clock=lambda: now[0])
+    _get(keys, "k1")
+    keys._wait = 0.05
+    hanging[0] = True
+    try:
+        now[0] = KEY_REFRESH_SECONDS + 1
+        assert _get(keys, "k1").key_id == "k1"
+        for key_id, moment in (("k9", now[0]), ("k1", KEY_MAX_AGE_SECONDS + 1)):
+            now[0] = moment
+            with pytest.raises(TokenRefused) as refused:
+                _get(keys, key_id)
+            assert refused.value.status_code == 503
+    finally:
+        release.set()
+
+
+def test_one_bad_key_does_not_disable_the_others(client, provider) -> None:
+    private = {**jwt.algorithms.RSAAlgorithm.to_jwk(_OTHER, as_dict=True), "kid": "p", "alg": "RS256"}
+    provider.document = {
+        "keys": [
+            {**KEY_SET["keys"][0], "kid": "bad", "n": "AQ"},
+            {**KEY_SET["keys"][1], "kid": "bad2", "x": "AQ"},
+            private,
+            {**_public(_OTHER, "enc", "RS256"), "use": "enc"},
+            *KEY_SET["keys"],
+        ]
+    }
+    assert client.get("/search", headers=_bearer(_token())).status_code == 200
+    for kid in ("p", "enc"):
+        assert client.get("/search", headers=_bearer(_token(key=_OTHER, kid=kid))).status_code == 401
+
+
+def test_a_websocket_with_a_token_is_closed(client) -> None:
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect("/search", headers=_bearer(_token())):
+            pass
+    assert closed.value.code == 1008
 
 
 @pytest.mark.parametrize(
@@ -378,8 +475,6 @@ def test_an_unusable_key_set_admits_nobody(client, provider, document) -> None:
 
 
 def test_key_download_is_bounded_and_does_not_follow_redirects(monkeypatch) -> None:
-    import httpx
-
     def serve(handler):
         transport = httpx.MockTransport(handler)
 
@@ -438,3 +533,18 @@ def test_capture_through_the_product_api_names_the_agent(tmp_path, monkeypatch) 
     events = [json.loads(line) for line in (tmp_path / "outbox.jsonl").read_text().splitlines()]
     captured = [event for event in events if event["event"] == "capture.inbox.appended"]
     assert [event["payload"].get("agent") for event in captured] == ["writer", None]
+
+
+def test_an_agent_acts_for_the_role_and_is_told_apart_from_it(tmp_path, monkeypatch) -> None:
+    """With a vault registry, the verified agent resolves to the delegated role (ADR-0072)."""
+
+    from app.api.routes import active_context_selection as selections
+    from tests.api.test_multi_vault_governed_writes import setup_capture
+
+    setup_capture(tmp_path, monkeypatch)
+    service = selections.build_selection_service(selections.get_selection_store())
+    owner = service.derive("trusted_loopback").principal
+    agent = service.derive("agent_sso_token").principal
+    assert agent.principal_id == owner.principal_id
+    assert (agent.principal_kind, agent.revision) == (owner.principal_kind, owner.revision)
+    assert (owner.subject, agent.subject) == ("trusted_loopback", "agent_sso_token")

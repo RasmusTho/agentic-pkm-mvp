@@ -197,15 +197,16 @@ The sign-in service says *who* an agent is. The runtime decides what the agent m
   issuer, exactly this channel's audience, expiry, and a lifetime of at most 10 minutes. The accepted
   clock difference is 60 seconds.
 - **Outage.** Signing keys are cached and refreshed every 5 minutes. If the sign-in service is down,
-  cached keys keep working for at most one hour; after that agent tokens get 503. Requests without a
-  token never depend on the service, so the owner cannot be locked out.
+  cached keys keep working for at most one hour; after that agent tokens get 503. Keys are downloaded
+  in a thread of their own, one download at a time, so requests without a token never wait for the
+  service, even if a download hangs, and the owner cannot be locked out.
 - **Revocation.** The agent list is read on every request. Removing an agent from the file refuses its
   next request, also when the sign-in service is down.
 - **Scopes.** `SCOPE_ROUTES` in `app/api/agent_sso.py` is the complete list of routes that an agent
   can reach (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 4). Local administration refuses an
   agent, whatever address it calls from.
-- **Attribution.** Admissions and refusals are logged with the agent name and a reason, never with
-  token material. A capture's `capture.inbox.appended` event names the agent.
+- **Attribution.** Admissions are logged with the agent name. Refusals are logged with a reason, and
+  with the agent name once the agent is identified. Token material is never logged. A capture's `capture.inbox.appended` event names the agent.
 - **What this does not do.** Routes that need no authentication today still need none. A token
   identifies and restricts the agent that presents it; it does not stop a caller that presents none
   (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 9, F2).

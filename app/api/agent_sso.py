@@ -16,6 +16,7 @@ locked out by a broken configuration or an SSO outage. Tokens are never logged.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -66,6 +68,8 @@ KEY_RETRY_SECONDS = 30
 #: service we cannot reach has issued since. One hour covers a short interruption.
 KEY_MAX_AGE_SECONDS = 3600
 KEY_FETCH_TIMEOUT_SECONDS = 3.0
+#: How long one request waits for a key download before it uses what is cached, or is refused.
+KEY_WAIT_SECONDS = 4.0
 MAX_KEY_SET_BYTES = 64 * 1024
 
 _AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -126,6 +130,7 @@ def _text(value: Any) -> str:
 
 def _https_url(value: Any) -> str:
     parts = urlsplit(_text(value))
+    _ = parts.port  # raises ValueError when malformed
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
         raise ValueError("url")
     return str(value)
@@ -139,6 +144,7 @@ def load_config(path: Path) -> AgentSsoConfig:
 
 
 def fetch_key_set(url: str) -> bytes:
+    deadline = time.monotonic() + 2 * KEY_FETCH_TIMEOUT_SECONDS
     with httpx.stream(
         "GET", url, timeout=KEY_FETCH_TIMEOUT_SECONDS, follow_redirects=False
     ) as response:
@@ -149,11 +155,19 @@ def fetch_key_set(url: str) -> bytes:
             content += chunk
             if len(content) > MAX_KEY_SET_BYTES:
                 raise ValueError("key set size")
+            if time.monotonic() > deadline:
+                # The client's own timeout restarts with every chunk.
+                raise TimeoutError("key set download")
         return bytes(content)
 
 
 class SigningKeys:
-    """Cached public keys of one provider; an outage never widens or extends access."""
+    """Cached public keys of one provider; an outage never widens or extends access.
+
+    A caller can invent key ids, and a download can hang (a name lookup has no timeout). So a
+    download runs in one thread of its own, never in the pool that serves requests, and a request
+    waits for it without holding a thread. Requests without a token are therefore unaffected.
+    """
 
     def __init__(
         self,
@@ -161,47 +175,61 @@ class SigningKeys:
         *,
         fetch: Callable[[str], bytes],
         clock: Callable[[], float] = time.monotonic,
+        wait_seconds: float = KEY_WAIT_SECONDS,
     ) -> None:
-        self._url, self._fetch, self._clock = url, fetch, clock
+        self._url, self._fetch, self._clock, self._wait = url, fetch, clock, wait_seconds
         self._lock = threading.Lock()
-        self._keys: dict[str, jwt.PyJWK] = {}
-        self._fetched_at: float | None = None
-        self._attempted_at: float | None = None
+        self._cache: tuple[dict[str, jwt.PyJWK], float] = ({}, float("-inf"))
+        self._download: Future[None] | None = None
+        self._finished_at = float("-inf")
 
-    def get(self, key_id: str) -> jwt.PyJWK:
-        key = self._current(key_id, KEY_REFRESH_SECONDS)
+    async def get(self, key_id: str) -> jwt.PyJWK:
+        key = self._cached(key_id, KEY_REFRESH_SECONDS)
         if key is not None:
             return key
+        download = self._start_download()
+        if download is not None:
+            await asyncio.wait({asyncio.wrap_future(download)}, timeout=self._wait)
+        key = self._cached(key_id, KEY_MAX_AGE_SECONDS)
+        if key is not None:
+            return key
+        if (download is not None and not download.done()) or (
+            self._clock() - self._cache[1] > KEY_MAX_AGE_SECONDS
+        ):
+            raise _unavailable("signing_keys_unavailable")
+        raise _invalid("signing_key_unknown")
+
+    def _cached(self, key_id: str, max_age: float) -> jwt.PyJWK | None:
+        keys, fetched_at = self._cache
+        return keys.get(key_id) if self._clock() - fetched_at <= max_age else None
+
+    def _start_download(self) -> Future[None] | None:
+        """The running download, a new one, or None when the last one ended too recently."""
+
         with self._lock:
-            key = self._current(key_id, KEY_REFRESH_SECONDS)
-            if key is not None:
-                return key
-            self._refresh()
-            key = self._current(key_id, KEY_MAX_AGE_SECONDS)
-            if key is not None:
-                return key
-            if self._age() > KEY_MAX_AGE_SECONDS:
-                raise _unavailable("signing_keys_unavailable")
-            raise _invalid("signing_key_unknown")
+            if self._download is not None:
+                return self._download
+            if self._clock() - self._finished_at < KEY_RETRY_SECONDS:
+                return None
+            download: Future[None] = Future()
+            # Marked running so that one cancelled request cannot cancel it for the others.
+            download.set_running_or_notify_cancel()
+            threading.Thread(
+                target=self._run, args=(download,), name="agent-sso-keys", daemon=True
+            ).start()
+            self._download = download
+            return download
 
-    def _age(self) -> float:
-        return float("inf") if self._fetched_at is None else self._clock() - self._fetched_at
-
-    def _current(self, key_id: str, max_age: float) -> jwt.PyJWK | None:
-        return self._keys.get(key_id) if self._age() <= max_age else None
-
-    def _refresh(self) -> None:
-        # A caller can invent key ids, so an attempt is rate-limited whatever its outcome.
-        now = self._clock()
-        if self._attempted_at is not None and now - self._attempted_at < KEY_RETRY_SECONDS:
-            return
-        self._attempted_at = now
+    def _run(self, download: Future[None]) -> None:
         try:
             keys = _usable_keys(json.loads(self._fetch(self._url)))
-        except (httpx.HTTPError, OSError, ValueError, TypeError, jwt.PyJWTError) as exc:
+            self._cache = (keys, self._clock())
+        except Exception as exc:  # any failure keeps the cached keys and their age
             _LOG.warning("agent_sso op=refresh_keys outcome=failed kind=%s", type(exc).__name__)
-            return
-        self._keys, self._fetched_at = keys, now
+        finally:
+            with self._lock:
+                self._download, self._finished_at = None, self._clock()
+            download.set_result(None)
 
 
 def _usable_keys(document: Any) -> dict[str, jwt.PyJWK]:
@@ -211,9 +239,11 @@ def _usable_keys(document: Any) -> dict[str, jwt.PyJWK]:
     for entry in document["keys"]:
         if not isinstance(entry, dict) or entry.get("use", "sig") != "sig":
             continue
+        if "d" in entry:  # a published private key proves nothing
+            continue
         try:
             key = jwt.PyJWK(entry)
-        except jwt.PyJWTError:
+        except (jwt.PyJWTError, ValueError, TypeError):
             continue
         if not key.key_id or key.algorithm_name not in ALGORITHMS:
             continue
@@ -227,7 +257,7 @@ def _usable_keys(document: Any) -> dict[str, jwt.PyJWK]:
     return keys
 
 
-def verify_token(token: str, config: AgentSsoConfig, keys: SigningKeys) -> AgentIdentity:
+async def verify_token(token: str, config: AgentSsoConfig, keys: SigningKeys) -> AgentIdentity:
     """Return the admitted agent this token identifies, or raise ``TokenRefused``."""
 
     if len(token) > MAX_TOKEN_BYTES:
@@ -239,7 +269,7 @@ def verify_token(token: str, config: AgentSsoConfig, keys: SigningKeys) -> Agent
     key_id = header.get("kid")
     if header.get("alg") not in ALGORITHMS or not isinstance(key_id, str) or not key_id:
         raise _invalid("token_header_unacceptable")
-    key = keys.get(key_id)
+    key = await keys.get(key_id)
     try:
         claims: Mapping[str, Any] = jwt.decode(
             token,
@@ -252,7 +282,7 @@ def verify_token(token: str, config: AgentSsoConfig, keys: SigningKeys) -> Agent
             options={"require": ["exp", "iat", "iss", "aud", "sub"]},
         )
         lifetime = float(claims["exp"]) - float(claims["iat"])
-    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+    except (jwt.PyJWTError, ValueError, TypeError, OverflowError) as exc:
         raise _invalid(f"token_rejected_{type(exc).__name__}") from exc
     if not 0 < lifetime <= MAX_LIFETIME_SECONDS:
         raise _invalid("token_lifetime_too_long")
@@ -286,7 +316,7 @@ class AgentSignIn:
             return
         method = scope.get("method", "WEBSOCKET")
         try:
-            agent = await anyio.to_thread.run_sync(self._judge, Path(path), presented)
+            agent = await self._judge(Path(path), presented)
             if not any((method, scope["path"]) in SCOPE_ROUTES[item] for item in agent.scopes):
                 raise TokenRefused(403, "agent_route_not_granted", f"route_not_granted agent={agent.name}")
         except TokenRefused as refused:
@@ -300,17 +330,17 @@ class AgentSignIn:
         state = {**(scope.get("state") or {}), AGENT_IDENTITY_STATE_KEY: agent}
         await self._app({**scope, "state": state}, receive, send)
 
-    def _judge(self, path: Path, presented: list[bytes]) -> AgentIdentity:
+    async def _judge(self, path: Path, presented: list[bytes]) -> AgentIdentity:
         if len(presented) != 1:
             raise _invalid("several_authorization_headers")
-        config = load_config(path)
+        config = await anyio.to_thread.run_sync(load_config, path)
         keys = self._keys.get(config.jwks_url)
         if keys is None:
             keys = self._keys.setdefault(
                 config.jwks_url, SigningKeys(config.jwks_url, fetch=self._fetch or fetch_key_set)
             )
         token = presented[0].decode("latin-1").strip()[len("bearer") :].strip()
-        return verify_token(token, config, keys)
+        return await verify_token(token, config, keys)
 
 
 async def _refuse(scope: Scope, send: Send, refused: TokenRefused) -> None:
