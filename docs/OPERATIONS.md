@@ -146,10 +146,10 @@ files after installation, and the exact rendered configuration that those planne
 before the stop. The API container's resolved environment and the installed containers must not
 change. Pre-stop checks and compensation require the original snapshot.
 
-The full-source installer can also retire two exact sets of application Python files: the 17
-removed by #6862 and the three removed by #7122. A host may have either set or both. All files must
-match the pinned original paths, hashes, owner and `0644` mode and be absent from the candidate. A
-partial set or any other removal refuses the upgrade. The installer saves
+The full-source installer can also retire three exact sets of application Python files: the 17
+removed by #6862, the three removed by #7122 and the four removed by #7150. A host may have one or
+more complete sets. All files must match the pinned original paths, hashes, owner and `0644` mode and
+be absent from the candidate. A partial set or any other removal refuses the upgrade. The installer saves
 each original in the verified backup bundle before stopping the service. It removes the files only
 after verified stop. Compensation restores the originals only at vacant names. Preserve the
 backup and reconcile unresolved ownership if a name or the backup has changed.
