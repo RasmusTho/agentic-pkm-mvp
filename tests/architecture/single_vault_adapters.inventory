@@ -1,0 +1,105 @@
+# MVR-07A supplementary scalar adapters: module, qualified call site, exact reads.
+# The entrypoint adapters remain in context_boundary_inventory.py.
+# Bootstrap = channel/preflight or selection migration. Lifecycle = pre-handoff demand.
+# Legacy = single-binding compatibility. Fixture = native operator fixtures only.
+legacy app/agent_memory/recall_retrieval.py _resolve_vault_root resolve_optional_vault_root
+legacy app/agents/normalizer/agent.py run resolve_optional_vault_root
+legacy app/agents/panel_agent/cognition.py _resolve_vault_root resolve_optional_vault_root
+legacy app/agents/panel_agent/runtime.py execute_panel_intent resolve_optional_vault_root
+legacy app/agents/panel_agent/wiring.py _candidate_paths resolve_optional_vault_root
+legacy app/briefing/trigger.py _vault_local_writes_allowed get_vault_manager
+bootstrap app/config/paths.py resolve_vault_root env:VAULT_ROOT
+bootstrap app/config/paths.py resolve_optional_vault_root env:VAULT_ROOT
+bootstrap app/config/paths.py resolve_system_settings_path resolve_optional_vault_root
+bootstrap app/config/paths.py resolve_flow_settings_path resolve_optional_vault_root
+bootstrap app/config/paths.py resolve_paths resolve_optional_vault_root resolve_vault_root
+legacy app/dispatcher/signboard.py default_signboard_root VaultManager.context get_vault_manager load_last_active
+legacy app/episode_debrief/trigger.py _is_configured_scalar_root env:VAULT_ROOT env:WATCHER_VAULT_PATH
+legacy app/health_contract.py dead_letter_snapshot resolve_optional_vault_root
+legacy app/health_contract.py HealthContract.__init__ resolve_optional_vault_root
+legacy app/heimdal/meeting_finalization.py configured_meeting_vault_root resolve_vault_root
+legacy app/heimdal/meeting_finalization.py finalize_session resolve_vault_root
+legacy app/heimdal/meeting_finalization.py maybe_refinalize resolve_vault_root
+legacy app/heimdal/meeting_finalization.py latest_receipt resolve_vault_root
+legacy app/heimdal/retention.py resolve_retention_window_days resolve_optional_vault_root
+legacy app/heimdal/retention.py resolve_screen_frame_retention_minutes resolve_optional_vault_root
+legacy app/heimdal/retention.py enforce_hard_retention_bound resolve_optional_vault_root
+legacy app/index/doctor.py inspect_vault_coverage_gap resolve_optional_vault_root
+lifecycle app/ingest/producer_policy.py filesystem_producer_policy env:VAULT_DIR
+lifecycle app/ingest/producer_policy.py registry_producer_policy env:WATCHER_VAULT_PATH
+bootstrap app/instance/default_vault.py InstanceDefaultVaultService._mutate last_active_vault_ref
+bootstrap app/instance/runtime.py _preflight_runtime env:VAULT_ROOT env:WATCHER_VAULT_PATH
+bootstrap app/instance/runtime.py _preflight_scalar_rollback_locked last_active_vault_ref
+lifecycle app/instance/scalar_binding_runtime.py _configured_root env:VAULT_ROOT env:WATCHER_VAULT_PATH
+bootstrap app/instance/settings_rebind.py SettingsRebindActivation.from_environment env:WATCHER_VAULT_PATH
+bootstrap app/instance/settings_rebind.py SettingsRebindActivation._commit_uncommitted_selection last_active_vault_ref
+bootstrap app/instance/settings_rebind.py SettingsRebindActivation.watcher_enabled env:WATCHER_VAULT_PATH
+bootstrap app/instance/settings_rebind.py _foreground_compatibility_binding last_active_vault_ref
+bootstrap app/instance/settings_rebind.py _registered_legacy_bootstrap env:VAULT_ROOT env:WATCHER_VAULT_PATH
+bootstrap app/instance/vault_registry.py RegistrySnapshot last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore.remember_registration last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore.commit_settings_rebind_selection last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore.commit_state last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore.commit_binding_relocation_state last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore.require_authoritative_activation last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore.merge_scalar_rollback last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore._with_registrations last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore._rollback_export_payload last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore._frontmatter_from_snapshot last_active_vault_ref
+bootstrap app/instance/vault_registry.py VaultRegistryStore._migrate_legacy_frontmatter last_active_vault_ref
+bootstrap app/instance/vault_registry.py AppLocalSettings last_active_vault_ref
+bootstrap app/instance/vault_registry.py _app_local_from_registry last_active_vault_ref
+bootstrap app/instance/vault_registry.py AppLocalSettingsStore.save last_active_vault_ref
+bootstrap app/instance/vault_registry.py AppLocalSettingsStore.upsert_known_vault last_active_vault_ref
+legacy app/jobs/calibration_projection.py _root resolve_optional_vault_root
+legacy app/knowledge/service.py _resolve_fs_root env:MCP_VAULT_ROOT env:VAULT_DIR resolve_optional_vault_root
+legacy app/knowledge_acquisition/sync_observability.py resolve_active_vault_context VaultManager.context get_vault_manager last_active_vault_ref
+legacy app/meeting_context/note_proposal.py _default_vault_root resolve_vault_root
+legacy app/meeting_context/note_review.py _vault_root resolve_vault_root
+bootstrap app/ops/channel_preflight.py _check_vault_root env:VAULT_ROOT
+bootstrap app/ops/karakeep_runtime.py child_preflight env:VAULT_ROOT
+fixture app/ops/native_journaling_acceptance.py bootstrap get_vault_manager
+fixture app/ops/native_operations_fixture.py prepare_fixture last_active_vault_ref
+fixture app/ops/native_source_bootstrap.py preflight resolve_optional_vault_root
+fixture app/ops/native_web_daily.py DailyBriefingState.__init__ VaultManager.context get_vault_manager
+fixture app/ops/native_web_fixture.py bootstrap_fixture get_vault_manager
+fixture app/ops/native_web_fixture.py prepare_daily_sources VaultManager.context get_vault_manager
+fixture app/ops/native_web_fixture.py fixture_readback get_vault_manager
+bootstrap app/ops/test_channel_bootstrap.py bootstrap_test_channel env:VAULT_ROOT
+legacy app/orchestrator/executor.py _has_configured_vault_root env:MCP_VAULT_ROOT env:VAULT_DIR env:VAULT_ROOT
+legacy app/panel/checkbox_projection.py CheckboxProjectionService._project_locked resolve_optional_vault_root
+legacy app/panel/confirmation.py _resolve_note_file env:VAULT_ROOT env:WATCHER_VAULT_PATH
+legacy app/promotion/queue.py _resolve_promotion_vault_root resolve_optional_vault_root
+legacy app/rebuildability/legacy_source.py _reconcile_legacy_sources resolve_vault_root
+legacy app/rebuildability/legacy_source.py _reconcile_legacy_sources.revalidate resolve_vault_root
+legacy app/receipts/decision_receipt_log.py decisions_receipts_dir resolve_optional_vault_root
+legacy app/receipts/meeting_consent_receipts.py meeting_consent_dir resolve_optional_vault_root
+legacy app/receipts/outcome_receipt_log.py outcome_receipts_dir resolve_optional_vault_root
+legacy app/receipts/revisit_action_lock.py revisit_action_lock resolve_optional_vault_root
+legacy app/receipts/revisit_dismissal_log.py revisit_dismissals_dir resolve_optional_vault_root
+legacy app/retention/meeting_trigger.py meeting_artifacts_for resolve_vault_root
+legacy app/services/inbox.py _resolve_vault_root resolve_optional_vault_root
+legacy app/services/inbox.py _build_uri env:VAULT_DIR
+legacy app/settings/health_settings.py load_health_settings resolve_optional_vault_root
+legacy app/settings/ingestion.py _selected_settings_source_dir resolve_optional_vault_root
+legacy app/settings/prompts.py resolve_ask_system_prompt env:VAULT_ROOT
+legacy app/settings/prompts.py validate_canonical_prompts env:VAULT_ROOT
+legacy app/settings/watcher_settings.py _resolve_vault_root resolve_optional_vault_root
+bootstrap app/vault/manager.py VaultManager.context VaultManager._context
+bootstrap app/vault/manager.py VaultManager._load_last_active_locked VaultManager._context last_active_vault_ref
+bootstrap app/vault/manager.py VaultManager._select_vault_locked VaultManager._context
+bootstrap app/vault/manager.py VaultManager.permissions_for_context VaultManager._context
+bootstrap app/vault/manager.py VaultManager.require_selected_vault VaultManager._context
+bootstrap app/vault/paths.py _resolve_vault_root resolve_optional_vault_root
+lifecycle app/watcher/config.py WatcherConfig.from_env env:WATCHER_VAULT_PATH
+lifecycle app/watcher/registry.py RegistryConfig.from_env env:WATCHER_VAULT_PATH
+lifecycle app/watcher/registry.py _adopt_idle_selected_binding env:WATCHER_VAULT_PATH
+lifecycle app/watcher/relevance_tick.py _resolve_context get_vault_manager
+lifecycle app/watcher/relevance_tick.py _vault_local_writes_allowed get_vault_manager
+lifecycle app/watcher/settings_rebind.py DormantSettingsRebindReconciler._rearm_configured_watcher env:WATCHER_VAULT_PATH
+lifecycle app/workers/outbox_worker.py _resolve_optional_vault_root env:VAULT_ROOT env:WATCHER_VAULT_PATH
+bootstrap scripts/alpha_doctor.py main env:VAULT_ROOT
+bootstrap scripts/alpha_e2e.py debug_dump env:VAULT_ROOT
+bootstrap scripts/alpha_e2e.py main env:VAULT_ROOT
+bootstrap scripts/fs_watcher.py <module> env:VAULT_DIR
+bootstrap scripts/instance_state_writer_inventory.py _config_legacy_owner_sources env:VAULT_ROOT env:WATCHER_VAULT_PATH

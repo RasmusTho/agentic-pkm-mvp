@@ -656,3 +656,106 @@ def test_objects_rekey_preserves_single_vault_behaviour(tmp_path, monkeypatch) -
         assert _objects_rows() == [("legacy-compatibility-binding", note_uuid, None)]
     finally:
         _drop_scratch_database(admin_dsn, name)
+
+
+def test_existing_single_vault_journey_is_preserved(tmp_path, monkeypatch) -> None:
+    """The picker is idle on first launch and the sole binding survives restart."""
+    from fastapi.testclient import TestClient
+
+    from app.agents.ask.graph import compatibility_recall_sources
+    from app.api.app import app
+    from app.api.routes import active_context_selection
+    from app.cli.vault_context import resolve_cli_vault_context
+    from app.instance.vault_registry import AppLocalSettingsStore
+    from app.mcp.vault_tools import VaultToolError, get_vault_root
+    from app.vault import manager
+    from app.watcher.config import WatcherConfig
+
+    for key in (
+        "INSTANCE_VAULT_REGISTRY_PATH",
+        "INSTANCE_OWNERSHIP_ROOT",
+        "VAULT_ROOT",
+        "VAULT_ROOT_TEST",
+        "VAULT_ROOT_DEV",
+        "VAULT_DIR",
+        "MCP_VAULT_ROOT",
+        "WATCHER_VAULT_PATH",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("WATCHER_ENABLE", "1")
+    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "outbox.jsonl"))
+    monkeypatch.setenv("VAULT_INBOX_DIR_REL", "Inbox")
+    local = tmp_path / "app-local.md"
+    monkeypatch.setenv("DESIGN_HANDOFF_APP_LOCAL_SETTINGS", str(local))
+    monkeypatch.setattr(manager, "_GLOBAL_MANAGER", None)
+    monkeypatch.setattr(app.state, "activation_scope", "text-capture", raising=False)
+    active_context_selection.reset_selection_store_for_tests()
+    client = TestClient(app)
+    assert manager.get_vault_manager().load_last_active().status == "none"
+    picker = client.get("/api/companion/vault/notes").json()
+    assert picker["state"] == "vault_selection_required" and picker["reason"] == "no_vault_bound"
+    assert not WatcherConfig.from_env().enable
+    empty = resolve_cli_vault_context()
+    assert empty.root is None and compatibility_recall_sources(None)[0].root is None
+    with pytest.raises(VaultToolError):
+        get_vault_root(carrier=empty)
+
+    # Open an existing initialized vault through the actual picker and re-read
+    # after discarding process selection. No explicit selector is needed.
+    from app.instance.local_operator_principal import AuthPosture
+    from tests._mvr03_principal_harness import run_principal_cutover
+    from tests._mvr_default_vault_harness import activate
+    from tests.helpers.vault_settings import initialize_test_vault
+
+    root = tmp_path / "chosen"
+    root.mkdir()
+    initialize_test_vault(root)
+    runtime = new_runtime(tmp_path)
+    registration = runtime.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
+    binding = registration.vault_binding_id
+    activate(runtime, registration, tmp_path)
+    runtime.default_vault_service().set(binding)
+    run_principal_cutover(
+        runtime,
+        posture=AuthPosture(
+            configured_credentials=0,
+            credential=None,
+            loopback_listener_proven=True,
+            companion_proxy_configured=False,
+        ),
+    )
+    monkeypatch.setenv("INSTANCE_VAULT_REGISTRY_PATH", str(runtime.registry.path))
+    monkeypatch.setenv("INSTANCE_OWNERSHIP_ROOT", str(runtime.ledger.root))
+    monkeypatch.setenv("PKM_ENVIRONMENT", runtime.layout.channel_id)
+    monkeypatch.setenv("WATCHER_VAULT_PATH", str(root))
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    selected = client.post(
+        "/api/companion/vault/select", json={"path": str(root), "remember": True}
+    )
+    assert selected.status_code == 200
+    assert WatcherConfig.from_env().enable and WatcherConfig.from_env().vault_path == root
+    fresh = manager.VaultManager(app_local_store=AppLocalSettingsStore())
+    monkeypatch.setattr(manager, "_GLOBAL_MANAGER", fresh)
+    assert Path(fresh.load_last_active().active_vault_path) == root
+    cli = resolve_cli_vault_context()
+    assert cli.vault_binding_id == binding and cli.root == root
+    assert get_vault_root(carrier=cli) == root
+    assert compatibility_recall_sources(None)[0].root == root
+
+    session = client.post(
+        "/api/companion/active-context/selection", json={"vault_binding_ids": [binding]}
+    )
+    assert session.status_code == 201
+    headers = {"X-Active-Context-Session": session.json()["context_selection_id"]}
+    capture = client.post(
+        "/api/companion/capture/scoped",
+        headers=headers,
+        json={"text": "Single fixture", "target_binding_id": binding},
+    )
+    assert capture.status_code == 200
+    proof = capture.json()["governed_write"]["authority_receipt"]
+    assert [b["vault_binding_id"] for b in proof["active_context"]["source_bindings"]] == [binding]
+    assert proof["receipt_id"] in (tmp_path / "outbox.jsonl").read_text()
+    assert "Single fixture" in (root / "Inbox/inbox.md").read_text()
+    notes = client.get("/api/companion/vault/notes/scoped", headers=headers).json()["notes"]
+    assert (binding, "Inbox/inbox.md") in {(row["vault_binding_id"], row["path"]) for row in notes}

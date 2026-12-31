@@ -213,6 +213,83 @@ def test_legacy_app_local_state_migrates_losslessly(tmp_path) -> None:
     assert path.stat().st_mode & 0o777 == 0o600
 
 
+def test_single_vault_rollback_reader_preserves_binding(tmp_path, monkeypatch) -> None:
+    """A fresh binding-aware reader retains migration, grouping and content identity.
+
+    This is a registry readback, not evidence that a particular older image can
+    run against the MVR-05 database floor.
+    """
+    from app.instance.runtime import open_default_vault_service, open_vault_dimension_service
+    from tests._mvr_default_vault_harness import activate, new_runtime, reopen_runtime
+
+    runtime = new_runtime(tmp_path, channel="test")
+    root = tmp_path / "vault"
+    root.mkdir()
+    note = root / "note.md"
+    content = b"---\nsource: original\n---\nPreserve attribution.\n"
+    note.write_bytes(content)
+    ref = f"path:{root}"
+    _write_legacy(
+        runtime.layout.registry_path,
+        {
+            "schema": "design-handoff.app-local.v1",
+            "appInstallId": "existing-install",
+            "lastActiveVaultRef": ref,
+            "knownVaults": {
+                ref: {
+                    "path": str(root),
+                    "vaultId": "existing-vault",
+                    "localInstanceId": "existing-clone",
+                    "futureRegistration": {"source": "original"},
+                }
+            },
+            "futureTopLevel": {"source": "original"},
+        },
+    )
+    migrated = runtime.registry.load_or_migrate()
+    registration = next(iter(migrated.registrations.values()))
+    runtime.ledger.bootstrap_legacy_owners(
+        [LegacyOwner("test", registration.vault_binding_id, root)],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    activate(runtime, registration, tmp_path)
+    open_default_vault_service(runtime.layout.registry_path).set(registration.vault_binding_id)
+    open_vault_dimension_service(runtime.layout.registry_path).create(
+        "existing", display_name="Existing", members=[registration.vault_binding_id]
+    )
+    # The supported rollback reader is binding-aware. Record the MVR-05
+    # floor before readback so scalar rollback would be unsafe even for one root.
+    from tests._mvr06_background_harness import record_mvr05_floor
+
+    record_mvr05_floor(runtime)
+    before = runtime.registry.load()
+
+    reopened = reopen_runtime(runtime, tmp_path, channel="test")
+    restored = reopened.registry.load()
+    restored_registration = restored.registrations[registration.vault_binding_id]
+    assert restored == before
+    assert restored.default_vault_binding_id == registration.vault_binding_id
+    assert restored.last_active_vault_ref == ref
+    assert restored_registration.vault_id == "existing-vault"
+    assert restored_registration.local_instance_id == "existing-clone"
+    assert restored_registration.extensions["futureRegistration"] == {"source": "original"}
+    assert restored.extensions["futureTopLevel"] == {"source": "original"}
+    assert open_vault_dimension_service(reopened.layout.registry_path).inspect("existing").members == (
+        registration.vault_binding_id,
+    )
+    # Read the previous-image view as well as today's writer. An MVR-05
+    # floor still forbids exporting this registry to an unscoped runtime.
+    monkeypatch.setenv("INSTANCE_VAULT_REGISTRY_PATH", str(reopened.layout.registry_path))
+    monkeypatch.setenv("INSTANCE_OWNERSHIP_ROOT", str(reopened.ledger.root))
+    monkeypatch.setenv("PKM_ENVIRONMENT", "test")
+    reader = AppLocalSettingsStore().load()
+    assert reader.known_vaults[ref].local_instance_id == registration.local_instance_id
+    assert reader.known_vaults[ref].vault_id == registration.vault_id
+    assert note.read_bytes() == content
+
+
 def test_settings_rebind_provisional_ids_are_adopted_atomically(tmp_path) -> None:
     path = tmp_path / "app-local.md"
     _write_legacy(
