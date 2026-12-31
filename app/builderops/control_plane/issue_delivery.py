@@ -653,23 +653,6 @@ def _execution_profile_fields(value: Any, *, contract_version: str = CONTRACT_VE
     }
 
 
-def _hash_binding(value: Any, name: str) -> dict[str, Any]:
-    result = _mapping(value, name)
-    candidate = result.get("content_hash", result.get("hash", result.get(f"{name}_hash")))
-    if candidate is None:
-        # Profile/policy references may use a nested set of hashed bindings;
-        # require at least one explicit digest rather than inventing one.
-        nested = [item for item in result.values() if isinstance(item, Mapping)]
-        if not any(
-            any(key in item and _HASH.fullmatch(str(item[key]).lower()) for key in ("content_hash", "hash", "sha256"))
-            for item in nested
-        ):
-            raise IssueDeliveryContractError(f"{name} hash binding is required")
-    else:
-        result["content_hash"] = _sha(candidate, f"{name} hash")
-    return result
-
-
 def _workflow_fields(value: Any, *, contract_version: str = CONTRACT_VERSION) -> dict[str, Any]:
     workflow = _mapping(value, "workflow")
     _version_present, version = _coalesce_aliases(

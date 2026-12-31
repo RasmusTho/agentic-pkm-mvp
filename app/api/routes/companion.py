@@ -4471,23 +4471,6 @@ def _attach_agent_memory_posture_to_notes(
     ]
 
 
-def _filter_notes(
-    notes: list[VaultBrowserNoteState],
-    *,
-    query: str,
-) -> list[VaultBrowserNoteState]:
-    if not query:
-        return notes
-    needle = query.strip().lower()
-    if not needle:
-        return notes
-    return [
-        note
-        for note in notes
-        if needle in note.note_path.lower() or needle in note.title.lower()
-    ]
-
-
 def _browser_title(body: str, *, fallback: str) -> str:
     if body.startswith("---\n"):
         lines = body.splitlines()

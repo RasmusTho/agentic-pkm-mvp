@@ -769,22 +769,6 @@ def _contains_execution_routing(value: object) -> bool:
     return False
 
 
-def _contains_canary_execution_routing(value: object) -> bool:
-    """Return whether a selected dispatch decision needs the canary store."""
-
-    if isinstance(value, Mapping):
-        decisions = value.get("decisions")
-        if isinstance(decisions, list):
-            return any(
-                isinstance(decision, Mapping)
-                and decision.get("selected_for_dispatch") is True
-                and isinstance(decision.get("execution_routing"), Mapping)
-                and decision["execution_routing"].get("mode") == "canary"
-                for decision in decisions
-            )
-    return False
-
-
 def dispatch_issue_sessions(
     plan: Mapping[str, Any],
     launcher: IssueSessionLauncher,

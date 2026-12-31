@@ -1756,7 +1756,7 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "is built by build_indexed_unit_payload. Line shifted 199 -> 214 "
         "when #6916 moved admission to the first effect."
     ),
-    ("app/search/service.py", 317): (
+    ("app/search/service.py", 231): (
         "carries_via_indexed_unit_builder: ingest_object's internal idx.upsert; payload_out = "
         "build_indexed_unit_payload(payload=<caller payload>) -> store_vector_index."
     ),

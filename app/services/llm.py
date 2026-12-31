@@ -253,15 +253,6 @@ def _default_model() -> str:
     return os.getenv("LLM_MODEL", os.getenv("MERGE_LLM_MODEL", "llama3.1:8b"))
 
 
-def _mock_response_for_kind(kind: str | None) -> str:
-    kind_lower = (kind or "").lower()
-    if "reasoning" in kind_lower:
-        return _deterministic_reasoning_response()
-    if "ranking" in kind_lower:
-        return _deterministic_ranking_response([])
-    return _deterministic_llm_response()
-
-
 def _extract_openai_content(payload: dict) -> str:
     if not isinstance(payload, dict):
         return ""
