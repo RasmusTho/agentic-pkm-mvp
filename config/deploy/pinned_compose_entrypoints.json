@@ -2,9 +2,9 @@
   "schema": "pinned-compose-entrypoints.v1",
   "roots": [
     {
-      "revision": "594b03a32c5785f41219dc07de29cab9e72fb8da",
+      "revision": "2318505dfc1d7c5e365e357715af60bcf91a1616",
       "used_by": [
-        "dev"
+        "test"
       ],
       "entrypoints": [
         {
@@ -60,6 +60,13 @@
           "service": "instance-state-init",
           "kind": "script",
           "target": "/app/scripts/prepare_instance_state_permissions.sh",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "instance-state-init",
+          "kind": "script",
+          "target": "/app/app/watcher/prepare_heartbeat_ownership.py",
           "words": [],
           "working_dir": "/app"
         },
@@ -135,9 +142,9 @@
       ]
     },
     {
-      "revision": "7e029a5eb862ade59cddf43aeb6c639599b6479d",
+      "revision": "594b03a32c5785f41219dc07de29cab9e72fb8da",
       "used_by": [
-        "test"
+        "dev"
       ],
       "entrypoints": [
         {
