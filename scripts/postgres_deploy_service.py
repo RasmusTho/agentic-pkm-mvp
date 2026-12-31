@@ -30,6 +30,13 @@ _VERIFIED_CANDIDATE_ENTRYPOINT = "_yggdrasil_bws_verified_candidate_entrypoint"
 _OWNER_UID = 0
 _OWNER_GID = 0
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_BOOT_REFUSED = 77
+# One last attempt may follow its supervisor for 1500 seconds and then wait 37
+# for one more answer. With the alert request, all of it must end before the boot unit's TimeoutStartSec of 1800 seconds.
+_BOOT_RETRY_WINDOW_SECONDS = 180.0
+_BOOT_RETRY_SECONDS = 10.0
+_JOURNAL_SOCKET = "/run/systemd/journal/socket"
+_SUPERVISOR_SOCKETS = Path("/run/yggdrasil/bws-deploy")
 
 
 class _PreimportReservation:
@@ -973,6 +980,59 @@ def _install_source_loader(root: Path):
     return finder
 
 
+def _report_unanswered_boot(channel: str) -> None:
+    """Log the fixed reason, then let the supervisor push it with its own grant."""
+    import socket
+
+    def log(message: str) -> None:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as journal:
+                journal.setblocking(False)
+                journal.sendto((
+                    "PRIORITY=1\nSYSLOG_IDENTIFIER=yggdrasil-channel-boot\n"
+                    f"MESSAGE=channel {channel} {message}\n"
+                ).encode("ascii"), _JOURNAL_SOCKET)
+        except OSError:
+            pass
+
+    log("boot start got no answer from the supervisor: reason=start_not_admitted")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(35)
+            connection.connect(str(_SUPERVISOR_SOCKETS / f"{channel}.sock"))
+            connection.sendall(b'{"action": "channel-boot-alert"}\n')
+            with connection.makefile("rb") as stream:
+                if "channel_boot_alert" not in json.loads(stream.readline(4097)):
+                    raise ValueError("alert refused")
+    except Exception:
+        log("boot alert could not be requested")
+
+
+def _supervise_boot_attempts(channel: str) -> int | None:
+    """Retry a boot start that no supervisor answered; a refusal it gave is final.
+
+    Return None in the child that makes one attempt, so its imports and locks
+    end with that process. The parent imports no application code.
+    """
+    import time
+
+    deadline = time.monotonic() + _BOOT_RETRY_WINDOW_SECONDS
+    while True:
+        child = os.fork()
+        if child == 0:
+            return None
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        if code == 0:
+            return 0
+        if code == _BOOT_REFUSED:
+            # The supervisor has already logged and alerted its own reason.
+            return 78
+        if time.monotonic() >= deadline:
+            _report_unanswered_boot(channel)
+            return 78
+        time.sleep(_BOOT_RETRY_SECONDS)
+
+
 def run() -> int:
     try:
         action_counts = {
@@ -1012,6 +1072,10 @@ def run() -> int:
         sys.pycache_prefix = "/dev/null"
         sys.dont_write_bytecode = True
         caller_checkout = Path(__file__).resolve().parent.parent
+        if sys.argv[1] == 'channel-boot':
+            finished = _supervise_boot_attempts(sys.argv[2])
+            if finished is not None:
+                return finished
         return _dispatch(root, sys.argv[2], sys.argv[1:], caller_checkout=caller_checkout)
     except Exception:
         return 78

@@ -4839,6 +4839,18 @@ class DeploymentSupervisor:
             selected = self.boot
         return selected.result()
 
+    def channel_boot_alert(self) -> dict[str, Any]:
+        """Push one alert for a boot client that never reached `_channel_boot`."""
+        with self.mutex:
+            boot = self.boot
+        # An attempt that is still running or was refused alerts by itself.
+        pending = boot is not None and (not boot.finished.is_set() or boot.reason is not None)
+        if not pending:
+            channel_boot.ChannelBootEffects(
+                self.config, None, _command, _emit_native_diagnostic,
+            ).alert('start_not_admitted')
+        return {'channel_boot_alert': 'already_owned' if pending else 'requested'}
+
     def _require_current_config(self) -> None:
         current = LinuxConfig.load(self.config.channel)
         if current != self.config:
@@ -5659,6 +5671,10 @@ def serve(config: LinuxConfig) -> None:
                         raise PostgresDeployError()
                     request['_peer_credentials'] = peer_credentials
                     result = supervisor.request(request)
+                elif request == {'action': 'channel-boot-alert'}:
+                    # It reports that the reservation was refused, so it cannot
+                    # need one. It only reads the alert binding and pushes.
+                    result = supervisor.channel_boot_alert()
                 else:
                     from app.ops.bws_installation_admission import shared_caller_reservation
 
@@ -6541,7 +6557,10 @@ def main(argv: list[str] | None = None) -> int:
 
             return remote(args.action, args.channel)
         if args.action == 'channel-boot':
-            channel_boot.boot(args.channel, rpc)
+            try:
+                channel_boot.boot(args.channel, rpc)
+            except channel_boot.ChannelBootRefused:
+                return channel_boot.REFUSED_EXIT_CODE
             return 0
         if args.action == 'karakeep-boot':
             from app.ops.karakeep_deploy import boot

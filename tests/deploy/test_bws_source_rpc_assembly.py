@@ -684,17 +684,17 @@ def _prod_rehearsal(tmp_path, fault, generation):
         )
 
 
-@pytest.mark.parametrize("generation", ["legacy", "shared"])
+@pytest.mark.parametrize("generation", ["legacy", "pre-retry", "shared"])
 def test_prod_shared_installer_transition_rehearsal(tmp_path, generation):
     _prod_rehearsal(tmp_path, "none", generation)
 
 
 @pytest.mark.parametrize("fault", [
     "ownership", "template", "duplicate", "database", "grant", "dropin", "stop", "replace", "final", "receipt",
-    "shared-restore",
+    "shared-restore", "pre-retry-replace",
 ])
 def test_prod_shared_installer_failure_rehearsal(tmp_path, fault):
-    if fault == "shared-restore":
-        _prod_rehearsal(tmp_path, "replace", "shared")
+    if fault in {"shared-restore", "pre-retry-replace"}:
+        _prod_rehearsal(tmp_path, "replace", fault.rpartition("-")[0])
     else:
         _prod_rehearsal(tmp_path, fault, "legacy")
