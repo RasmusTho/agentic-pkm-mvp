@@ -5771,6 +5771,7 @@ _NORMAL_SSH_WIRE_BYTES = 65536
 _NORMAL_SSH_STDERR_BYTES = 65536
 _NORMAL_SSH_EXCHANGE_SECONDS = 60.0
 _NORMAL_SSH_CLEANUP_SECONDS = 5.0
+_PREPARE_WAIT_SECONDS = 600.0
 
 
 def _normal_ssh_exchange(argv: list[str], request: bytes) -> tuple[int, bytes]:
@@ -6325,11 +6326,20 @@ class SshDeployRemote:
 
     def prepare(self, operation_id: str, plan: DeployPlan, *, bootstrap: bool) -> bool:
         self.bootstrap = bootstrap
+        # The supervisor answers after a bounded wait even while its worker is
+        # still qualifying the request. A repeated prepare joins that same-ID
+        # worker; it cannot start another one. A refusal raises in _request.
+        deadline = time.monotonic() + _PREPARE_WAIT_SECONDS
         response = self._request('prepare', operation_id, plan)
+        while 'receipt' not in response and response.get('ready') is not True:
+            if (response.get('pending') is not True or plan.authority_cutover is not None
+                    or plan.principal_cutover or time.monotonic() >= deadline):
+                # A cutover answer cannot tell a running worker from a lost one.
+                # Return control with the existing host operation still pending.
+                raise PostgresDeployError()
+            response = self._request('prepare', operation_id, plan)
         if 'receipt' in response:
             return False
-        if not response.get('ready'):
-            raise PostgresDeployError()
         return response.get('empty') is True
 
     def _terminal(self, action: str, operation_id: str, plan: DeployPlan) -> DeployReceipt:
