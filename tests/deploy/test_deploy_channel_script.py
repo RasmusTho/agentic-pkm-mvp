@@ -7180,6 +7180,77 @@ def test_ssh_reconcile_unknown_preserves_native_main_refusal(tmp_path, monkeypat
     assert refusal.value.missing_predicate == 'worker_is_quiescent'
 
 
+def _ssh_prepare_remote(monkeypatch, responses):
+    """Answer prepare RPCs in order; the last answer repeats."""
+    from app.ops import postgres_deploy_linux as linux
+
+    requests = []
+
+    def ssh(_argv, request):
+        requests.append(json.loads(request))
+        response = responses[min(len(requests), len(responses)) - 1]
+        return 0, json.dumps(response).encode()
+
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', ssh)
+    return linux.SshDeployRemote('ygg-prod'), requests
+
+
+def test_ssh_prepare_rejoins_same_operation_until_ready(monkeypatch):
+    from uuid import uuid4
+    from app.ops.postgres_deploy import DeployPlan
+
+    operation_id = str(uuid4())
+    plan = DeployPlan('prod', 'a' * 40, ('db',), ('postgres-db',), False)
+    pending = {'pending': True, 'empty': False, 'ready': False}
+    remote, requests = _ssh_prepare_remote(
+        monkeypatch, [pending, pending, {'pending': True, 'empty': False, 'ready': True}]
+    )
+
+    assert remote.prepare(operation_id, plan, bootstrap=False) is False
+    assert len(requests) == 3
+    assert requests[0]['action'] == 'prepare'
+    assert requests[0]['operation_id'] == operation_id
+    assert requests[1] == requests[2] == requests[0]
+
+
+def test_ssh_prepare_wait_is_bounded(monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.postgres_deploy import DeployPlan, PostgresDeployError
+
+    plan = DeployPlan('prod', 'a' * 40, ('db',), ('postgres-db',), False)
+    remote, requests = _ssh_prepare_remote(
+        monkeypatch, [{'pending': True, 'empty': False, 'ready': False}]
+    )
+    # Each prepare RPC costs the supervisor's 25-second wait.
+    monkeypatch.setattr(linux, 'time', SimpleNamespace(monotonic=lambda: 25.0 * len(requests)))
+
+    with pytest.raises(PostgresDeployError):
+        remote.prepare(str(uuid4()), plan, bootstrap=False)
+    assert len(requests) == linux._PREPARE_WAIT_SECONDS / 25
+
+
+@pytest.mark.parametrize('case', ['refused', 'malformed', 'cutover'])
+def test_ssh_prepare_stops_on_refusal_and_cutover(monkeypatch, case):
+    from dataclasses import replace
+    from uuid import uuid4
+    from app.ops.postgres_deploy import DeployPlan, PostgresDeployError
+
+    plan = DeployPlan('dev', 'a' * 40, ('db',), ('postgres-db',), False)
+    response = {
+        'refused': {'refused': True}, 'malformed': {},
+        'cutover': {'pending': True, 'empty': False, 'ready': False},
+    }[case]
+    if case == 'cutover':
+        plan = replace(plan, principal_cutover=True)
+    remote, requests = _ssh_prepare_remote(monkeypatch, [response])
+
+    with pytest.raises(PostgresDeployError):
+        remote.prepare(str(uuid4()), plan, bootstrap=False)
+    assert len(requests) == 1
+
+
 def test_ssh_reconcile_failed_sends_exact_same_id_and_existing_secrets_mode(monkeypatch):
     import json
     from uuid import uuid4
