@@ -1032,6 +1032,30 @@ def test_real_passive_fixture_admission_needs_no_capture_ask_or_producer_effect(
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
 
 
+def test_only_acknowledged_rewrite_recoveries_are_admitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.knowledge.write_ops import write_note_relative
+    d = _native_fixture(tmp_path, monkeypatch)
+    moment, before = d["moment_path"], d["source_files"][d["moment_path"]]
+    degraded = "---\ninvalid: [\n---\nSynthetic unavailable source.\n"
+    # The actual version-bound writer, not a hand-made file name.
+    write_note_relative(moment, degraded, vault_root=tmp_path, expected_version=before, writer_identity="synthetic.native-web")
+    d["source_files"][moment] = pilot._hash(degraded.encode())
+    recoveries = sorted((tmp_path / moment).parent.glob("_conflicts/*"))
+    assert recoveries
+    acknowledged = {"degrade_source": {"target": moment, "pre_sha256": before, "post_sha256": d["source_files"][moment]}}
+    assert pilot._local_fixture_read(d, acknowledged)["date"] == d["date"]
+    with pytest.raises(pilot.Blocked, match="synthetic_source_inventory_changed"):
+        pilot._local_fixture_read(d)  # No acknowledged rewrite explains them.
+    original = recoveries[0].read_bytes()
+    recoveries[0].write_bytes(b"bytes no acknowledged rewrite produced")
+    with pytest.raises(pilot.Blocked, match="synthetic_source_inventory_changed"):
+        pilot._local_fixture_read(d, acknowledged)
+    recoveries[0].write_bytes(original)
+    recoveries[0].rename(recoveries[0].with_name("owner.md"))
+    with pytest.raises(pilot.Blocked, match="synthetic_source_inventory_changed"):
+        pilot._local_fixture_read(d, acknowledged)
+
+
 @pytest.mark.parametrize("fault", ["marker", "undeclared_note", "source_hash", "calendar"])
 def test_native_fixture_refusal_precedes_tts_and_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
     d = _native_fixture(tmp_path, monkeypatch)

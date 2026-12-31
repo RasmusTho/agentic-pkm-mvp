@@ -28,6 +28,12 @@ TTS_FILES = (
     'piper/sv_SE-lisa-medium/sv_SE-lisa-medium.onnx.json',
     'kokoro/kokoro-v1.0.int8.onnx', 'kokoro/voices-v1.0.bin',
 )
+# The Product image carries no browser OS libraries, so they come from the host
+# like the browser itself. glibc and the compiler runtime stay the image's own.
+IMAGE_OWNED_LIBRARIES = re.compile(
+    r'(?:ld-linux[^/]*|lib(?:c|m|dl|rt|pthread|resolv|util|anl|gcc_s|stdc\+\+))\.so(?:\.[0-9]+)*')
+# NSS opens these by name at run time, so ldd cannot report them.
+NSS_MODULES = ('libsoftokn3.so', 'libfreebl3.so', 'libfreeblpriv3.so')
 
 
 class NativeWebRunner(PgAcceptanceRunner):
@@ -110,6 +116,31 @@ class NativeWebRunner(PgAcceptanceRunner):
         ))
         return digest
 
+    def _browser_libraries(self, browser: Path) -> dict[str, Path]:
+        """Resolve the installed browser's OS libraries by their loader names."""
+        executables = sorted(browser.glob('*/chrome-headless-shell'))
+        if len(executables) != 1:
+            raise NativeWebRefusal('native_browser_payload_unavailable')
+        libraries: dict[str, Path] = {}
+        for line in _command(['ldd', str(executables[0])]).decode().splitlines():
+            name, separator, target = line.strip().partition(' => ')
+            if not separator:
+                continue  # The kernel vDSO and the loader itself.
+            path = target.rpartition(' (')[0]
+            if not Path(path).is_absolute() or '/' in name:
+                raise NativeWebRefusal('native_browser_libraries_unavailable')
+            if IMAGE_OWNED_LIBRARIES.fullmatch(name) is None:
+                libraries[name] = Path(path).resolve()
+        nss = libraries.get('libnss3.so')
+        if nss is None:
+            raise NativeWebRefusal('native_browser_libraries_unavailable')
+        for name in NSS_MODULES:
+            found = [path for path in (nss.parent / name, nss.parent / 'nss' / name) if path.is_file()]
+            if not found:
+                raise NativeWebRefusal('native_browser_libraries_unavailable')
+            libraries[name] = found[0].resolve()
+        return libraries
+
     def _snapshot_prerequisites(self, manifest: dict[str, Any]) -> None:
         if self.tts_root is None:
             raise NativeWebRefusal('selected_local_tts_unavailable')
@@ -155,6 +186,8 @@ class NativeWebRunner(PgAcceptanceRunner):
             files[name] = self._snapshot_file(source, assets / name)
             if len(files) > 10000:
                 raise NativeWebRefusal('prerequisite_budget_exceeded')
+        for name, source in self._browser_libraries(browser).items():
+            files['lib/' + name] = self._snapshot_file(source, assets / 'lib' / name)
         for name in TTS_FILES:
             files['tts/' + name] = self._snapshot_file(self.tts_root / 'models' / name, assets / 'tts' / name)
         manifest['prerequisites'] = {'files': files, 'playwright': packages['playwright'], 'chromium_revision': '1243',

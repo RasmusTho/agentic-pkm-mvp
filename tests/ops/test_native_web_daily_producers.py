@@ -78,7 +78,8 @@ def grant(client, effect):
 
 def generate(client):
     grant(client, 'first_contact')
-    response = client.post('/api/companion/briefing/first-contact', json={})
+    # The original pilot posts without any body.
+    response = client.post('/api/companion/briefing/first-contact')
     assert response.status_code == 200, response.text
     assert response.json()['triggered'] is True
     return response
@@ -89,6 +90,16 @@ def assert_briefing_has_derived_identity(vault, relative_path):
     target = vault / relative_path
     expected = resolve_read_only_derived_uuid(target, vault_root=vault)
     assert ('uuid: ' + expected + '\n').encode() in target.read_bytes()
+
+
+@pytest.mark.usefixtures('mock_product_api_routes')
+def test_first_generation_adds_only_the_dated_note_to_the_frozen_inventory(actual_api):
+    client, vault, data = actual_api
+    generate(client)
+    daily = data['daily']
+    observed = {path.relative_to(vault).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in vault.rglob('*') if path.is_file()}
+    assert set(observed) - {daily['fixture_marker'], daily['briefing_path']} == set(daily['source_files'])
 
 
 @pytest.mark.usefixtures('mock_product_api_routes')

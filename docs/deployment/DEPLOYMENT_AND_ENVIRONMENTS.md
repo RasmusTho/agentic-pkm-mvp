@@ -1214,7 +1214,9 @@ no browser or candidate process receives a host socket or a persistent channel r
 
 Browser resources are finite read-only operation snapshots from the existing
 `/opt/yggdrasil/bws-deploy-runtime` package/browser inventory, including its Python 3.12 ABI,
-platform and pinned package identities. TTS snapshots copy only the selected Piper
+platform and pinned package identities. The OS libraries that browser resolves on the host are
+snapshotted the same way, for the pilot/browser process only; keep them installed on every dev/test
+host that runs `qualify-web`. TTS snapshots copy only the selected Piper
 `sv_SE-lisa-medium` ONNX/config and Kokoro `kokoro-v1.0.int8.onnx`/`voices-v1.0.bin` from the enabled
 channel's already-governed `TTS_HOST_ROOT`. The original private env file, model/cache/log root and
 supervisor runtime are never mounted. Source ownership/hashes and snapshot hashes are checked at

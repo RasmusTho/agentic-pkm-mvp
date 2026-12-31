@@ -43,7 +43,9 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
         daily_admitted = None
         if request.method == 'POST' and request.url.path == '/api/companion/briefing/first-contact':
             daily_fault.require_current()
-            daily_admitted = daily_briefing.begin_contact(await request.json())
+            # The Product route takes no body; an empty one is its normal request.
+            body = await request.body()
+            daily_admitted = daily_briefing.begin_contact(json.loads(body) if body else {})
         if request.method == 'POST' and request.url.path in {'/api/panel/confirm', '/api/companion/capture'}:
             admitted = acknowledged.begin_request(request.url.path, await request.json())
         response = await call_next(request)

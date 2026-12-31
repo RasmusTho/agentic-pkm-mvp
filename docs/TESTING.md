@@ -940,6 +940,11 @@ Fixed read-only snapshots contain
 the already-installed native Playwright 1.63.0/Chromium 1243 and the selected Piper sv-SE/Kokoro
 en-US assets; cache/audio and other mutable data stay disposable. There are no channel credentials,
 persistent channel mounts, host/Docker sockets, arbitrary commands or selectable test profiles.
+The Product image has no browser OS libraries. The runner resolves them with `ldd` from the host's
+installed browser, adds the NSS modules it opens by name, and binds them as hash-checked read-only
+assets for the pilot/browser process only; libc and the compiler runtime stay the image's own. An
+unresolved library refuses before the candidate starts. The UI gets the deployed TEST UI's API and
+capture time budgets, and the runtime sets both wrappers' opt-in variables itself.
 Fresh web admission is retained on unknown cleanup or an interrupted/missing result, despite the
 already-committed PG receipt. Only confirmed worker cleanup plus the same directory/owner inode,
 held reconciliation flock and matching operation permit retirement; retries use that existing
@@ -960,6 +965,11 @@ normal API first-contact. Later first-contact, Daily navigation and Deep root re
 replay that acknowledged present note without changing bytes. `scheduled_replay()` calls the
 fixed zero-write native hook in the actual API process; a missing note refuses before the normal
 scheduled producer is called. Original first_contact2/navigation4 and all13+8 outcomes remain.
+
+The version-bound writer keeps recovery copies beside a note it rewrites. Daily's source inventory
+admits such a copy only when its location and generated name match a target that the API acknowledged
+rewriting, and its bytes are that rewrite's recorded before or after version. Any other added,
+changed or missing file still blocks.
 
 Native readbacks bind API process, image, resources, UI program, configuration and fixture
 identities at start/before-effect/end. A consumed hook binds a declared mutable target version;

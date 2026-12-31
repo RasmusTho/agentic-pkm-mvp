@@ -138,6 +138,12 @@ def prepare_daily_sources(fixture: dict[str, Any], resource_version: str) -> dic
     descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'w') as stream:
         json.dump(admission, stream, sort_keys=True)
+    # The briefing writer fences profile ownership with a persistent, empty lock
+    # file. Take that lock once first, so it is part of the frozen inventory
+    # instead of appearing as an unknown file after generation.
+    from app.knowledge.profile_authority_store import ProfileAuthorityStore
+    with ProfileAuthorityStore(root, profile_note_id=None).locked_source_match(REVIEW_NOTE_PATH):
+        pass
     # The original helper's previous-day monthly log must be absent. It runs
     # first at the actual fixture day; native's own normal append follows.
     from app.briefing.config import BRIEFING_TIMEZONE

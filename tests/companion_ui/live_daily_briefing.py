@@ -253,7 +253,7 @@ def _check_frozen_input(d: dict[str, Any]) -> None:
 
 def _read_json_url(url: str) -> dict[str, Any]:
     try:
-        with urlopen(url, timeout=5) as response:
+        with urlopen(url, timeout=30) as response:
             if response.geturl() != url:
                 raise Blocked("native_observer_redirect_forbidden")
             raw = response.read(1024 * 1024 + 1)
@@ -269,7 +269,33 @@ def _read_json_url(url: str) -> dict[str, Any]:
     return value
 
 
-def _local_fixture_read(d: dict[str, Any]) -> dict[str, Any]:
+def recovery_versions(acknowledgements: dict[str, Any]) -> dict[str, set[str]]:
+    """Exact bytes each API-acknowledged rewrite replaced or wrote, by target."""
+    versions: dict[str, set[str]] = {}
+    for effect in acknowledgements.values():
+        for rewrite in (effect, effect.get("regeneration") or {}):
+            if rewrite.get("target"):
+                versions.setdefault(rewrite["target"], set()).update({rewrite["pre_sha256"], rewrite["post_sha256"]})
+    return versions
+
+
+def is_acknowledged_recovery(relative: str, digest: str, versions: dict[str, set[str]]) -> bool:
+    """Recognise the version-bound writer's own recovery copy, and nothing else.
+
+    A rewrite durably keeps displaced and staged bytes beside its target as
+    ``_conflicts/<note> (conflicted copy concurrent-save-...).md.conflict``.
+    """
+    path = PurePosixPath(relative)
+    for target, digests in versions.items():
+        note = PurePosixPath(target)
+        if (path.parent == note.parent / "_conflicts" and digest in digests
+                and re.fullmatch(re.escape(note.stem) + r" \(conflicted copy concurrent-save-[0-9a-f]{32} "
+                                 r"\d{4}-\d{2}-\d{2}T\d{6}Z\)\.md\.conflict", path.name)):
+            return True
+    return False
+
+
+def _local_fixture_read(d: dict[str, Any], acknowledgements: dict[str, Any] | None = None) -> dict[str, Any]:
     # Reuse the already-proved passive restoration checks without a manager or
     # unrelated capture/ASK qualification. The namespace is local to this read.
     code = _PASSIVE_BINDING.replace("p=json.load(sys.stdin)", "p=admitted_values")
@@ -291,6 +317,7 @@ def _local_fixture_read(d: dict[str, Any]) -> dict[str, Any]:
         raise Blocked("fixture_day_changed")
     context = VaultContext(status="selected", active_vault_id=d["vault_id"], active_vault_path=str(root))
     target = briefing_note_path(vault_context=context, for_date=date.fromisoformat(d["date"]))
+    recoveries = recovery_versions(acknowledgements or {})
     actual = {}
     count = 0
     for path in root.rglob("*"):
@@ -301,7 +328,9 @@ def _local_fixture_read(d: dict[str, Any]) -> dict[str, Any]:
             raw = path.read_bytes()
             if len(raw) > 2 * 1024 * 1024:
                 raise Blocked("synthetic_fixture_file_unbounded")
-            actual[path.relative_to(root).as_posix()] = _hash(raw)
+            relative, digest = path.relative_to(root).as_posix(), _hash(raw)
+            if not is_acknowledged_recovery(relative, digest, recoveries):
+                actual[relative] = digest
     if actual != d["source_files"]:
         raise Blocked("synthetic_source_inventory_changed")
     note = load_briefing(vault_context=context, for_date=date.fromisoformat(d["date"]))
@@ -395,7 +424,7 @@ def native_probe(d: dict[str, Any], action: str = "read") -> dict[str, Any]:
     expected_sources = d["source_files"]
     if observed.get("daily_source_versions") != expected_sources:
         raise Blocked("actual_native_source_versions_changed")
-    state = _local_fixture_read(d)
+    state = _local_fixture_read(d, observed.get("daily_source_acknowledgements"))
     selected = {tuple(x) for x in observed["identity"].get("selected_tts", [])}
     for language in ("sv-SE", "en-US"):
         route = state["tts_routes"].get(language) or {}

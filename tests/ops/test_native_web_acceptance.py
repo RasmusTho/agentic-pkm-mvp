@@ -4,9 +4,11 @@ from __future__ import annotations
 import hashlib
 import copy
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from types import SimpleNamespace
@@ -301,6 +303,16 @@ def test_mandatory_consumer_requires_each_source_and_derived_version(effect, rec
         web.require_result(result, identity, manifest)
 
 
+def _ldd(system, *extra):
+    return '\n'.join([
+        '\tlinux-vdso.so.1 (0x00007ffd)',
+        f'\tlibnss3.so => {system}/libnss3.so (0x00007f01)',
+        f'\tlibnspr4.so => {system}/libnspr4.so (0x00007f02)',
+        '\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f03)',
+        '\tlibgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f04)',
+        '\t/lib64/ld-linux-x86-64.so.2 (0x00007f05)', *extra]).encode()
+
+
 def _runner(tmp_path, monkeypatch, *, wrappers=True):
     root, _sha = _repository(tmp_path)
     for selector in web.WRAPPERS if wrappers else ():
@@ -328,7 +340,7 @@ def _runner(tmp_path, monkeypatch, *, wrappers=True):
         metadata = packages / f'{package}-{version}.dist-info/METADATA'
         metadata.parent.mkdir()
         metadata.write_text(f'Version: {version}\n')
-    browser = native / 'browsers/chromium_headless_shell-1243/chrome-linux/headless_shell'
+    browser = native / 'browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell'
     browser.parent.mkdir(parents=True)
     browser.write_text('qualified source binary fixture')
     browser.chmod(0o755)
@@ -337,11 +349,22 @@ def _runner(tmp_path, monkeypatch, *, wrappers=True):
         path = tts / 'models' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('already selected model fixture')
+    system = tmp_path / 'os-libraries'
+    system.mkdir()
+    for name in ('libnss3.so', 'libnspr4.so', *runners.NSS_MODULES):
+        (system / name).write_text('host-qualified library fixture')
     monkeypatch.setattr(runners, 'BROWSER_RUNTIME', native)
-    monkeypatch.setattr(runners, '_command', lambda _argv: json.dumps({
-        'platform': 'linux', 'machine': 'x86_64', 'python_abi': 'cpython-312-x86_64-linux-gnu',
-        'python_minor': [3, 12], 'prefix': str(native), 'playwright': '1.63.0',
-    }).encode())
+
+    def command(argv):
+        if argv[0] == 'ldd':
+            assert argv == ['ldd', str(browser)]
+            return _ldd(system)
+        return json.dumps({
+            'platform': 'linux', 'machine': 'x86_64', 'python_abi': 'cpython-312-x86_64-linux-gnu',
+            'python_minor': [3, 12], 'prefix': str(native), 'playwright': '1.63.0',
+        }).encode()
+
+    monkeypatch.setattr(runners, '_command', command)
     runner = runners.NativeWebRunner(root, tmp_path / 'journal', sha=sha, digest=DIGEST,
                                     channel='test', operation_id=str(uuid4()), tts_root=tts)
     boundary = WebBoundary(runner)
@@ -516,6 +539,121 @@ def _require_actual_serving_queue(app, producing_queue, candidate_ids, monkeypat
     assert payload['pending_count'] == len(candidate_ids)
     assert {row['candidate_id'] for row in payload['candidates']} == set(candidate_ids)
     assert len(observed) == 1 and observed[0] is producing_queue, 'serving_api_queue_heap_mismatch'
+
+
+def test_browser_os_libraries_are_host_bound_and_image_libc_is_kept(tmp_path, monkeypatch):
+    runner, _boundary = _runner(tmp_path, monkeypatch)
+    libraries = set()
+    check = runner._check_prerequisites
+
+    def observe(manifest):
+        libraries.update(name for name in manifest['prerequisites']['files'] if name.startswith('lib/'))
+        return check(manifest)
+
+    monkeypatch.setattr(runner, '_check_prerequisites', observe)
+    assert runner.verify()['result'] == 'passed'
+    # The dynamically opened NSS modules are invisible to ldd but required.
+    assert libraries == {'lib/' + name for name in ('libnss3.so', 'libnspr4.so', *runners.NSS_MODULES)}
+
+
+@pytest.mark.parametrize('fault', ['not_found', 'nss_module_missing', 'browser_missing'])
+def test_unresolved_browser_os_library_refuses(tmp_path, monkeypatch, fault):
+    runner, _boundary = _runner(tmp_path, monkeypatch)
+    browser = runners.BROWSER_RUNTIME / 'browsers/chromium_headless_shell-1243'
+    system = tmp_path / 'os-libraries'
+    if fault == 'not_found':
+        monkeypatch.setattr(runners, '_command', lambda _argv: _ldd(system, '\tlibatk-1.0.so.0 => not found'))
+    elif fault == 'nss_module_missing':
+        (system / 'libsoftokn3.so').unlink()
+    else:
+        (browser / 'chrome-headless-shell-linux64/chrome-headless-shell').unlink()
+    with pytest.raises(web.NativeWebRefusal, match='native_browser_(libraries|payload)_unavailable'):
+        runner._browser_libraries(browser)
+
+
+def test_module_entrypoint_reports_the_named_runtime_refusal(tmp_path):
+    # Actual `python -m` execution. Imported modules raise the imported class,
+    # so catching a separate `__main__` copy would hide every specific reason.
+    # Only the first imported boundary is replaced, because /app exists only in
+    # the Product image.
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({**web.web_identity('a' * 40, DIGEST, 'test', str(uuid4())),
+                                    'resource_generation': str(uuid4())}))
+    (tmp_path / 'sitecustomize.py').write_text(
+        'from app.ops import pg_acceptance\n'
+        'def refuse(*_args, **_kwargs):\n'
+        '    from app.ops.native_web_acceptance import NativeWebRefusal\n'
+        '    raise NativeWebRefusal("actual_browser_launch_unavailable")\n'
+        'pg_acceptance.verify_resources = refuse\n')
+    root = Path(web.__file__).resolve().parents[2]
+    completed = subprocess.run([sys.executable, '-m', 'app.ops.native_web_acceptance', '--manifest', str(manifest)],
+                               cwd=root, env={**os.environ, 'PYTHONPATH': f'{tmp_path}:{root}'},
+                               capture_output=True, text=True, timeout=120)
+    line = next(line for line in completed.stdout.splitlines() if line.startswith('YGGDRASIL_NATIVE_WEB='))
+    assert json.loads(line.split('=', 1)[1])['reason'] == 'actual_browser_launch_unavailable', completed.stderr
+
+
+def test_service_readiness_allows_the_complete_identity_readback(monkeypatch):
+    from app.ops import native_web_runtime as runtime
+    observed = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def slow_identity(url, timeout):
+        observed.append(timeout)
+        if timeout < 5:  # Measured 3-4 s on the qualified TEST host.
+            raise TimeoutError
+        return Response()
+
+    monkeypatch.setattr(runtime, 'urlopen', slow_identity)
+    monkeypatch.setattr(runtime.time, 'sleep', lambda _seconds: None)
+    runtime._wait_service('http://127.0.0.1:8000/__native_web_identity', SimpleNamespace(poll=lambda: None))
+    assert observed == [runtime.READBACK_TIMEOUT]
+    clock = iter(range(0, 10_000, 50))
+    monkeypatch.setattr(runtime.time, 'monotonic', lambda: next(clock))
+    monkeypatch.setattr(runtime, 'urlopen', lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError()))
+    with pytest.raises(web.NativeWebRefusal, match='actual_product_service_unavailable'):
+        runtime._wait_service('http://127.0.0.1:8000/never', SimpleNamespace(poll=lambda: None))
+
+
+def test_qualification_starts_the_ui_and_pilots_with_their_deployed_inputs(monkeypatch):
+    from contextlib import contextmanager
+    from app.ops import native_web_runtime as runtime
+
+    services = []
+    monkeypatch.setattr(runtime, '_asset_readback', lambda _manifest: {})
+    monkeypatch.setattr(runtime.subprocess, 'run', lambda *args, **kwargs: None)
+
+    @contextmanager
+    def calendar():
+        yield {}
+
+    @contextmanager
+    def service(command, environment):
+        services.append((command, environment))
+        yield SimpleNamespace(poll=lambda: 1)
+
+    monkeypatch.setattr(runtime, '_caldav', calendar)
+    monkeypatch.setattr(runtime, '_service', service)
+    with pytest.raises(web.NativeWebRefusal, match='actual_product_service_unavailable'):
+        runtime.qualify({})
+    root = Path(web.__file__).resolve().parents[2]
+    compose = (root / 'docker-compose.test.yml').read_text()
+    ui = services[1][1]
+    for name in ('COMPANION_API_TIMEOUT_SECONDS', 'COMPANION_CAPTURE_TIMEOUT_SECONDS'):
+        assert name in compose and ui[name] == runtime.UI_TIMEOUTS[name]
+    assert 'COMPANION_API_TIMEOUT_SECONDS: "' + ui['COMPANION_API_TIMEOUT_SECONDS'] + '"' in compose
+    # The browser's host libraries never reach either Product process.
+    assert all('LD_LIBRARY_PATH' not in environment for _command, environment in services)
+    # Each wrapper's own opt-in gate is the one the runtime opens.
+    for pilot, wrapper in zip(runtime.PILOT_ORDER, web.WRAPPERS, strict=True):
+        gate = f'os.environ.get("{runtime.PILOT_OPT_IN[pilot]}") != "1"'
+        assert gate in (root / wrapper.split('::')[0]).read_text()
 
 
 def test_qualification_starts_only_fixed_api_composition(monkeypatch):

@@ -27,6 +27,20 @@ from app.ops.native_web_fixture import SCOPE_ID
 from app.ops.native_web_reports import pilot_manifest, report_binding
 from app.ops.native_web_daily import DailyBriefingState
 
+# Every identity readback re-hashes the complete baked/source/browser/voice
+# inventory. That proof takes seconds on the qualified hosts, so a request gets
+# room for it while the readiness deadline still bounds a stuck service.
+READBACK_TIMEOUT = 30
+SERVICE_DEADLINE = 120
+# Host-qualified browser OS libraries. Only the pilot/browser process sees them;
+# the Product API and UI keep the image's own library resolution.
+BROWSER_LIBRARIES = Path('/web-assets/lib')
+# Same UI-to-API budgets as the deployed TEST UI (docker-compose.test.yml). The
+# UI's bare 2 s default cannot carry a real local speech synthesis.
+UI_TIMEOUTS = {'COMPANION_API_TIMEOUT_SECONDS': '30.0', 'COMPANION_CAPTURE_TIMEOUT_SECONDS': '120.0'}
+# The two wrappers are opt-in outside this fixed operation.
+PILOT_OPT_IN = {'deep-review': 'COMPANION_UI_LIVE_DEEP_REVIEW', 'daily-briefing': 'COMPANION_UI_LIVE_DAILY_BRIEFING'}
+
 
 class AcknowledgedFixtureState:
     """Read-only observer of actual guarded Product acknowledgements.
@@ -292,7 +306,7 @@ def _private_json(path: Path, value: Any) -> None:
 
 
 def _get_json(url: str) -> dict[str, Any]:
-    with urlopen(url, timeout=5) as response:
+    with urlopen(url, timeout=READBACK_TIMEOUT) as response:
         value = json.loads(response.read(1024 * 1024))
     if not isinstance(value, dict):
         raise NativeWebRefusal('service_readback_unknown')
@@ -313,7 +327,7 @@ def scheduled_replay() -> dict[str, Any]:
     """Fixed zero-write scheduled producer in the actual API process."""
     from urllib.request import Request
     request = Request(API_URL + '/__native_web_fixture/scheduled-replay', data=b'', method='POST')
-    with urlopen(request, timeout=10) as response:
+    with urlopen(request, timeout=READBACK_TIMEOUT) as response:
         result = json.loads(response.read(1024 * 1024))
     if not isinstance(result, dict):
         raise NativeWebRefusal('daily_scheduled_result_unknown')
@@ -382,11 +396,12 @@ def _service(command: list[str], environment: dict[str, str]) -> Iterator[subpro
 
 
 def _wait_service(url: str, process: subprocess.Popen[bytes]) -> None:
-    for _ in range(60):
+    deadline = time.monotonic() + SERVICE_DEADLINE
+    while time.monotonic() < deadline:
         if process.poll() is not None:
             raise NativeWebRefusal('actual_product_service_unavailable')
         try:
-            with urlopen(url, timeout=1):
+            with urlopen(url, timeout=READBACK_TIMEOUT):
                 return
         except Exception:
             time.sleep(1)
@@ -434,12 +449,15 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
         sys.executable, '-m', 'app.api.native_web_qualification', '--api-process', '--manifest', '/native-web-manifest.json',
     ], environment) as api, _service([
         sys.executable, '-m', 'companion_ui.workspace.serve_dev_page',
-    ], {**environment, 'HOST': '127.0.0.1', 'PORT': '8090', 'COMPANION_API_BASE_URL': API_URL}) as ui:
+    ], {**environment, **UI_TIMEOUTS, 'HOST': '127.0.0.1', 'PORT': '8090', 'COMPANION_API_BASE_URL': API_URL}) as ui:
         _wait_service(API_URL + '/__native_web_identity', api)
         _wait_service(UI_URL + '/healthz', ui)
         daily_sources = _get_json(API_URL + '/__native_web_identity')['identity']['fixture']['daily']
         calendar.update({key: daily_sources[key] for key in ('calendar_uid', 'calendar_etag', 'calendar_ics')})
         calendar['calendar_ics_hash'] = hashlib.sha256(calendar['calendar_ics'].encode()).hexdigest()
+        # Both services already own their environment; this reaches only the
+        # pilot process, its Playwright driver and the browser.
+        os.environ['LD_LIBRARY_PATH'] = str(BROWSER_LIBRARIES)
         from playwright.sync_api import sync_playwright
         # This is a real launch with actual OS libraries, not payload existence.
         try:
@@ -463,6 +481,7 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
             path = Path('/scratch') / (pilot + '-manifest.json')
             _private_json(path, pilot_manifest(pilot, binding))
             os.environ[variable] = str(path)
+            os.environ[PILOT_OPT_IN[pilot]] = '1'
         for pilot, wrapper in zip(PILOT_ORDER, WRAPPERS, strict=True):
             if pilot == 'daily-briefing':
                 probe = _get_json(API_URL + '/__native_web_identity')

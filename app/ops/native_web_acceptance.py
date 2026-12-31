@@ -315,4 +315,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    # `python -m` loads this file as `__main__`, while the runtime imports it by
+    # name. Run the imported module so a named refusal is recognised as one.
+    from app.ops.native_web_acceptance import main as canonical_main
+    raise SystemExit(canonical_main())
