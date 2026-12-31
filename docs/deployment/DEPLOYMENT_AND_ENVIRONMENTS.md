@@ -1000,8 +1000,8 @@ v1 channel receipts. A merge alone therefore changes nothing on DEV or TEST. The
 
 1. Merge. The v1 chain keeps running unchanged, and the Builder System workflow starts.
 2. Let the running candidate finish through TEST, then pause the controller. Before you install, read
-   the controller checkpoint: it must be terminal on TEST. The new tooling cannot resume a v1 stage that
-   is `started` or `pending`. In that pause, install the DEV and TEST supervisor sources and the
+   the controller checkpoint: it must be terminal, and not a DEV pass that still has to go to TEST. The
+   new tooling cannot resume a v1 stage that is `started` or `pending`. In that pause, install the DEV and TEST supervisor sources and the
    controller tooling from one reviewed SHA that contains v2. Switch all three before resuming: a v2
    plan is refused by a v1 supervisor and the reverse.
 3. Resume. The next candidate runs v2 on both channels. A v1 DEV pass cannot admit TEST under v2, so do
