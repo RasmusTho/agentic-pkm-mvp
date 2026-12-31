@@ -918,13 +918,16 @@ class FixedDevAdapterTests(unittest.TestCase):
             ),
         )
         self.assertNotEqual(-1, held.fileno())
+        faulted = h.files.read("config")
         result = h.restore()
         restored = h.files.read("config")
         self.assertEqual(
             (original.data, original.mode, original.uid, original.gid, original.mtime_ns),
             (restored.data, restored.mode, restored.uid, restored.gid, restored.mtime_ns),
         )
-        self.assertNotEqual(original.inode, restored.inode)
+        # Compare with the file restore replaced: it exists until the rename, so
+        # its inode cannot be reused. The original inode was freed by the fault.
+        self.assertNotEqual(faulted.inode, restored.inode)
         self.assertEqual(protected, {key: h.files.read(key) for key in protected})
         self.assertIsNone(h.files.read("incident"))
         self.assertIsNotNone(active_incident)
