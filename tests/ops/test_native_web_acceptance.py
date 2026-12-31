@@ -626,6 +626,7 @@ def test_qualification_starts_the_ui_and_pilots_with_their_deployed_inputs(monke
     from app.ops import native_web_runtime as runtime
 
     services = []
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/inherited/lib')
     monkeypatch.setattr(runtime, '_asset_readback', lambda _manifest: {})
     monkeypatch.setattr(runtime.subprocess, 'run', lambda *args, **kwargs: None)
 
@@ -648,8 +649,9 @@ def test_qualification_starts_the_ui_and_pilots_with_their_deployed_inputs(monke
     for name in ('COMPANION_API_TIMEOUT_SECONDS', 'COMPANION_CAPTURE_TIMEOUT_SECONDS'):
         assert name in compose and ui[name] == runtime.UI_TIMEOUTS[name]
     assert 'COMPANION_API_TIMEOUT_SECONDS: "' + ui['COMPANION_API_TIMEOUT_SECONDS'] + '"' in compose
-    # The browser's host libraries never reach either Product process.
-    assert all('LD_LIBRARY_PATH' not in environment for _command, environment in services)
+    # The browser's host libraries never reach either Product process. The test
+    # host may have its own library path, so only that value may be inherited.
+    assert all(environment.get('LD_LIBRARY_PATH') == '/inherited/lib' for _command, environment in services)
     # Each wrapper's own opt-in gate is the one the runtime opens.
     for pilot, wrapper in zip(runtime.PILOT_ORDER, web.WRAPPERS, strict=True):
         gate = f'os.environ.get("{runtime.PILOT_OPT_IN[pilot]}") != "1"'
