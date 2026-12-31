@@ -926,14 +926,16 @@ owns the policy and generated protected-merge identity limits.
 
 ## Builder System PG acceptance
 
-The PG acceptance has two selections in `app/ops/pg_acceptance.py` (#6813). `SELECTORS` is the
-product selection and gates every DEV and TEST deployment. `BUILDER_SYSTEM_SELECTORS` holds the
+The PG acceptance has three selections in `app/ops/pg_acceptance.py` (#6806, #6813). `SELECTORS` is the
+product selection: a job of the `App Image Build` run executes it, and the controller deploys no build
+without that pass. `CHANNEL_SELECTORS` is the small part that every DEV and TEST deployment repeats on
+the channel host. `BUILDER_SYSTEM_SELECTORS` holds the
 `tests/builderops/**` selectors. They test the builder control plane, which a product deployment never
-runs, so they do not gate a channel once every installation runs `postmerge-pg.v2`.
+runs, so they do not gate a channel once no installation runs `postmerge-pg.v1`.
 `.github/workflows/postmerge-builderops-pg.yml` is their only PG home:
 
 - It runs `python -m app.ops.pg_acceptance --ci --builder-system` for every push to `main`. The run
-  uses four shards and one database per shard. It has the same required results as the channel gate:
+  uses four shards and one database per shard. It has the same required results as the other selections:
   no skip, xfail, missing node or timeout is a pass, and each test keeps the 120-second watchdog.
 - On a pull request it runs only when `scripts/select_pr_tests.py :: BUILDEROPS_PG_TRIGGERS` matches
   the diff, or when the diff is unknown. It is not a required check. `Unit tests (not pg)` deselects
@@ -943,9 +945,10 @@ runs, so they do not gate a channel once every installation runs `postmerge-pg.v
 - The job has no deployment credentials and no access to a channel.
 
 A new `pg` test under `tests/builderops/` needs an entry in `BUILDER_SYSTEM_SELECTORS`, or it runs
-nowhere. That list is outside `SELECTION_HASH`. While an installed supervisor still runs
-`postmerge-pg.v1`, change neither list: the v1 bridge would refuse and turn DEV and TEST red. A change to `SELECTORS` is a new channel profile and
-needs a coordinated installation; see `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md`.
+nowhere. A new product `pg` test needs an entry in `SELECTORS`. Neither list is bound by an installation,
+with one exception: while a supervisor still runs `postmerge-pg.v1`, change neither, and while one runs
+`postmerge-pg.v2`, do not change `SELECTORS`. The image would refuse to serve it and turn DEV and TEST red.
+A change to `CHANNEL_SELECTORS` always needs a coordinated installation; see `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md`.
 
 ## Historical selector replay
 

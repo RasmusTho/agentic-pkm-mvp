@@ -161,10 +161,10 @@ The historical exports remain available for existing callers.
   its MVR-05A0 owner. Every adopted table is reachable by `alembic upgrade head`;
   the exact revision set allowed to reshape each surface is architecture-tested.
 - The adoption, row-survival, rekey, restart and single-vault-equivalence guards for both revisions
-  are `pg`-marked and remain enrolled in the shared native dev/test acceptance profile
+  are `pg`-marked and remain enrolled in the product PG selection
   (`app/ops/pg_acceptance.py::SELECTORS`) and `integration-nightly / pg-contracts`. The profile
   replaces the PR PG lane after actual coverage handoff under #5675. Main image builds are not
-  paths-filtered; isolated native verification runs against each admitted immutable candidate. Thus
+  paths-filtered; the selection runs in each immutable candidate image before its admission (#6806). Thus
   `tests/architecture/test_durable_table_ownership.py::test_durable_ownership_pg_targets_run_in_both_pg_lanes`
   pins profile/nightly enrollment, and
   `::test_the_pr_path_pg_lane_is_triggered_by_the_sources_it_guards` guards the unfiltered main

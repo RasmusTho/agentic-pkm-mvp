@@ -3555,10 +3555,52 @@ def test_builderops_pg_selection_runs_in_actions_lane(tmp_path: Path) -> None:
     notify = workflow["jobs"]["alert"]
     assert notify["if"] == "${{ !cancelled() && github.event_name == 'push' }}"
     assert notify["permissions"] == {"contents": "read", "issues": "write"}
-    assert "--builderops-pg" in notify["steps"][-1]["run"]
+    assert notify["steps"][-1]["run"] == "scripts/rolling_pg_alert.sh --builderops-pg"
+
+
+@pytest.mark.parametrize("kind", ["--builderops-pg", "--product-pg"])
+def test_rolling_pg_alert_opens_updates_and_closes_one_issue(tmp_path: Path, kind: str) -> None:
+    import os
+
+    import scripts.post_merge_heavy_tests_alert as alert
+    from scripts.validate_issue_readiness import classify_issue_body
+
+    title = alert.PRODUCT_PG_ALERT_TITLE if kind == "--product-pg" else alert.BUILDEROPS_PG_ALERT_TITLE
+    calls, body = tmp_path / "calls", tmp_path / "body.md"
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "$*" >> "{calls}"\n'
+        'case "$1 $2" in\n'
+        '  "api "*) echo "$HEAD_OF_MAIN" ;;\n'
+        '  "issue list") [ -z "$OPEN_ISSUE" ] || echo "$OPEN_ISSUE" ;;\n'
+        f'  "issue create") while [ "$1" != --body-file ]; do shift; done; cp "$2" "{body}" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+
+    def run(result: str, *, head: str = "abc123", existing: str = "") -> list[str]:
+        calls.unlink(missing_ok=True)
+        subprocess.run(
+            [str(REPO_ROOT / "scripts/rolling_pg_alert.sh"), kind], cwd=tmp_path, check=True, capture_output=True,
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_TOKEN": "none", "REPO": "o/r",
+                 "RESULT": result, "SHA": "abc123", "RUN_URL": "https://github.com/o/r/actions/runs/1",
+                 "HEAD_OF_MAIN": head, "OPEN_ISSUE": existing},
+        )
+        return [line for line in calls.read_text(encoding="utf-8").splitlines() if not line.startswith(("api", "issue list"))]
+
     # An overlapping older run must not change the alert that a newer SHA owns.
-    script = notify["steps"][-1]["run"]
-    assert script.index('"$head" != "$SHA"') < script.index("gh issue list")
+    assert run("failure", head="fff999") == [] and run("success", head="fff999", existing="7") == []
+    assert run("success") == []
+    created = run("failure")
+    assert len(created) == 1 and created[0].startswith(f"issue create --repo o/r --title {title} --body-file ")
+    assert created[0].endswith("--label " + ",".join(alert.ALERT_LABELS))
+    report = classify_issue_body(body.read_text(encoding="utf-8"), labels=list(alert.ALERT_LABELS))
+    assert report.readiness_classification == "ready_candidate", report
+    assert "abc123" in body.read_text(encoding="utf-8")
+    assert [line.split(" --")[0] for line in run("cancelled", existing="7")] == ["issue comment 7"]
+    assert [line.split(" --")[0] for line in run("success", existing="7")] == ["issue close 7"]
 
 
 def test_full_suite_lane_skips_deferred_heavy_shards(tmp_path: Path) -> None:
