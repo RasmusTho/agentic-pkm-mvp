@@ -7,7 +7,7 @@ Owner: Yggdrasil Platform and Operations System
 Temporal class: operational
 Review cadence: after every platform incident, and when an Issue linked below closes
 Source of truth: live reads of the named component
-Last reviewed: 2026-12-17
+Last reviewed: 2026-12-31
 
 ## System-level root cause (2026-12-10)
 
@@ -26,7 +26,7 @@ Not established: why the DEV kernel crashed. TARS reported no disk, memory or I/
 
 1. #6784, boot recovery: proven on DEV and TEST 2026-12-17. Since #6843 the boot start also covers PROD, from PROD's first committed deploy from such a source. It is not yet proven by a real PROD reboot.
 2. #6785 and #6786.
-3. #6736.
+3. #6736: storage alert, trim and capacity policy, and automatic image cleanup. See [Storage](#storage).
 4. #6787, only after #6784: automatic reboots are unsafe before the channels can start by themselves.
 
 ## Triage: a channel or the chain has stopped
@@ -61,7 +61,25 @@ A change of cores takes effect only after a full stop and start of the guest, no
 
 ## Storage
 
-All guests share one thin pool. If it fills, **every** guest pauses, PROD included. Keep no unreferenced images after a deploy and no snapshots after the change they protected is verified. Policy and alerting: #6736.
+All guests share one thin pool, `pve/data`. If it fills, **every** guest pauses, PROD included. That happened on 2026-12-08 (#6736).
+
+**Capacity policy**
+
+- The virtual disks add up to about 410 GiB on a pool of 365 GiB, and the volume group has no free space. This overcommit is accepted while the pool stays below 80 %. On 2026-12-31 it was at 62 %.
+- Do not create or enlarge a virtual disk while the sum exceeds the pool, unless capacity is added first. Changing disk sizes or adding capacity is the owner's decision.
+- Delete a snapshot when the change it protected is verified, and within 14 days at the latest. A snapshot keeps old blocks, so the pool grows with every write. On 2026-12-31 no guest had one.
+- Keep no unused application images. Automatic DEV and TEST deploys delete them themselves; see `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Image cleanup after a DEV or TEST deploy`. After a manual or PROD deploy, delete them by hand.
+
+**Trim**
+
+Freed blocks return to the pool only if the disk passes discard through and the guest trims. Every guest disk has `discard=on`, and each guest runs `fstrim.timer` weekly. A new guest needs both. Checked 2026-12-31: active timers on DEV (100), PROD (101), bob-1 (102), 103, TEST (104) and 105, with completed runs on 2026-12-28 on 100, 101, 102 and 104. VM 106 has no guest agent, so its timer could not be read from TARS; it uses about 11 % of its 40 GiB.
+
+**When the storage alert comes**
+
+1. On TARS, `lvs pve` shows which disk has grown, and `qm listsnapshot <id>` shows old snapshots.
+2. Delete unused images in the guest, then run `fstrim -a` there. The pool falls only after the trim.
+3. Deleting a snapshot is permanent and needs the owner's yes.
+4. If guests are already paused with `io-error`, free space first, then resume PROD before the others.
 
 ## Network access
 
@@ -97,9 +115,11 @@ After an outage, confirm that the status file says `OK` and that the newest dump
 | --- | --- |
 | PROD unhealthy | Yes, by the host probe on PROD |
 | PROD backup stale or failed, database or vault | Yes, by the backup watcher on the control Mac; a standing failure repeats daily |
-| Storage pool filling | No (#6736) |
+| Storage pool filling | Yes, by an hourly probe on the control Mac (`com.yggdrasil.tars-pool-probe`): warning at 80 %, critical at 90 %, for data or metadata. It also alerts when the pool could not be read three times in a row, and repeats daily |
 | Guest kernel crash or overdue reboot | No (#6787) |
 | DEV→TEST chain stopped | GitHub Issue #6238 only |
+
+The storage probe is `ops/host-setup/mac-mini/tars_pool_probe.py`. It only reads `lvs` over SSH, installs nothing on TARS and alerts through the same notification topic as the PROD probes. Install or update it with `TARS_SSH_HOST=<ssh alias> ops/host-setup/mac-mini/install_tars_pool_probe.sh`. To test the alert, run the installed `~/bin/tars_pool_probe.py` once with `TARS_POOL_WARN_PERCENT=1` and its own `TARS_POOL_PROBE_STATE_FILE`.
 
 ## After every incident
 

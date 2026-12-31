@@ -75,6 +75,7 @@ _UNKNOWN_DEPLOY_FENCE_PREDICATES = frozenset({
     'channel_lock_is_retired',
     'native_rpc_returns_fence_evidence',
 })
+_IMAGE_CLEANUP_TIMEOUT_SECONDS = 60
 _DEPLOY_FAILURE_STAGES = frozenset({
     'preflight', 'runtime_identity', 'model_access', 'migration_inventory',
     'migration_ack', 'runtime_prepare', 'pin_write', 'image_pull',
@@ -3405,12 +3406,45 @@ class LinuxEffects:
             raise PostgresDeployError()
 
     def _reclaim_image_cache(self, plan: DeployPlan) -> None:
-        """Defer optional removal until retained-attempt inventory is complete."""
-        if plan.automatic and plan.channel in {'dev', 'test'}:
-            _emit_native_diagnostic((
-                'PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
-                'MESSAGE=optional image cache recovery skipped: reason=retained_inventory_unproven\n'
-            ).encode('ascii'))
+        """Delete app images that no container uses after a successful DEV/TEST deploy.
+
+        Owner rule 2026-12-08: never keep old images. The registry still has them.
+        Best effort: nothing here may fail the deploy (#6736).
+        """
+        if not plan.automatic or plan.channel not in {'dev', 'test'} or self.lock_fd is None:
+            return
+        from app.ops.pg_acceptance import IMAGE_REPOSITORY
+
+        removed = refused = 0
+        reason = 'image_inventory_unavailable'
+        try:
+            listed = set(_command(
+                ['docker', 'image', 'ls', '--quiet', '--no-trunc', '--filter', 'reference=' + IMAGE_REPOSITORY],
+                timeout=_IMAGE_CLEANUP_TIMEOUT_SECONDS).split())
+            containers = _command(['docker', 'ps', '--all', '--quiet', '--no-trunc'],
+                                  timeout=_IMAGE_CLEANUP_TIMEOUT_SECONDS).split()
+            used = set(_command(['docker', 'container', 'inspect', '--format', '{{.Image}}', *containers],
+                                timeout=_IMAGE_CLEANUP_TIMEOUT_SECONDS).split()) if containers else set()
+            # The deploy just started this image. If it is not among the used
+            # ones, the two lists cannot be compared, so delete nothing.
+            if not listed & used:
+                reason = 'running_image_unproven'
+                raise PostgresDeployError()
+            for image_id in sorted(listed - used):
+                try:
+                    # No --force: Docker itself refuses an image that a container
+                    # started using, or that another repository also names.
+                    _command(['docker', 'image', 'rm', '--no-prune', image_id],
+                             timeout=_IMAGE_CLEANUP_TIMEOUT_SECONDS)
+                    removed += 1
+                except Exception:
+                    refused += 1
+            message = f'unused app images removed: removed={removed} refused={refused}'
+        except Exception:
+            message = f'unused app image cleanup skipped: reason={reason}'
+        _emit_native_diagnostic((
+            f'PRIORITY=6\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\nMESSAGE={message}\n'
+        ).encode('ascii'))
 
     def activate(self, plan: DeployPlan) -> None:
         plan.validate()
@@ -3436,7 +3470,6 @@ class LinuxEffects:
         if plan.authority_cutover is not None:
             env.update(zip(_CUTOVER_ENV, (plan.authority_cutover.binding_id, plan.authority_cutover.root)))
         env['BWS_DEPLOY_OPERATION_ID'] = receipt.operation_id
-        self._reclaim_image_cache(plan)
         if plan.principal_cutover:
             env['MVR03_PRINCIPAL_CUTOVER'] = '1'
         # Only declared consumer bindings are handed to Compose, as private
@@ -3503,6 +3536,7 @@ class LinuxEffects:
         finally:
             for path in paths:
                 path.unlink()
+        self._reclaim_image_cache(plan)
 
     def _pg_runner(self, operation_id: str, plan: DeployPlan) -> Any:
         from app.ops.acceptance_memory import AcceptanceMemoryError, load_policy

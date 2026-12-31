@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Installed to ~/Library/LaunchAgents/ by install_tars_pool_probe.sh. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.yggdrasil.tars-pool-probe</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>__PROBE__</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TARS_SSH_HOST</key>
+    <string>__SSH_HOST__</string>
+    <key>NTFY_TOPIC</key>
+    <string>yggdrasil-prod-alerts</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/yggdrasil-tars-pool-probe.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/yggdrasil-tars-pool-probe.err</string>
+</dict>
+</plist>
