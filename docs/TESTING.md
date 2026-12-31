@@ -877,11 +877,12 @@ Current implementation:
 
 Post-merge image admission is implemented by `.github/workflows/postmerge-dev-test.yml`; the existing
 private host controller performs native same-digest `dev` → `test` deployment and its health/version,
-fleet and UI smoke checks. Automatic native operations also execute `app.ops.pg_acceptance` before
-their committed receipt: native execution runs every product PG selector in two shards (`postmerge-pg.v2`) under the
-120-second thread watchdog. The Builder System PG selectors run in
-`.github/workflows/postmerge-builderops-pg.yml` instead (#6813). They stop gating a channel
-when its supervisor runs v2. Every selector must execute and every selected test must pass; required
+fleet and UI smoke checks. The product PG selectors run once per main build, in the `Product PG acceptance`
+job of `App Image Build`, inside the exact pushed image; no build is admitted without that pass (#6806).
+Automatic native operations repeat only the small channel selection of `app.ops.pg_acceptance` before
+their committed receipt. The Builder System PG selectors run in
+`.github/workflows/postmerge-builderops-pg.yml` (#6813). All use the 120-second thread watchdog. Hosts
+whose supervisor still runs an older profile keep the longer in-deploy run. Every selector must execute and every selected test must pass; required
 skips, missing tests, xfails, failures, timeout or unavailable isolation refuse acceptance. Future
 tests within the retained selectors are included automatically; the observed count is not a gate.
 Each operation/channel uses its own disposable pgvector server, and each shard its own database and

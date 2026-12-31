@@ -611,9 +611,8 @@ def test_existing_pg_acceptance_contract_is_unchanged(tmp_path, monkeypatch):
     runner, boundary, sha, operation = pg_runner(tmp_path, monkeypatch)
     proof = runner.verify()
     pg.require_pass(proof, sha, DIGEST, 'dev', operation)
-    assert proof['profile_version'] == 'postmerge-pg.v2'
+    assert proof['profile_version'] == 'channel-pg.v1'
     assert proof['selection_hash'] == pg.SELECTION_HASH
-    assert len(pg.SELECTORS) == 52 and pg.PROFILE_DEADLINE == 5400
     assert not boundary.containers
     # An apparently green web result is never a retained PG receipt.
     with pytest.raises(pg.PgAcceptanceError):

@@ -1,10 +1,14 @@
 """The PG acceptance selections, shared by Actions and native verification.
 
-`SELECTORS` is the product selection. It gates every DEV and TEST deployment and is bound
-by `SELECTION_HASH`. `BUILDER_SYSTEM_SELECTORS` tests the builder control plane, which a
-product deployment never runs, so it runs in Actions instead (#6813).
+`SELECTORS` is the product selection. Actions runs it for every main build, inside the exact
+pushed image, and the post-merge controller admits no candidate without that pass (#6806).
+`CHANNEL_SELECTORS` is a small fixed part of it. A DEV or TEST deployment runs only that part,
+to prove the image against PostgreSQL on the channel host. The supervisors are bound to
+`CHANNEL_PROFILE` alone, so a change of the product selection needs no host installation.
+`BUILDER_SYSTEM_SELECTORS` tests the builder control plane, which a product deployment never
+runs, so it has its own Actions run (#6813).
 
-Both run sharded: one collection fixes the node set, each owned child process runs an
+A run is sharded: one collection fixes the node set, each owned child process runs an
 explicit part of it against its own scratch database, and the result passes only when the
 children together passed exactly the collected nodes, each once.
 """
@@ -27,9 +31,10 @@ from typing import Any, Sequence
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
-PROFILE_VERSION = 'postmerge-pg.v2'
 TEST_TIMEOUT = 120
-PROFILE_DEADLINE = 5400
+PRODUCT_DEADLINE = 5400
+# The whole channel check, with container start and cleanup, stays under ten minutes.
+CHANNEL_DEADLINE = 480
 # Fixed per selection. TEST has two cores; a GitHub-hosted runner has four.
 SHARDS = 2
 BUILDER_SYSTEM_SHARDS = 4
@@ -88,6 +93,13 @@ SELECTORS = (
     'tests/migrations/test_heimdal_raw_representation_migration.py',
     'tests/migrations/test_heimdal_raw_liveness_migration.py',
     'tests/api/test_devui_owner_facts.py',
+)
+# Every migration on an empty database, the refusal of a missing schema, and store, vector and
+# outbox reads and writes. A change here is a new `CHANNEL_PROFILE` and needs an installation.
+CHANNEL_SELECTORS = (
+    'tests/services/test_outbox_bootstrap_assert_only.py',
+    'tests/stores/test_store_contract_pg.py',
+    'tests/indexer/test_outbox_roundtrip_pg.py',
 )
 # The builder control plane is not part of a product deployment. This selection runs in
 # `.github/workflows/postmerge-builderops-pg.yml` and never gates a channel.
@@ -168,28 +180,54 @@ NIGHTLY_SELECTORS = (
     'tests/services/test_vault_sync_binding_scope.py',
     'tests/integration/test_single_vault_compatibility.py',
 )
-MINIMUM_SELECTED = len(SELECTORS)
-# Advisory per-node durations (#6808); outside the receipt, envelope and SELECTION_HASH.
+# Advisory per-node durations (#6808); outside the receipt, envelope and selection hash.
 DURATION_PREFIX = 'YGGDRASIL_PG_DURATION='
 # Advisory failing-test lines (#6829); outside the same three.
 FAILURE_PREFIX = 'YGGDRASIL_PG_FAILURE='
 
 
 def _selection_hash(
-    deadline: int, *, selectors: tuple[str, ...] = SELECTORS,
-    test_timeout: int = TEST_TIMEOUT, minimum_selected: int = MINIMUM_SELECTED,
-    postgres_image: str = POSTGRES_IMAGE, profile_version: str = PROFILE_VERSION,
-    shards: int | None = SHARDS,
+    deadline: int, *, selectors: tuple[str, ...], profile_version: str, shards: int | None,
+    minimum_selected: int | None = None, test_timeout: int = TEST_TIMEOUT, postgres_image: str = POSTGRES_IMAGE,
 ) -> str:
     # `shards=None` is the encoding of the single-process v1 profiles.
     return hashlib.sha256(json.dumps(
-        [profile_version, selectors, 'pg', test_timeout, 'thread', minimum_selected, postgres_image, deadline,
+        [profile_version, selectors, 'pg', test_timeout, 'thread',
+         len(selectors) if minimum_selected is None else minimum_selected, postgres_image, deadline,
          *([] if shards is None else [shards])],
         separators=(',', ':'),
     ).encode()).hexdigest()
 
 
-SELECTION_HASH = _selection_hash(PROFILE_DEADLINE)
+@dataclass(frozen=True)
+class Profile:
+    """One selection that this image can run for a supervisor or for Actions."""
+    version: str
+    selectors: tuple[str, ...]
+    shards: int
+    deadline: int
+
+    @property
+    def minimum_selected(self) -> int:
+        return len(self.selectors)
+
+    @property
+    def selection_hash(self) -> str:
+        return _selection_hash(self.deadline, selectors=self.selectors, profile_version=self.version,
+                               shards=self.shards)
+
+    @property
+    def binding(self) -> dict[str, str]:
+        return {'version': self.version, 'selection_hash': self.selection_hash}
+
+
+# Run by Actions, and by a v2 supervisor that is still installed on DEV or TEST.
+PRODUCT_PROFILE = Profile('postmerge-pg.v2', SELECTORS, SHARDS, PRODUCT_DEADLINE)
+# The contract between the installed supervisors, the controller and the candidate image.
+CHANNEL_PROFILE = Profile('channel-pg.v1', CHANNEL_SELECTORS, 1, CHANNEL_DEADLINE)
+PROFILE_VERSION = CHANNEL_PROFILE.version
+SELECTION_HASH = CHANNEL_PROFILE.selection_hash
+MINIMUM_SELECTED = CHANNEL_PROFILE.minimum_selected
 
 
 @dataclass(frozen=True)
@@ -210,12 +248,14 @@ C2_PROFILE = RetainedProfile(  # 3600 s
     'postmerge-pg.v1', 'ee37e3f865bfcdcb3de2345030bc5df7ab396a72de55d94f280e961887e4c381', 65)
 V1_PROFILE = RetainedProfile(  # 5400 s, the last single-process profile
     'postmerge-pg.v1', '9c68f479110b818be957f5a6808fe70549b6d6eab9fc20569eb79b7d70362718', 65)
-RETAINED_PROFILES = (C2_PROFILE, V1_PROFILE)
-CURRENT_BINDING = {'version': PROFILE_VERSION, 'selection_hash': SELECTION_HASH}
+V2_PROFILE = RetainedProfile(  # 5400 s, the last one with the product selection in a deployment
+    'postmerge-pg.v2', '0e819467277a2dd4529a1066dbd5864fb2d0e6ba2ad1ba72d7252a8b4910df29', 52)
+RETAINED_PROFILES = (C2_PROFILE, V1_PROFILE, V2_PROFILE)
+CURRENT_BINDING = CHANNEL_PROFILE.binding
 
 # An installed v1 supervisor starts this image until its own source is replaced. It then
 # asks for the v1 selection by hash, so the image must still be able to run exactly that.
-# Remove this together with `_serve_v1_supervisor` once every installation runs v2.
+# Remove this together with `_serve_v1_supervisor` once no installation runs v1.
 V1_SELECTORS = (*SELECTORS[:-1], BUILDER_SYSTEM_SELECTORS[0], SELECTORS[-1], *BUILDER_SYSTEM_SELECTORS[1:])
 
 
@@ -240,17 +280,20 @@ class PgAcceptanceDeadlineExceeded(PgAcceptanceError):
     """Fixed, argumentless cause; transport values never cross the boundary."""
 
 
-def identity(sha: str, digest: str, channel: str, operation_id: str) -> dict[str, str]:
+def identity(sha: str, digest: str, channel: str, operation_id: str,
+             profile: Profile = CHANNEL_PROFILE) -> dict[str, str]:
+    # Only the product selection runs outside a channel, so no channel receipt can name `actions`.
+    channels = {'dev', 'test', 'actions'} if profile == PRODUCT_PROFILE else {'dev', 'test'}
     if (re.fullmatch(r'[0-9a-f]{40}', sha) is None
         or re.fullmatch(r'sha256:[0-9a-f]{64}', digest) is None
-        or channel not in {'dev', 'test'} or str(UUID(operation_id)) != operation_id):
+        or channel not in channels or str(UUID(operation_id)) != operation_id):
         raise PgAcceptanceError()
-    return {'profile_version': PROFILE_VERSION, 'selection_hash': SELECTION_HASH,
+    return {'profile_version': profile.version, 'selection_hash': profile.selection_hash,
             'source_sha': sha, 'image_digest': digest, 'channel': channel, 'operation_id': operation_id}
 
 
 def _require_pass_for_identity(
-    result: Any, expected: dict[str, str], *, minimum_selected: int = MINIMUM_SELECTED,
+    result: Any, expected: dict[str, str], *, minimum_selected: int,
 ) -> None:
     if (not isinstance(result, dict) or set(result) != set(expected) | {
         'result', 'selected', 'passed', 'resource_tree', 'app_image_id', 'report_hash'
@@ -264,9 +307,11 @@ def _require_pass_for_identity(
         raise PgAcceptanceError()
 
 
-def require_pass(result: Any, sha: str, digest: str, channel: str, operation_id: str) -> None:
+def require_pass(result: Any, sha: str, digest: str, channel: str, operation_id: str,
+                 profile: Profile = CHANNEL_PROFILE) -> None:
     """Validate a newly produced/current acceptance envelope."""
-    _require_pass_for_identity(result, identity(sha, digest, channel, operation_id))
+    _require_pass_for_identity(result, identity(sha, digest, channel, operation_id, profile),
+                               minimum_selected=profile.minimum_selected)
 
 
 def require_historical_pass(
@@ -523,9 +568,10 @@ def aggregate_shards(collected: Sequence[str], plan: Sequence[Sequence[str]], re
     return {'selected': len(collected), 'passed': len(passed), 'report_hash': _report_hash(passed)}
 
 
-def run_sharded(selectors: tuple[str, ...], shards: int, *, durations_fd: int | None = None) -> dict[str, Any]:
+def run_sharded(selectors: tuple[str, ...], shards: int, *, durations_fd: int | None = None,
+                deadline_seconds: int = PRODUCT_DEADLINE) -> dict[str, Any]:
     from app.ops.acceptance_durations import emit_sample
-    deadline = time.monotonic() + PROFILE_DEADLINE
+    deadline = time.monotonic() + deadline_seconds
     url = os.environ.get('DATABASE_URL', '')
     directory = Path(tempfile.mkdtemp(prefix='pg-acceptance-'))
     if durations_fd is not None:
@@ -562,7 +608,7 @@ def _require_reaping_parent() -> None:
 
 def _serve_v1_supervisor(durations_fd: int) -> dict[str, Any]:
     """Run exactly the retained v1 selection, in one process, as a v1 image did."""
-    if _selection_hash(PROFILE_DEADLINE, selectors=V1_SELECTORS, minimum_selected=V1_PROFILE.minimum_selected,
+    if _selection_hash(PRODUCT_DEADLINE, selectors=V1_SELECTORS, minimum_selected=V1_PROFILE.minimum_selected,
                        profile_version=V1_PROFILE.version, shards=None) != V1_PROFILE.selection_hash:
         raise PgAcceptanceError()
     return run_pytest(selectors=V1_SELECTORS, durations_fd=durations_fd)
@@ -571,8 +617,11 @@ def _serve_v1_supervisor(durations_fd: int) -> dict[str, Any]:
 def _run_manifest(path: Path) -> dict[str, Any]:
     manifest = json.loads(path.read_text())
     arguments = (manifest['source_sha'], manifest['image_digest'], manifest['channel'], manifest['operation_id'])
-    binding = V1_PROFILE.binding if receipt_binding(manifest) == V1_PROFILE.binding else CURRENT_BINDING
-    expected = {**identity(*arguments), 'profile_version': binding['version'],
+    binding = receipt_binding(manifest)
+    served = next((known for known in (CHANNEL_PROFILE, PRODUCT_PROFILE) if binding == known.binding), None)
+    if binding is None or (served is None and binding != V1_PROFILE.binding):
+        raise PgAcceptanceError()
+    expected = {**identity(*arguments, served or CHANNEL_PROFILE), 'profile_version': binding['version'],
                 'selection_hash': binding['selection_hash']}
     verify_resources(manifest, binding=binding)
     Path('/scratch/vault').mkdir(parents=True, exist_ok=True)
@@ -582,9 +631,10 @@ def _run_manifest(path: Path) -> dict[str, Any]:
     # the streamed duration lines, so they survive an attach deadline.
     durations_fd = os.dup(1)
     try:
-        if binding == CURRENT_BINDING:
+        if served is not None:
             _require_reaping_parent()
-            outcome = run_sharded(SELECTORS, SHARDS, durations_fd=durations_fd)
+            outcome = run_sharded(served.selectors, served.shards, durations_fd=durations_fd,
+                                  deadline_seconds=served.deadline)
         else:
             outcome = _serve_v1_supervisor(durations_fd)
     finally:
@@ -592,7 +642,10 @@ def _run_manifest(path: Path) -> dict[str, Any]:
     summary = {**expected, **outcome, 'result': 'passed',
                'resource_tree': manifest['resource_tree'], 'app_image_id': manifest['app_image_id']}
     verify_resources(manifest, binding=binding)
-    require_historical_pass(summary, *arguments, binding)
+    if served is not None:
+        require_pass(summary, *arguments, served)
+    else:
+        require_historical_pass(summary, *arguments, binding)
     return summary
 
 

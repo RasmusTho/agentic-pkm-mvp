@@ -436,7 +436,7 @@ def record_signal(kind: str, payload: str, *, repo: str, event: str, ref: str,
         if (not isinstance(evidence, dict) or type(evidence.get("run_id")) is not int
                 or evidence["run_id"] < 1 or signal["result"] not in {"passed", "failed"}):
             raise LivenessRefused("signal_candidate_refused")
-        candidate = load_candidate(evidence["run_id"])
+        candidate = load_candidate(evidence["run_id"], run_attempt=evidence.get("run_attempt"))
         if (asdict(candidate) != evidence or candidate.sha != sha
                 or signal["operation_id"] != candidate.operation_id("dev")):
             raise LivenessRefused("signal_candidate_refused")

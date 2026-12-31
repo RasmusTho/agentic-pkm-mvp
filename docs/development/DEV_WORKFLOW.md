@@ -1670,16 +1670,17 @@ governs when a PR may merge, and the absence of a protection rule on any other s
 it.
 
 The shared `app/ops/pg_acceptance.py` profile retains the product part of the former PR PG acceptance
-surface and runs inside native post-merge dev/test verification after the coverage handoff under
-#5675. Its Builder System part runs in `.github/workflows/postmerge-builderops-pg.yml` (#6813). Each
-stage uses the same immutable candidate image with its own disposable pgvector server, one database
+surface (#5675). It runs once per main build in Actions, inside the exact pushed image, and gates
+admission to dev; native dev/test verification repeats a small part of it on the channel host (#6806).
+Its Builder System part runs in `.github/workflows/postmerge-builderops-pg.yml` (#6813). Each
+run uses its own disposable pgvector server, one database
 and scratch vault per shard, and requires every selected PG result to pass. Non-PG PR CI remains the merge check; its
-success cannot replace the native PG receipt. The independently bounded PG and integration lanes
+success cannot replace either PG proof. The independently bounded PG and integration lanes
 remain on `integration-nightly.yaml` (nightly schedule plus `workflow_dispatch`). See
 [`TESTING.md`](../TESTING.md) and the [deployment owner](../deployment/DEPLOYMENT_AND_ENVIRONMENTS.md).
 
-Automatic terminal history from the two `postmerge-pg.v1` profiles (3600 and 5400 seconds) is a
-read-only compatibility case: only an exact original request/receipt pair may be qualified,
+Automatic terminal history from the two `postmerge-pg.v1` profiles (3600 and 5400 seconds) and from
+`postmerge-pg.v2` is a read-only compatibility case: only an exact original request/receipt pair may be qualified,
 preserving its original payload, fingerprint, and bytes. Fresh admission, workers, receipts, and
 current success/reuse remain strictly bound to the current profile; failed, aborted, incomplete,
 foreign, or tampered history is not acceptance evidence.
