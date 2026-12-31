@@ -619,7 +619,7 @@ def _run_manifest(path: Path) -> dict[str, Any]:
     arguments = (manifest['source_sha'], manifest['image_digest'], manifest['channel'], manifest['operation_id'])
     binding = receipt_binding(manifest)
     served = next((known for known in (CHANNEL_PROFILE, PRODUCT_PROFILE) if binding == known.binding), None)
-    if served is None and binding != V1_PROFILE.binding:
+    if binding is None or (served is None and binding != V1_PROFILE.binding):
         raise PgAcceptanceError()
     expected = {**identity(*arguments, served or CHANNEL_PROFILE), 'profile_version': binding['version'],
                 'selection_hash': binding['selection_hash']}

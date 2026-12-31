@@ -243,7 +243,7 @@ def test_acceptance_containers_carry_the_fixed_cpu_weight(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize('fault', [None, 'timeout', 'incomplete', 'dependency', 'provision', 'profile', 'resource',
                                    'image', 'readiness_exhausted', 'refused'])
-def test_native_automatic_operation_requires_profile_before_commit(tmp_path, monkeypatch, fault):
+def test_channel_check_failure_fails_the_deploy(tmp_path, monkeypatch, fault):
     runner, boundary, sha, operation_id = _runner(tmp_path, monkeypatch)
     boundary.fault = fault  # `readiness_exhausted`: no database answers. `refused`: a probe failed.
     monkeypatch.setattr(runner_module.time, 'sleep', lambda _seconds: None)
@@ -483,11 +483,11 @@ def test_image_serves_every_installed_supervisor(tmp_path, monkeypatch):
                         runs.append(('sharded', (*args, deadline_seconds))) or outcome)
     monkeypatch.setattr(profile, 'Path', lambda value: tmp_path / 'vault' if value == '/scratch/vault' else Path(value))
 
-    def serve(binding):
+    def serve(binding, channel='dev'):
         runs.clear()
         path = tmp_path / 'manifest.json'
         path.write_text(json.dumps({
-            **profile.identity(sha, DIGEST, 'dev', operation_id), 'profile_version': binding['version'],
+            **profile.identity(sha, DIGEST, 'dev', operation_id), 'channel': channel, 'profile_version': binding['version'],
             'selection_hash': binding['selection_hash'], 'resource_tree': 'd' * 40, 'app_image_id': IMAGE_ID,
             'files': {'app/__init__.py': hashlib.sha256((ROOT / 'app/__init__.py').read_bytes()).hexdigest()}}))
         return profile._run_manifest(path)
@@ -518,9 +518,16 @@ def test_image_serves_every_installed_supervisor(tmp_path, monkeypatch):
         with pytest.raises(profile.PgAcceptanceError):
             serve(profile.CURRENT_BINDING)
         assert not runs and serve(V1_BINDING)['result'] == 'passed'
-    # Only the product selection has an Actions identity.
+    # Only the product selection has an Actions identity, and its proof is never a channel's receipt.
+    built = serve(V2_BINDING, 'actions')
+    assert runs == [('sharded', (profile.SELECTORS, 2, 5400))]
+    profile.require_pass(built, sha, DIGEST, 'actions', operation_id, profile.PRODUCT_PROFILE)
     with pytest.raises(profile.PgAcceptanceError):
-        profile.identity(sha, DIGEST, 'actions', operation_id)
+        profile.require_historical_pass(built, sha, DIGEST, 'dev', operation_id, V2_BINDING)
+    for binding in (profile.CURRENT_BINDING, V1_BINDING):
+        with pytest.raises(profile.PgAcceptanceError):
+            serve(binding, 'actions')
+        assert not runs
     for foreign in (C2_BINDING, {**V1_BINDING, 'selection_hash': '0' * 64}):
         with pytest.raises(profile.PgAcceptanceError):
             serve(foreign)

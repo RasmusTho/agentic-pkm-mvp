@@ -397,9 +397,13 @@ def poll(directory: Path, *, build: Callable[[], int] = latest_build,
                 # A finished TEST stage has nothing left to admit, so replacing the
                 # tooling must not turn its v1 receipt into a red channel. A DEV pass
                 # still admits TEST and therefore needs the current profile.
-                (_require_recorded_pass if checkpoint['channel'] == 'test' else require_pass)(
-                    checkpoint['outcome'].get('pg_acceptance'), candidate.sha, candidate.digest,
-                    checkpoint['channel'], candidate.operation_id(checkpoint['channel']))
+                stage = checkpoint['channel']
+                recorded = (checkpoint['outcome'].get('pg_acceptance'), candidate.sha, candidate.digest,
+                            stage, candidate.operation_id(stage))
+                if stage == 'test':
+                    _require_recorded_pass(*recorded)
+                else:
+                    require_pass(*recorded)
             except Exception:
                 # A completed smoke/foreign-profile cache cannot advance dev.
                 # Retire that candidate's cached acceptance, then admit later
