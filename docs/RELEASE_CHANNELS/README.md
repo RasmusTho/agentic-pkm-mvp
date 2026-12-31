@@ -390,6 +390,9 @@ Although their trees match, the next candidate must include the merge itself. Re
 Promotion #7093 recorded TEST source `e0f1b24d3` as protected merge `08e18f896`. Reconciliation
 #7116 joins that merge to `main` in the same way, without changing the application tree.
 
+Promotion #7124 recorded TEST source `2318505df` as protected merge `0cd1a9be3`. Reconciliation
+#7129 joins that merge to `main` in the same way, without changing the application tree.
+
 **Reproducibility invariant.** A checkout must remain reconstructible from committed Git state,
 with a clean working tree. `prod_ref_fitness.py` retains that read-only guard, now defaulting to
 `stable`. This checkout fitness result does not qualify generated M or replace pinned C/D evidence:
