@@ -312,6 +312,8 @@ def _run_cold_volume_startup_binding() -> None:
         return
     try:
         from app.ops.heimdal_cold_volume import (
+            ArchiveVolumeRefusedError,
+            is_archive_volume_declared,
             load_channel_archive_metadata,
             is_verified_archive_volume_ready,
             require_archive_volume_ready,
@@ -319,10 +321,16 @@ def _run_cold_volume_startup_binding() -> None:
 
         config_root = Path(os.getenv("PKM_CONFIG_ROOT", Path.cwd()))
         channel = os.getenv("PKM_ENVIRONMENT", "prod").lower()
-        metadata = load_channel_archive_metadata(
-            config_root=config_root,
-            channel=channel,
-        )
+        try:
+            metadata = load_channel_archive_metadata(
+                config_root=config_root,
+                channel=channel,
+            )
+        except ArchiveVolumeRefusedError:
+            if is_archive_volume_declared(config_root=config_root, channel=channel):
+                raise
+            logger.info("Heimdal cold volume not configured; cold storage is off")
+            return
         volume_proof = require_archive_volume_ready(
             metadata,
             expected_channel=channel,
