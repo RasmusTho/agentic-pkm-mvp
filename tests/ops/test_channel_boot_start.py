@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import json
 import os
-from types import SimpleNamespace
+from pathlib import Path
+import socket
+import socketserver
+import tempfile
 import threading
+import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -469,3 +475,85 @@ def test_client_waits_for_the_supervisor_and_fails_on_refusal():
     channel_boot.boot('dev', rpc, sleep=lambda _seconds: None)
     with pytest.raises(PostgresDeployError):
         channel_boot.boot('dev', lambda *_a: {'channel_boot': {'status': 'refused', 'reason': 'x'}})
+
+
+@pytest.mark.parametrize(('answer', 'code'), [
+    ('started', 0), ('refused', channel_boot.REFUSED_EXIT_CODE), ('not_admitted', 78),
+])
+def test_client_exit_code_separates_an_answer_from_a_refused_admission(monkeypatch, answer, code):
+    from app.ops import bws_installation_admission as admission
+
+    monkeypatch.setattr(admission, 'shared_caller_reservation', lambda _channel: nullcontext())
+
+    def rpc(_channel, _request):
+        if answer == 'not_admitted':
+            raise admission.InstallationAdmissionRefused('synthetic')
+        return {'channel_boot': {'status': answer, **({} if answer == 'started' else {'reason': 'x'})}}
+
+    monkeypatch.setattr(linux, 'rpc', rpc)
+    assert linux.main(['channel-boot', 'dev']) == code
+
+
+@pytest.mark.parametrize(('boot', 'answer', 'alerts'), [
+    (None, 'requested', ['start_not_admitted']),
+    # An earlier start that succeeded says nothing about this one.
+    (('finished', None), 'requested', ['start_not_admitted']),
+    (('finished', 'deployment_pending'), 'already_owned', []),
+    (('running', None), 'already_owned', []),
+])
+def test_unanswered_boot_alert_is_pushed_without_a_reservation(monkeypatch, boot, answer, alerts):
+    """The real socket server answers while every reservation is refused."""
+    from app.ops import bws_installation_admission as admission
+
+    def refused(_channel):
+        raise admission.InstallationAdmissionRefused('synthetic')
+
+    pushed = []
+    monkeypatch.setattr(admission, 'shared_caller_reservation', refused)
+    monkeypatch.setattr(linux.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(linux.sys, 'platform', 'linux')
+    monkeypatch.setattr(linux, '_root_directory', lambda _path: None)
+    monkeypatch.setattr(channel_boot.ChannelBootEffects, 'alert', lambda _self, reason: pushed.append(reason))
+    supervisor = linux.DeploymentSupervisor(SimpleNamespace(channel='dev'))
+    if boot is not None:
+        finished = threading.Event()
+        if boot[0] == 'finished':
+            finished.set()
+        supervisor.boot = SimpleNamespace(finished=finished, reason=boot[1])
+    monkeypatch.setattr(linux, 'DeploymentSupervisor', lambda _config: supervisor)
+    servers = []
+    activate = socketserver.UnixStreamServer.server_activate
+    monkeypatch.setattr(socketserver.UnixStreamServer, 'server_activate',
+                        lambda self: (servers.append(self), activate(self)))
+
+    def ask(path, action):
+        deadline = time.monotonic() + 10
+        while True:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(10)
+                try:
+                    connection.connect(str(path))
+                except OSError:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                    continue
+                connection.sendall((json.dumps({'action': action}) + '\n').encode())
+                with connection.makefile('rb') as stream:
+                    return json.loads(stream.readline())
+
+    # A Unix socket path must stay short, so it cannot live under tmp_path.
+    with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+        path = Path(directory) / 'dev.sock'
+        thread = threading.Thread(target=linux.serve, daemon=True, args=(
+            SimpleNamespace(channel='dev', socket_path=path),))
+        thread.start()
+        try:
+            assert ask(path, 'channel-boot-alert') == {'channel_boot_alert': answer}
+            assert ask(path, 'channel-boot') == {'refused': True}
+        finally:
+            # `serve` narrows the process umask until it ends.
+            for server in servers:
+                server.shutdown()
+            thread.join(10)
+        assert not thread.is_alive()
+    assert pushed == alerts

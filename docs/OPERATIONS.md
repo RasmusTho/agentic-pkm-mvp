@@ -146,10 +146,10 @@ files after installation, and the exact rendered configuration that those planne
 before the stop. The API container's resolved environment and the installed containers must not
 change. Pre-stop checks and compensation require the original snapshot.
 
-The full-source installer can also retire two exact sets of application Python files: the 17
-removed by #6862 and the three removed by #7122. A host may have either set or both. All files must
-match the pinned original paths, hashes, owner and `0644` mode and be absent from the candidate. A
-partial set or any other removal refuses the upgrade. The installer saves
+The full-source installer can also retire three exact sets of application Python files: the 17
+removed by #6862, the three removed by #7122 and the four removed by #7150. A host may have one or
+more complete sets. All files must match the pinned original paths, hashes, owner and `0644` mode and
+be absent from the candidate. A partial set or any other removal refuses the upgrade. The installer saves
 each original in the verified backup bundle before stopping the service. It removes the files only
 after verified stop. Compensation restores the originals only at vacant names. Preserve the
 backup and reconcile unresolved ownership if a name or the backup has changed.
@@ -1043,8 +1043,9 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   Pinned Compose deployments that still invoke `python -m app.workers.outbox_worker`
   replace that process with the same CLI entrypoint. Retire this compatibility path
   once all channel deployment roots and rollback configurations use the CLI directly.
-- DEV and TEST start every candidate under the Compose files of their installed deploy root,
-  not the candidate's own (#6992). `config/deploy/pinned_compose_entrypoints.json` lists the
+- An installation from before #7153 starts every DEV or TEST candidate under the Compose files of
+  its installed deploy root, not the candidate's own (#6992). Later installations use the deployed
+  version's own files. Until every host has one, `config/deploy/pinned_compose_entrypoints.json` lists the
   entrypoints those roots run, and `tests/architecture/test_pinned_compose_entrypoints.py`
   refuses a PR whose tree no longer provides one (`pinned_entrypoint_missing`,
   `pinned_entrypoint_exits`, `pinned_entrypoint_not_runnable`,

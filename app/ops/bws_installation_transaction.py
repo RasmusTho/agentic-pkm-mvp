@@ -684,7 +684,7 @@ def _launcher_behavior(raw: bytes) -> str:
 def _require_launcher_imports(raw: bytes) -> None:
     """Keep the fixed launcher on its standard-library-only import boundary."""
     allowed = {"errno", "fcntl", "hashlib", "importlib", "importlib.machinery", "io", "json",
-               "os", "pathlib", "re", "stat", "subprocess", "sys", "uuid"}
+               "os", "pathlib", "re", "socket", "stat", "subprocess", "sys", "time", "uuid"}
     try:
         tree = _launcher_tree(raw)
         for node in ast.walk(tree):
@@ -1470,7 +1470,7 @@ def _old_disk_state(config: Any, request: dict[str, str]) -> dict[str, object]:
 
 def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]:
     """Read the exact tracked app/scripts Python tree without importing candidate code."""
-    from app.ops.bws_control_installation import _RETIRED_6862, _RETIRED_7122
+    from app.ops.bws_control_installation import _RETIRED_6862, _RETIRED_7122, _RETIRED_7150
 
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         _refuse()
@@ -1506,7 +1506,8 @@ def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]
             if kind == "tree":
                 # A directory at a retirement path is a conflict even when it
                 # contains no Python blobs and would disappear from the inventory.
-                if mode != "040000" or path in _RETIRED_6862 or path in _RETIRED_7122:
+                if mode != "040000" or any(
+                        path in group for group in (_RETIRED_6862, _RETIRED_7122, _RETIRED_7150)):
                     _refuse()
                 continue
             if mode not in {"100644", "100755"}:
@@ -2682,12 +2683,15 @@ def _restart_restored_old(
 
 
 # SHA-256 of the fixed launcher and caller admission module shipped together
-# by #7032 (f0d060247) and #7059 (2f878c95b), before PROD could own a start.
+# by #7032 (f0d060247) and #7059 (2f878c95b), before PROD could own a start,
+# and by #7087 (ce1ae8218), before #7141 changed the launcher.
 _PROD_FENCED_PREDECESSORS = frozenset({
     ("89c3eb2ac70b0cf96e2826d0472c7bcb2a630ea911aac435f544b37e98c01dca",
      "7e9be4b6772d76cedd3d7dfb66c755639a6875437350a889f6b4fc62c54813f4"),
     ("7753dde4aedd9222cb87215f096e2f1b608ea3e034e59bd6362121159fc53691",
      "3589c7dd2333e5a3d367b4b733c8a2a60e90d1936716f669258274effe5524d0"),
+    ("a2818c8fdf29f3d57f28d45c925dbafad97c69dc97bc13c6517cd94cc1541c65",
+     "4b54bdf9bba745f812365271f7386b7082dbb8d47ad0735f78fdc55d23e775fd"),
 })
 
 

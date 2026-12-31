@@ -1505,6 +1505,37 @@ adoption. It does not cover standalone rerun containers, separate Karakeep or
 scalar-rollback-only services, application-owned files, or accumulated images.
 The PROD configuration and Docker daemon defaults are unchanged.
 
+### Compose files follow the deployed version
+
+A supervised DEV or TEST deployment starts each version with that version's own Compose files
+(#7153, owner decision 2026-12-31). The channel pin and the installed Compose files name the same
+commit. Before this, a new image started with the Compose files of an older source installation.
+
+| What | Changes when |
+| --- | --- |
+| The files in `CHANNEL_COMPOSE_FILES` in `scripts/deploy_channel.sh`: the base file, the overlays, and the repository files that they read by relative path | On every DEV or TEST deployment, from the Git objects of the deployed commit |
+| Host tooling: `scripts/deploy_channel.sh`, the other scripts and the supervisor's own source | Only with an approved source installation |
+| Host settings and state: the channel pin's own settings, `runtime.env`, secrets, vaults and volumes | Never through a deployment's Compose files |
+
+The script installs the files in stage `pin_write`, before it writes the pin and while every service
+still runs. Then it checks them: `docker compose config --quiet` must accept them, and they must not
+blank a value that `runtime.env` supplies. If a check fails, the deployment ends with class
+`compose_files_refused`. If the script ends for any reason before the new pin is written, it puts back
+the files of the version that the pin still names. No service has stopped at that point.
+
+A later failure that restores the previous pin also restores that version's Compose files before it
+starts the services again. A failure that keeps the new pin, for example after a migration, keeps the
+new files. If the previous pin itself cannot be restored, the script puts the new version's files back.
+
+A file that the deployed commit does not have is removed from the root. If a version needs a
+repository file that is not in the list, install the updated `scripts/deploy_channel.sh` first;
+`tests/architecture/test_channel_compose_files.py` fails until the list names the file.
+
+PROD keeps its installed Compose files, and so does every deployment that the supervisor did not
+start. The behavior begins on a host with the first source installation that contains it. Until then,
+and as long as any DEV or TEST installation lacks it, the check in
+`docs/development/TEST_STRATEGY_HOT_PATH.md :: Pinned Compose entrypoints` stays necessary.
+
 ### Explicit native principal cutover (DEV/TEST)
 
 The native BWS host entrypoint accepts `--principal-cutover` for an explicitly initiated
@@ -1604,7 +1635,7 @@ exact clean candidate checkout and an already cached, revision-matched image.
 The installed generation must already protect startup and stop-hook cleanup
 across all three channels (#7032). The installer checks the deployed startup and
 cleanup handlers. It recognizes the paired launcher and admission module from
-#7032 or #7059, or the approved candidate's launcher behavior and admission
+#7032, #7059 or #7087, or the approved candidate's launcher behavior and admission
 module bytes. An unmatched bootstrap requires independent qualification.
 The caller checks the
 [production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
@@ -2127,14 +2158,17 @@ selected checkout and source/control roots, plus required in-root anchors, retai
 `0700`/`0755` checks. Sticky/shared or writable ancestors, symlinks, foreign owners, and a `0750`
 selected root still refuse; no-follow identity and file-mode checks are unchanged.
 
-The full-source transaction permits two specific retirements. The files present only in the old
-application Python inventory must be exactly one of these complete sets, or both:
+The full-source transaction permits three specific retirements. The files present only in the old
+application Python inventory must be exactly one or more of these complete sets:
 
 - all 17 Python files removed by #6862 (#7033), pinned from Git parent
   `7efe12f4ea4dc79b10e1183cc243b58271141293`
 - the three files `app/builderops/delivery_plan_compiler.py`, `delivery_reducer.py` and
   `delivery_runner.py` removed by #7122 (#7149), pinned from Git parent
   `2318505dfc1d7c5e365e357715af60bcf91a1616`
+- the four files `app/api/_shim_helpers.py`, `app/index/main.py`, `app/search/cosine.py` and
+  `app/tracing.py` removed by #7150 (#7160), pinned from Git parent
+  `b20e38093efc1e38121593b0a6685ebb71763cda`
 
 There is no general rule. A later PR that deletes a Python file under `app` or `scripts` blocks the
 next source installation until its files are pinned here with owner approval. The installer checks
@@ -3048,8 +3082,8 @@ datagram containing only `MESSAGE`, fixed `PRIORITY`, and fixed `SYSLOG_IDENTIFI
 one allowlisted code, else `command_failed` (#6823): `source_projection` has its own reasons, and
 every other stage accepts the step names of `prepare_instance_state_deployment` (for example
 `writer_inventory` when the host-wide writer census is not empty, or `fence_plan`, `writer_stop`,
-`deployment_prove`) and `remote_mcp_capture_failed`, `remote_mcp_retire_failed` and
-`remote_mcp_restore_failed`. A missing, duplicated or unknown marker is `command_failed`. The journal
+`deployment_prove`), `compose_files_refused`, and `remote_mcp_capture_failed`,
+`remote_mcp_retire_failed` and `remote_mcp_restore_failed`. A missing, duplicated or unknown marker is `command_failed`. The journal
 derives its trusted unit metadata; callers supply no trusted fields, raw output, arguments,
 environment, endpoints, paths, or secret values. Socket absence, refusal, or saturation remains
 best-effort diagnostic loss and never changes the original refusal, pending operation, lock, or

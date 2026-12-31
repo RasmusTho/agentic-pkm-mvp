@@ -189,6 +189,13 @@ _RETIRED_7122: Mapping[str, str] = {
     "app/builderops/delivery_reducer.py": "e063afec4c7d269c30ee2b8df061622a70e49a904c8b9fb06c75cf6b0920ee71",
     "app/builderops/delivery_runner.py": "625329d3dcf501df056fbb27e7c44ddcfcbd36b38cb50cc3457dcc01276bbc7c",
 }
+# The four Python blobs removed by #7150, read from parent b20e38093efc1e38121593b0a6685ebb71763cda.
+_RETIRED_7150: Mapping[str, str] = {
+    "app/api/_shim_helpers.py": "279f0922899cecc45e1e930449bb324e1b355ee203eae23ac5b85e5d7b8750f8",
+    "app/index/main.py": "5c1a71b741afb5d92b19cac314090a8cf1b50aa46984a3e135a21e385b2d2e61",
+    "app/search/cosine.py": "9b52153217f4e916044f48dc39fd3dfa563b3298ce775bfe3317783f8602d00f",
+    "app/tracing.py": "eb9bb6d69dc83adf0cba1e59b57c328c6042a670038cfef0276a52b95e6f60af",
+}
 # Reserve a conservative sum of transient descriptors in the fixed source
 # lifecycle: one retained runtime FD, all seven parent-side descriptors that
 # subprocess.Popen may hold while starting a DEV/TEST service command with
@@ -203,8 +210,8 @@ def _refuse(reason: str) -> NoReturn:
 
 
 def _pinned_retirement(paths: set[str]) -> dict[str, str] | None:
-    """Return the pinned digests only when paths is exactly one or both complete sets."""
-    pinned = {path: digest for group in (_RETIRED_6862, _RETIRED_7122)
+    """Return the pinned digests only when paths is exactly one or more complete sets."""
+    pinned = {path: digest for group in (_RETIRED_6862, _RETIRED_7122, _RETIRED_7150)
               if set(group) <= paths for path, digest in group.items()}
     return pinned if pinned and set(pinned) == paths else None
 

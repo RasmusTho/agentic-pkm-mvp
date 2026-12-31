@@ -37,6 +37,8 @@ _HEALTH_SECONDS = 300.0
 _POLL_SECONDS = 2.0
 _JOIN_SECONDS = 25.0
 _CLIENT_DEADLINE_SECONDS = 1500.0
+# The launcher retries every other failure; this one was answered and alerted.
+REFUSED_EXIT_CODE = 77
 _UNIT_DIRECTORY = Path('/etc/systemd/system')
 # A failed deployment leaves the previous one startable only when it provably
 # ended before it could change durable state. `source_projection` is absent: the
@@ -227,7 +229,7 @@ class ChannelBootEffects:
             request = urllib.request.Request(
                 webhook, method='POST',
                 data=json.dumps({
-                    'content': f'**Yggdrasil {channel.upper()} did not start after a reboot**\n'
+                    'content': f'**Yggdrasil {channel.upper()} boot start failed**\n'
                                f'Reason: {reason}. Runbook: docs/runbooks/RUNBOOK_TARS_PLATFORM.md',
                 }).encode(),
                 headers={'Content-Type': 'application/json', 'User-Agent': 'yggdrasil-channel-boot/1.0'},
@@ -432,6 +434,8 @@ def boot(channel: str, rpc: Callable[[str, dict[str, Any]], dict[str, Any]], *,
             result = {'status': 'pending'}
         if result == {'status': 'started'}:
             return
+        if result.get('status') == 'refused':
+            raise ChannelBootRefused(str(result.get('reason')))
         if result.get('status') != 'pending' or monotonic() >= deadline:
             raise PostgresDeployError()
         sleep(_POLL_SECONDS)

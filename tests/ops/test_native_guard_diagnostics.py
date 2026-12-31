@@ -74,6 +74,7 @@ def test_supervised_native_source_reason_is_redacted_and_allowlisted(
     ("instance_prepare", ["writer_inventory"], "writer_inventory"),
     ("instance_prepare", ["remote_mcp_retire_failed"], "remote_mcp_retire_failed"),
     ("remote_mcp_restore", ["remote_mcp_restore_failed"], "remote_mcp_restore_failed"),
+    ("pin_write", ["compose_files_refused"], "compose_files_refused"),
     # A source-projection reason is not a step reason, and the reverse.
     ("instance_prepare", ["vector_projection_failed"], "command_failed"),
     ("source_projection", ["writer_inventory"], "command_failed"),
