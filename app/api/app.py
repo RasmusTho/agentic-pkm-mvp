@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.config.llm import ensure_provider
 from app.config.activation_scope import runtime_activation_scope
 from app.index.doctor import diagnose_index
+from app.api.agent_sso import AgentSignIn
 from app.middleware.trace import TraceIdMiddleware
 from app.observability import configure_metrics, setup_logging
 from app.observability.status_service import register_source_understanding_availability_provider
@@ -406,6 +407,8 @@ def _create_app() -> FastAPI:
             response.headers['X-PKM-Activation-Scope'] = scope
             response.headers['X-PKM-Full-Channel-Qualified'] = 'false'
             return response
+    # Inside the trace middleware, so a refused agent token also gets a trace id.
+    application.add_middleware(AgentSignIn)
     application.add_middleware(TraceIdMiddleware)
     application.mount("/static", StaticFiles(directory=static_dir), name="static")
     configure_metrics(application)

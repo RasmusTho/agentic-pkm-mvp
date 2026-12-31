@@ -1,7 +1,7 @@
 name: Builder System PG acceptance
 
 # The Builder System PG selection (#6813). A product deployment never runs the
-# builder control plane, so these tests are not part of the `postmerge-pg.v2` gate. They run here for
+# builder control plane, so these tests are not part of a channel gate. They run here for
 # every main SHA, and on a pull request only when scripts/select_pr_tests.py says
 # that the diff touches them. A red main opens one rolling alert Issue.
 # No deployment credentials: the only database is the job's own service container.
@@ -126,29 +126,4 @@ jobs:
           RESULT: ${{ needs.builderops-pg.result }}
           SHA: ${{ github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          # Runs of different SHAs overlap. Only the head of main may open or close the alert.
-          head="$(gh api "repos/$REPO/commits/main" --jq .sha)"
-          if [[ "$head" != "$SHA" ]]; then
-            echo "main is already at $head; its own run owns the alert."
-            exit 0
-          fi
-          title="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import post_merge_heavy_tests_alert as a; print(a.BUILDEROPS_PG_ALERT_TITLE)')"
-          export ALERT_TITLE="$title"
-          existing="$(gh issue list --repo "$REPO" --state open --label type:bug --limit 200 \
-            --json number,title --jq '[.[] | select(.title == env.ALERT_TITLE) | .number][0] // empty')"
-          if [[ "$RESULT" == success ]]; then
-            if [[ -n "$existing" ]]; then
-              gh issue close "$existing" --repo "$REPO" --comment "Builder System PG acceptance is green again at \`$SHA\`: $RUN_URL"
-            fi
-            exit 0
-          fi
-          if [[ -n "$existing" ]]; then
-            gh issue comment "$existing" --repo "$REPO" --body "Still red at \`$SHA\` ($RESULT): $RUN_URL"
-          else
-            python3 scripts/post_merge_heavy_tests_alert.py --builderops-pg --sha "$SHA" --run-url "$RUN_URL" \
-              --targets "$RESULT" --output alert.md
-            labels="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import post_merge_heavy_tests_alert as a; print(",".join(a.ALERT_LABELS))')"
-            gh issue create --repo "$REPO" --title "$title" --body-file alert.md --label "$labels"
-          fi
+        run: scripts/rolling_pg_alert.sh --builderops-pg

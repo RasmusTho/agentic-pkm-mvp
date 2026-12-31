@@ -242,7 +242,7 @@ def test_existing_native_web_and_pg_contracts_remain_independent():
     assert web.WEB_PROFILE == 'native-web-pilots.v1'
     assert web.PILOT_ORDER == ('daily-briefing', 'deep-review')
     assert len(web.WRAPPERS) == 2 and journaling.WRAPPER not in web.WRAPPERS
-    assert pg.PROFILE_VERSION == 'postmerge-pg.v2'
+    assert pg.PROFILE_VERSION == 'channel-pg.v1'
     assert journaling.PROFILE not in {web.WEB_PROFILE, pg.PROFILE_VERSION}
     bound = binding()
     with pytest.raises(pg.PgAcceptanceError):

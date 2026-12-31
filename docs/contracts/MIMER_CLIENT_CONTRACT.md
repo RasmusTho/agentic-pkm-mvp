@@ -208,6 +208,26 @@ for its remote entrypoint only (§2).
 | Read note | `GET /api/artifacts/note?note_path=` | Fetch one note's title/body/hash by vault-relative path | `x-trace-id` | Read-only; traversal-guarded |
 | Health | `GET /healthz`, `GET /readyz`, `GET /api/status`, `GET /version` | Liveness/readiness/status/build discovery | — | Read-only |
 
+**Agent tokens (ADR-0072; off by default).** When the runtime has an agent sign-in configuration, an
+agent may send `Authorization: Bearer <access token>`. The token then decides the request: it is never
+combined with, or replaced by, loopback trust or `X-API-Key`.
+
+| Scope | Routes that accept an agent token |
+|---|---|
+| `mimer.health` | `GET /healthz`, `GET /readyz`, `GET /version`, `GET /api/status` |
+| `mimer.search` | `GET /search` |
+| `mimer.ask` | `POST /api/ask` |
+| `mimer.read_note` | `GET /api/artifacts/note` |
+| `mimer.capture` | `POST /api/companion/capture` |
+
+Every other route answers 403 `agent_route_not_granted` to an agent token. Other answers: 401
+`agent_token_invalid` (get a new token), 403 `agent_not_admitted` (the agent is not on the host's list)
+and 503 `agent_sign_in_unavailable` (the token could not be checked; retry later). A client must not
+retry a refused request without the token.
+
+**Routes that still need no authentication:** every route listed in section 4. A request without a token is treated as before, also
+when agent sign-in is configured. Closing that gap is F2 (§9).
+
 ### 4.1 `POST /api/companion/capture` (the governed write)
 
 Implementation: `app/api/routes/capture.py`. Request body is exactly `{"text": "<non-empty string>"}` — the schema is `extra="forbid"`, so any additional field (including a provenance or due-date field) is rejected with 422. The write is an append-only timestamped bullet (`- [<utc-iso>] <text>`) to the vault inbox note (`<inbox_dir_rel>/inbox.md` by convention).
@@ -583,8 +603,8 @@ Answers per `docs/INTEGRATION_FABRIC_CONTRACT.md` §Contract fields.
 
 Named follow-on work; each routes through `feature-breakdown`/`docs-to-issue`, none blocks v1 clients operating under the postures above:
 
-- **F1 — Capture provenance field + per-agent actor.** The capture schema is `{text}` with `extra="forbid"`; the actor is hardcoded `companion.capture`, so a Claude-app capture and a Bifrost capture are indistinguishable in DecisionToken/AuthorityReceipt/event. Add an optional provenance object to the schema and thread it through the governed chain.
-- **F2 — Auth coverage + per-agent/per-device identity (first hardening slice).** Apply the existing `X-API-Key` machinery to the client-facing routes and introduce per-client identity/keys; serves both families (and Bifrost B1's remote posture). It is not a blocker for ADR-0061's stdio-only MCP v1 because no listener exists, but it is a mandatory precondition for any separately approved Streamable HTTP MCP transport. For the ADR-0070 remote entrypoint only, the separate runtime ingress with loopback trust off and its remote-subject credential satisfies this precondition; F2 stays open for every other client.
+- **F1 — Capture provenance field + per-agent actor.** The capture schema is `{text}` with `extra="forbid"`; the actor is hardcoded `companion.capture`, so a Claude-app capture and a Bifrost capture are indistinguishable in DecisionToken/AuthorityReceipt/event. Add an optional provenance object to the schema and thread it through the governed chain. Partly delivered for agents that sign in with a token (#7080): the capture event names the agent; the DecisionToken and AuthorityReceipt still carry the fixed actor.
+- **F2 — Auth coverage + per-agent/per-device identity (first hardening slice).** Apply the existing `X-API-Key` machinery to the client-facing routes and introduce per-client identity/keys; serves both families (and Bifrost B1's remote posture). It is not a blocker for ADR-0061's stdio-only MCP v1 because no listener exists, but it is a mandatory precondition for any separately approved Streamable HTTP MCP transport. For the ADR-0070 remote entrypoint only, the separate runtime ingress with loopback trust off and its remote-subject credential satisfies this precondition; F2 stays open for every other client. ADR-0072 agent tokens (#7080) give per-agent identity to agents that present one; requiring authentication on these routes remains open.
 - **F3 — uuid-resolving note fetch or enriched search payload.** Close the §4.2 uuid→path gap at the API instead of by client-side filesystem enrichment.
 - **F4 — API versioning + published OpenAPI for the client surface.** The hub API is unversioned and `api/openapi.yaml` documents 2 of 23+ route modules (audit §3; the surface is still growing); a client-publishable contract needs both.
 - **F5 — Client-visible idempotency key on the *text* capture endpoint.** Still open for `POST /api/companion/capture`: no client-supplied key exists there, so a client must verify-by-read after `not_acknowledged`/timeout instead of retrying (§6 W5). **Delivered for the media lane** by #4384 / PR #4400: `POST /api/heimdal/capture/media` takes `(capture_id, content_sha256)` as its client-minted identity and answers a resend with the same `receipt_id` (§4.4), so that lane retries safely and needs no verify-by-read.

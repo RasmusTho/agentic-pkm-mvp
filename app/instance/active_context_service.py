@@ -120,6 +120,11 @@ def resolve_principal(
                 "presented credential does not match the bound delegated role",
                 provisioning_action="rotate the credential through the governed command",
             )
+    if subject == "agent_sso_token":
+        # ADR-0072: the host-owned agent list, checked for this request, is the governed control.
+        # The subject is not written to the role record, because an image from before this change
+        # refuses a record that names an unknown subject and a rollback would then fail closed.
+        return record.principal_for_admitted_agent()
     return record.principal_for(subject)
 
 

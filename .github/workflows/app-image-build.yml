@@ -31,6 +31,8 @@ jobs:
   build-app-image:
     name: Build SHA-tagged app image
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build-app-main.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -185,6 +187,64 @@ jobs:
           name: app-image-tts-engine-proof-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: app-image-tts-engine-proof.json
           if-no-files-found: error
+
+  # The product PG selection in the exact pushed image (#6806). The post-merge controller admits
+  # no candidate without this job. Its only database is a disposable container without network.
+  product-pg-acceptance:
+    name: Product PG acceptance
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build-app-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DIGEST: ${{ needs.build-app-image.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the exact image
+        run: docker pull "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pkm-app:${GITHUB_SHA}@${DIGEST}"
+
+      - name: Run the product PG selection
+        run: python3 -m app.ops.pg_acceptance_runner --sha "$GITHUB_SHA" --digest "$DIGEST"
+
+  product-pg-alert:
+    name: Product PG alert
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.product-pg-acceptance.result != 'skipped' }}
+    needs: product-pg-acceptance
+    # The controller admits a run only when all of it is green, and an alert must not decide that.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Open, update, or close the alert Issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.product-pg-acceptance.result }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: scripts/rolling_pg_alert.sh --product-pg
 
   build-builderops-images:
     name: Build independent BuilderOps images

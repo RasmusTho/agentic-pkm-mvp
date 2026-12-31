@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import time
+from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
 
 from fastapi import Depends, HTTPException, Request, status
@@ -182,6 +183,24 @@ SUBJECT_API_KEY_CREDENTIAL = "api_key_credential"
 #: ADR-0070: set only by the separate remote ingress (`app/api/remote_ingress.py`)
 #: after it verified the host-side grant. Request scope state is not client-writable.
 SUBJECT_REMOTE_MCP_GRANT = "remote_mcp_grant"
+#: ADR-0072: set only by `app/api/agent_sso.py` after it verified the agent's access token
+#: against the configured provider and the host-owned agent list.
+SUBJECT_AGENT_SSO = "agent_sso_token"
+AGENT_IDENTITY_STATE_KEY = "mimer_agent_identity"
+
+
+@dataclass(frozen=True)
+class AgentIdentity:
+    """One admitted agent. `name` is Yggdrasil's own label, never a claim from the token."""
+
+    name: str
+    scopes: frozenset[str]
+
+
+def agent_identity(request: Request) -> AgentIdentity | None:
+    """The agent whose token was verified for this request, if it presented one."""
+
+    return request.scope.get("state", {}).get(AGENT_IDENTITY_STATE_KEY)
 
 
 def remote_grant(request: Request) -> object | None:
@@ -194,13 +213,16 @@ def resolve_auth_subject(request: Request, api_key: str | None) -> str:
     """Return the server-derived subject that admits this request, or raise 401.
 
     A request from the remote ingress is the remote subject before any other
-    classification, so loopback trust can never admit it. Otherwise the
+    classification, so loopback trust can never admit it. A verified agent token
+    is judged next, for the same reason (ADR-0072 section 6). Otherwise the
     ordering matches the historical admission order exactly:
     loopback -> trusted Companion UI proxy -> configured API key.
     """
 
     if remote_grant(request) is not None:
         return SUBJECT_REMOTE_MCP_GRANT
+    if agent_identity(request) is not None:
+        return SUBJECT_AGENT_SSO
     if _is_loopback_host(_effective_client_host(request)):
         return SUBJECT_TRUSTED_LOOPBACK
     # The Companion UI container is the sole caller of these routes in the
@@ -229,6 +251,9 @@ def require_loopback_or_api_key(
     subject = resolve_auth_subject(request, api_key)
     if subject == SUBJECT_REMOTE_MCP_GRANT:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="remote_subject_not_admitted")
+    if subject == SUBJECT_AGENT_SSO:
+        # Local administration is not an agent scope, whatever address the agent calls from.
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="agent_subject_not_admitted")
     if subject == SUBJECT_API_KEY_CREDENTIAL:
         # Preserved for backward compatibility: this dependency's historical return value
         # is the configured key for a key-admitted request and "" otherwise.

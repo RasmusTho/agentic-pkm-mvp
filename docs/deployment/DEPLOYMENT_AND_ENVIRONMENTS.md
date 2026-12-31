@@ -780,7 +780,8 @@ job history and validates that job's exact proof. Rerunning all jobs therefore s
 image proof; rerunning only another failed job can reuse the already-passed image job without
 an unnecessary rebuild or commit. A missing newer image proof cannot fall back to an older one.
 Existing first-attempt proof artifacts remain compatible when the job history confirms that
-first attempt produced the image.
+first attempt produced the image. A new candidate also needs the most recent `Product PG acceptance`
+job of the same run to have passed, in the image job's attempt or a later one (#6806).
 
 The existing private macOS host controller runs `scripts/postmerge_dev_test.py --latest` every
 60 seconds. It independently revalidates the latest build and its artifact, then calls the native
@@ -788,9 +789,10 @@ existing-secrets-only boundary for `dev`, qualifies that exact dev operation wit
 then promotes to `test` only on a pass, with the same SHA and image-index digest. No new human approval, Actions environment or self-hosted PR runner is required. Deployment
 retains the existing host-controller and VM channel locks, supervised worker, request journal,
 health/readiness/version, fleet and browser UI gates. Before `committed`, the native worker enters
-`verifying` and runs `app.ops.pg_acceptance` with the product part of the acceptance selection
-transferred from the GitHub PG job. Required selector absence, skip/xfail, assertion failure, unavailable
-dependency, per-test 120-second timeout or the finite 90-minute native aggregate deadline prevents acceptance.
+`verifying` and runs the small channel selection of `app.ops.pg_acceptance`. The product selection runs
+earlier, in the build run itself (see "Changing the PG acceptance profile"). For both, required selector
+absence, skip/xfail, assertion failure, unavailable dependency, the per-test 120-second timeout or the
+finite aggregate deadline (8 minutes for the channel check) prevents acceptance.
 The aggregate budget is owned by the shared profile and included in its selection hash; there is
 no per-host override. A trusted Docker attach timeout emits only the fixed
 `profile_deadline_exceeded` native journal signal before owned cleanup, without raw command,
@@ -843,7 +845,22 @@ application Python files stay baked in the admitted image and are checked agains
 The existing app-image producer supplies Git and pytest-timeout. Image revision, admitted digest,
 container image ID and resource tree must agree before a pass is accepted.
 
-The profile is `postmerge-pg.v2` (#6813). It runs the 52 product selectors in two shards:
+The PostgreSQL proof has three parts, and each runs in one place (#6806, #6813):
+
+| Selection | Runs in | Decides |
+|---|---|---|
+| Product, `postmerge-pg.v2`, 52 selectors in two shards | Actions, job `Product PG acceptance` of `App Image Build`, inside the exact pushed image digest | Whether the controller admits the build at all |
+| Channel, `channel-pg.v1`, 3 of those selectors in one shard | The `verifying` stage of every automatic DEV and TEST deployment | Whether that deployment is committed |
+| Builder System, 13 selectors in four shards | `.github/workflows/postmerge-builderops-pg.yml` | Nothing in a channel; a red run opens an alert Issue |
+
+The channel selection migrates an empty database to the newest schema, checks that a missing schema is
+refused, and reads and writes the store, the vector index and the outbox. It proves that this image works
+with PostgreSQL on this host. The deployment itself has by then migrated and health-checked the channel's
+real database. A red product job opens one rolling alert Issue, "bug: Product PG acceptance is red on
+main". After a failure outside the tests, rerun only the failed job. Heavy qualification stays on DEV: its
+host part takes minutes since #6815, so moving it would not shorten the chain.
+
+All three selections run the same way:
 
 - One collection fixes the node set. Each shard is an owned child process that gets explicit nodes, its
   own database `app_test_<n>` on the disposable server, and its own scratch vault.
@@ -852,36 +869,37 @@ The profile is `postmerge-pg.v2` (#6813). It runs the 52 product selectors in tw
 - The other shard still finishes after a failure, so one run reports every failing test.
 - The tests container runs with Docker's init process, because the parent ends owned process groups and
   something must reap their orphans. The runner checks this before start.
-- The 13 Builder System selectors run in `.github/workflows/postmerge-builderops-pg.yml` and are not
-  part of v2. See `docs/development/TEST_STRATEGY_HOT_PATH.md :: Builder System PG acceptance`.
+- See `docs/development/TEST_STRATEGY_HOT_PATH.md :: Builder System PG acceptance` for the third selection.
 
 #### Changing the PG acceptance profile
 
-The profile is a contract between the Mac controller, the DEV and TEST supervisor sources, and the
-candidate image. The image changes on every merge. The other three change only with an installation.
-A selector change moves `SELECTION_HASH`, so all parties must agree on the new value.
+**Product selection (`SELECTORS`).** Change it in a normal PR. The build runs the selection of its own
+commit, and no installed source is bound to it. The one exception: while a host still runs a v1 or v2
+supervisor, that supervisor asks the image for the old product selection by hash. A changed selection is
+then refused and that channel turns red. So wait until DEV, TEST and the controller run `channel-pg.v1`.
 
-For the step from v1 to v2, the image also accepts the exact v1 binding of an installed v1 supervisor.
-It then runs the 65 v1 selectors in one process and returns a v1 envelope. Actions likewise still reads
-v1 channel receipts. A merge alone therefore changes nothing on DEV or TEST. The order is:
+**Channel selection (`CHANNEL_SELECTORS`, `CHANNEL_PROFILE`).** It is a contract between the Mac
+controller, the DEV and TEST supervisor sources, and the candidate image. The image changes on every
+merge. The other three change only with an installation, so all of them must agree on a new value.
 
-1. Merge. The v1 chain keeps running unchanged, and the Builder System workflow starts.
-2. Let the running candidate finish through TEST, then pause the controller. Before you install, read
-   the controller checkpoint: it must be terminal, and not a DEV pass that still has to go to TEST. The
-   new tooling cannot resume a v1 stage that is `started` or `pending`. In that pause, install the DEV and TEST supervisor sources and the
-   controller tooling from one reviewed SHA that contains v2. Switch all three before resuming: a v2
-   plan is refused by a v1 supervisor and the reverse.
-3. Resume. The next candidate runs v2 on both channels. A v1 DEV pass cannot admit TEST under v2, so do
-   not pause between the DEV and TEST stages. A finished v1 TEST stage stays valid. From the first v2
-   operation the change is roll-forward only: v1 source cannot read a v2 request or receipt in the
-   journal, so repair a problem with a newer v2 source, not by reinstalling v1.
-4. Remove the v1 bridge (`pg_acceptance._serve_v1_supervisor`, `V1_SELECTORS`) and the v1 branch in
-   `postmerge_dev_test._require_recorded_pass`. The pinned retained profiles stay.
+The image still serves an installed v1 supervisor (65 selectors, one process) and an installed v2
+supervisor (the product selection), and Actions still reads their receipts. A merge alone therefore changes
+nothing on DEV or TEST. The order for moving an installation to a new channel profile is:
 
-Do not change `SELECTORS` or `BUILDER_SYSTEM_SELECTORS` before step 2 is complete. The bridge would
-refuse, and both channels would turn red. If a host has an acceptance memory policy, requalify
-`pg_tests` first, because two test processes run at the same time. PROD plans carry no profile and are
-not affected.
+1. Merge, and let the running candidate finish through TEST. Then pause the controller. Before you
+   install, read the controller checkpoint: it must be terminal, and not a DEV pass that still has to go to
+   TEST. The new tooling cannot resume an older stage that is `started` or `pending`.
+2. In that pause, install the DEV and TEST supervisor sources and the controller tooling from one reviewed
+   SHA. Switch all three before resuming: supervisor and controller refuse each other's older profile.
+3. Resume. The next candidate runs the new profile on both channels. An older DEV pass cannot admit TEST,
+   so do not pause between the DEV and TEST stages. A finished older TEST stage stays valid. From the first
+   new operation the change is roll-forward only: older source cannot read the new request or receipt in the
+   journal, so repair a problem with a newer source, not by reinstalling the older one.
+4. When no installation runs v1, remove `pg_acceptance._serve_v1_supervisor`, `V1_SELECTORS` and the v1
+   entry in `postmerge_dev_test._require_recorded_pass`. The pinned retained profiles stay.
+
+If a host has an acceptance memory policy, `pg_tests` can be requalified downwards after the installation,
+because one small process replaces two. PROD plans carry no profile and are not affected.
 
 The native PG, web, and journaling resource producers export the same immutable public resource
 closure, including `docker-compose.yaml`, `docker-compose.scalar-rollback.yml`,
@@ -895,8 +913,8 @@ proof uses the byte-exact fixture at
 `6da6e2342ef362319e7810abd1c9370cb2ebe89d`, 179307 bytes, and SHA256
 `05f1c222efca81a39a36e30c4099c3c0120524344aa978585612a5c970ea238a`; it does not invoke Git,
 history, or network access. This closes required inputs only: the all-pass selector inventory,
-120-second per-test watchdog and complete all-pass envelope remain unchanged. The shared native PG
-attach limit is a provisional finite 5400-second (90-minute) calibration, bound in the existing
+120-second per-test watchdog and complete all-pass envelope remain unchanged. The PG attach limit is
+480 seconds for the channel selection and 5400 seconds for the product selection, bound in each
 selection hash; setup and cleanup remain separately bounded and any measured DEV/TEST capacity
 evidence must distinguish this calibration from observed complete-channel acceptance.
 
@@ -909,8 +927,8 @@ candidate does not veto a later candidate. Actual both-channel equivalent covera
 cleanup are verified on #5675; that evidence establishes the GitHub PG coverage handoff. Permanent
 controller activation is recorded separately and does not alter production promotion authority.
 
-Retained automatic terminal history from the two `postmerge-pg.v1` profiles (3600 and 5400 seconds) is
-a closed, read-only compatibility case. Each is a literal entry in `pg_acceptance.RETAINED_PROFILES`
+Retained automatic terminal history from the two `postmerge-pg.v1` profiles (3600 and 5400 seconds) and
+from `postmerge-pg.v2` is a closed, read-only compatibility case. Each is a literal entry in `pg_acceptance.RETAINED_PROFILES`
 that no selector change can move. Native journal, fresh-prepare fallback, archive/supersession, and
 source-preflight readers may qualify only the exact original request/receipt pair, preserving its
 canonical payload, profile hash, fingerprint, and bytes; a complete committed envelope is
