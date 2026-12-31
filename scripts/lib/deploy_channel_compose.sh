@@ -1574,7 +1574,8 @@ deploy_channel_compose() {
       return 0
     fi
     if [ "${DEPLOY_TTS_CONFIG_GOVERNED:-0}" = "1" ]; then
-      if [ "${1:-}" = "config" ]; then
+      # `config --quiet` only validates the files and renders nothing (#7153).
+      if [ "${1:-}" = "config" ] && [ "$*" != "config --quiet" ]; then
         echo "governed compose output blocked: command=config" >&2
         return 92
       fi

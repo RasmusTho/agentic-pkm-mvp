@@ -85,7 +85,8 @@ _DEPLOY_FAILURE_STAGES = frozenset({
 })
 # Bounded step reasons for every stage other than source_projection (#6823). The
 # instance-state producer names its own step (scripts/lib/instance_state_deployment.sh);
-# the remote MCP fence/restore names its own failure. Anything else is command_failed.
+# the remote MCP fence/restore names its own failure, and so does a refused set of the
+# target's Compose files (#7153). Anything else is command_failed.
 _DEPLOY_STEP_FAILURE_REASONS = frozenset({
     'configuration', 'owner_inventory', 'instance_state_init', 'controller_identity',
     'deployment_begin', 'fence_config', 'fence_plan', 'writer_stop', 'db_session_fence',
@@ -93,6 +94,7 @@ _DEPLOY_STEP_FAILURE_REASONS = frozenset({
     'owner_proof_binding', 'principal_cutover', 'scalar_roll_forward', 'authority_cutover',
     'floor_record', 'settings_rebind_floor', 'background_cutover', 'deployment_finish',
     'remote_mcp_capture_failed', 'remote_mcp_retire_failed', 'remote_mcp_restore_failed',
+    'compose_files_refused',
 })
 
 

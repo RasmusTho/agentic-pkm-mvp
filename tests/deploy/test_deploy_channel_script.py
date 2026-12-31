@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -9721,6 +9721,232 @@ def test_native_source_projection_refuses_unavailable_ollama_before_stopping_ser
     assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=source_projection" in result.stderr
     assert "pre-migration pin state restored and app services were not stopped" in result.stderr
     assert "hostile-child-canary" not in result.stdout + result.stderr
+
+
+_VERSIONED_COMPOSE_FILES = (
+    "docker-compose.yaml", "docker-compose.dev.yml", "docker-compose.test.yml",
+    "docker-compose.bws.yml", "docker-compose.bws-external.yml",
+    "docker-compose.full-host-vault.yml", "docker-compose.legacy-vault.yml",
+    "docker-compose.test-vault.yml", "docker-compose.scalar-rollback.yml",
+    "config/runtime.defaults.env", "ops/scalar-rollback/nginx.conf",
+    "scripts/postgres_entrypoint.sh",
+)
+
+
+def _write_compose_version(root: Path, version: str) -> None:
+    for name in _VERSIONED_COMPOSE_FILES:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# version: {version}\n", encoding="utf-8")
+        path.chmod(0o755 if name.endswith(".sh") else 0o644)
+    for overlay in ("docker-compose.dev.yml", "docker-compose.test.yml"):
+        with (root / overlay).open("a", encoding="utf-8") as stream:
+            stream.write(_HEIMDAL_FIXED_OVERLAY)
+
+
+def _commit_compose_files(root: Path, message: str) -> str:
+    subprocess.run(["git", "add", "-A", "--", *_VERSIONED_COMPOSE_FILES], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", message], cwd=root, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def _installed_compose_versions(root: Path) -> set[str]:
+    return {
+        (root / name).read_text(encoding="utf-8").splitlines()[0].removeprefix("# version: ")
+        if (root / name).is_file() else "absent"
+        for name in _VERSIONED_COMPOSE_FILES
+    }
+
+
+def _compose_version_harness(
+    tmp_path: Path, *, channel: str = "dev", supervised: bool = True,
+    change_target: Callable[[Path], None] = lambda root: None,
+) -> tuple[Path, dict[str, str], str, str]:
+    """A host whose installed Compose files are older than both its pin and the target."""
+    if supervised:
+        root, env, _ = _native_source_harness(tmp_path, channel=channel, ready=True)
+    else:
+        root, env, _ = _deploy_harness(tmp_path)
+        _configure_successful_channel_preflights(root, env, tmp_path, channel=channel)
+    prod_overlay = (root / "docker-compose.prod.yml").read_bytes()
+    _write_compose_version(root, "current")
+    current_sha = _commit_compose_files(root, "current version")
+    _write_compose_version(root, "target")
+    change_target(root)
+    target_sha = _commit_compose_files(root, "target version")
+    _write_compose_version(root, "installed")
+    assert (root / "docker-compose.prod.yml").read_bytes() == prod_overlay
+    (root / f"config/deploy/{channel}.env").write_text(
+        f"APP_IMAGE_TAG={current_sha}\n", encoding="utf-8")
+    env.update(FAKE_SHA=target_sha, APP_IMAGE_TAG=target_sha, VCS_REF=target_sha)
+    if supervised:
+        env["BWS_DEPLOY_TARGET_REVISION"] = target_sha
+    # Record which version each Compose call reads, and refuse an absent file as Compose does.
+    docker = tmp_path / "bin/docker"
+    text = docker.read_text(encoding="utf-8")
+    marker = 'case "$*" in\n'
+    assert marker in text
+    docker.write_text(text.replace(marker, '''if [ "${1:-}" = compose ]; then
+  previous=""
+  for argument in "$@"; do
+    if [ "${previous}" = -f ] && [ ! -f "${argument}" ]; then exit 14; fi
+    previous="${argument}"
+  done
+  printf 'compose-version %s cmd=%s\\n' \
+    "$(sed -n '1s/^# version: //p' "${PWD}/docker-compose.yaml")" "$*" >> "${FAKE_DEPLOY_EVENT_LOG:?}"
+fi
+''' + marker, 1), encoding="utf-8")
+    return root, env, current_sha, target_sha
+
+
+def _compose_versions_for(env: dict[str, str], command: str) -> set[str]:
+    return {event.split()[1] for event in _deploy_events(env)
+            if event.startswith("compose-version ") and command in event}
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_supervised_deploy_starts_the_candidates_compose_files(tmp_path: Path, channel: str) -> None:
+    root, env, _current_sha, target_sha = _compose_version_harness(tmp_path, channel=channel)
+    host_script = (root / "scripts/deploy_channel.sh").read_bytes()
+    # The supervisor runs with this umask; the services read the files as another user.
+    env["BASH_ENV"] = str(tmp_path / "umask.sh")
+    (tmp_path / "umask.sh").write_text("umask 0077\n", encoding="utf-8")
+
+    result = _run_deploy(root, env, target_sha, channel=channel)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _compose_versions_for(env, " up -d --force-recreate") == {"target"}
+    assert _compose_versions_for(env, " pull ") == {"target"}
+    assert _installed_compose_versions(root) == {"target"}
+    assert _read_pin_tag(root / f"config/deploy/{channel}.env") == target_sha
+    assert {(root / name).stat().st_mode & 0o777 for name in _VERSIONED_COMPOSE_FILES
+            if not name.endswith(".sh")} == {0o644}
+    assert (root / "scripts/postgres_entrypoint.sh").stat().st_mode & 0o777 == 0o755
+    assert (root / "scripts/deploy_channel.sh").read_bytes() == host_script
+    assert not list((root / "config/deploy").glob("*.compose.*"))
+
+
+@pytest.mark.parametrize("failure,kept", [
+    ("image_pull", "current"), ("source_preflight", "current"), ("after_migration", "target"),
+])
+def test_failed_deploy_keeps_pin_and_compose_files_together(
+    tmp_path: Path, failure: str, kept: str
+) -> None:
+    def change_target(root: Path) -> None:
+        if failure == "after_migration":
+            _commit_migration(root, "0001_reversible.py")
+
+    root, env, current_sha, target_sha = _compose_version_harness(
+        tmp_path, change_target=change_target)
+    env.update({
+        "image_pull": {"FAKE_DOCKER_FAIL_MATCH": " pull ", "DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS": "0"},
+        "source_preflight": {"FAKE_OLLAMA_UP_RC": "43"},
+        "after_migration": {"FAKE_VERSION_SHA": "0" * 40},
+    }[failure])
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode != 0
+    pin = _read_pin_tag(root / "config/deploy/dev.env")
+    assert pin == {"current": current_sha, "target": target_sha}[kept], result.stderr
+    assert _installed_compose_versions(root) == {kept}
+    recreated = _compose_versions_for(env, " up -d --force-recreate")
+    # A source preflight refusal never touches the running services.
+    assert recreated == (set() if failure == "source_preflight" else {kept}), result.stderr
+
+
+@pytest.mark.parametrize("fault,returncode", [("missing", 78), ("invalid", 78), ("blank_value", 90)])
+def test_unusable_candidate_compose_files_are_refused_before_services_stop(
+    tmp_path: Path, fault: str, returncode: int
+) -> None:
+    def change_target(root: Path) -> None:
+        if fault == "missing":
+            (root / "docker-compose.yaml").unlink()
+        elif fault == "blank_value":
+            (root / "docker-compose.dev.yml").write_text(
+                "# version: target\n" + _HEIMDAL_FIXED_OVERLAY
+                + "    environment:\n"
+                  "      HEIMDAL_CAPTURE_WATCH_DIR: ${HEIMDAL_CAPTURE_WATCH_DIR:-}\n",
+                encoding="utf-8")
+
+    root, env, current_sha, target_sha = _compose_version_harness(
+        tmp_path, change_target=change_target)
+    if fault == "invalid":
+        env["FAKE_DOCKER_FAIL_MATCH"] = "config --quiet"
+    pin = root / "config/deploy/dev.env"
+    pin_before = pin.read_bytes()
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode == returncode, result.stdout + result.stderr
+    assert f"Compose files of {target_sha} refused" in result.stderr
+    assert f"Compose files of the pinned version {current_sha} restored" in result.stderr
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=pin_write" in result.stderr
+    assert "YGGDRASIL_DEPLOY_FAILURE_REASON=compose_files_refused" in result.stderr
+    assert pin.read_bytes() == pin_before
+    assert not (root / "config/deploy/dev.previous.env").exists()
+    assert _installed_compose_versions(root) == {"current"}
+    assert not [event for event in _deploy_events(env) if event.startswith("docker ")
+                and any(command in event for command in (" stop ", " up ", " pull ", " run ", " rm "))]
+
+
+@pytest.mark.parametrize("unwritable", ["dev.previous.env", "dev.env"])
+def test_compose_files_return_when_the_pin_cannot_be_written(tmp_path: Path, unwritable: str) -> None:
+    root, env, current_sha, target_sha = _compose_version_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    pin_before = pin.read_bytes()
+    mv = tmp_path / "bin/mv"
+    mv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "${{!#}}" = "{root}/config/deploy/{unwritable}" ]; then exit 91; fi\n'
+        'exec /bin/mv "$@"\n', encoding="utf-8")
+    mv.chmod(0o755)
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode == 91, result.stdout + result.stderr
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=pin_write" in result.stderr
+    assert f"Compose files of the pinned version {current_sha} restored" in result.stderr
+    assert pin.read_bytes() == pin_before
+    assert _installed_compose_versions(root) == {"current"}
+    assert not _compose_versions_for(env, " pull ")
+
+
+@pytest.mark.parametrize("failure", ["image_pull", "source_preflight"])
+def test_compose_files_follow_the_target_pin_when_its_rollback_fails(tmp_path: Path, failure: str) -> None:
+    root, env, _current_sha, target_sha = _compose_version_harness(tmp_path)
+    env.update({
+        "image_pull": {"FAKE_DOCKER_FAIL_MATCH": " pull ", "DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS": "0"},
+        "source_preflight": {"FAKE_OLLAMA_UP_RC": "43"},
+    }[failure])
+    # The target's pin is written; every later write of the pin fails.
+    pin = root / "config/deploy/dev.env"
+    mv = tmp_path / "bin/mv"
+    mv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "${{!#}}" = "{pin}" ] && grep -q "{target_sha}" "{pin}"; then exit 91; fi\n'
+        'exec /bin/mv "$@"\n', encoding="utf-8")
+    mv.chmod(0o755)
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode != 0
+    assert _read_pin_tag(pin) == target_sha, result.stderr
+    assert _installed_compose_versions(root) == {"target"}, result.stderr
+
+
+@pytest.mark.parametrize("channel,supervised", [("prod", True), ("dev", False), ("test", False)])
+def test_prod_and_unsupervised_deploys_keep_their_compose_files(
+    tmp_path: Path, channel: str, supervised: bool
+) -> None:
+    root, env, _current_sha, target_sha = _compose_version_harness(
+        tmp_path, channel=channel, supervised=supervised)
+
+    result = _run_deploy(root, env, target_sha, channel=channel)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _compose_versions_for(env, " up -d --force-recreate") == {"installed"}
+    assert _installed_compose_versions(root) == {"installed"}
 
 
 def test_native_source_projection_retains_pin_snapshot_when_restore_fails(
