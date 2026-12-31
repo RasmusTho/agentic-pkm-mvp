@@ -851,7 +851,7 @@ The CI surface should stay small and explicit. The intended steady-state roles a
 | Workflow role | Purpose | Expected posture |
 | --- | --- | --- |
 | `pr-smoke` | Fast merge blocker: lint, settings validation, `not pg` smoke, architecture/contract checks, deterministic Quality Wave UAT harness, fitness summary parsing | required on PRs |
-| `integration-nightly` | Full non-PG/alpha-excluded CI suite in four parallel groups, explicit deterministic Quality Wave acceptance harness, first bounded PG contracts lane, runtime contract regressions, fitness gates | nightly / scheduled |
+| `integration-nightly` | Full non-PG/alpha-excluded CI suite in four parallel groups, explicit deterministic Quality Wave acceptance harness, bounded PG contracts, offline Chromium journeys, runtime contract regressions, fitness gates | nightly / scheduled |
 | `release-uat` | Quality Wave gate (UAT harness + golden vault + full QW suite), fitness gates | release/UAT gate (tags + manual) |
 
 Human-need acceptance scenarios should map onto those roles explicitly instead of silently riding along with smoke:
@@ -864,6 +864,9 @@ Older overlapping workflows may still exist while the surface is being consolida
 Current implementation:
 - `.github/workflows/ci-smoke.yaml` — PR smoke for pull-request creation, reopening, code/integration updates (`synchronize`), and base-ref retargets represented by `edited`, with explicit system dependency parity (`ffmpeg`, `ripgrep`), required `ruff check app tests` and `settings-validate` checks, split baseline pytest and deterministic Quality Wave UAT harness steps, and path-based skipping of the heavy pytest slices for docs-only PRs that do not touch code, tests, scripts, workflow, Docker, dependency, or Makefile surfaces. Pure PR title/body metadata edits keep the workflow jobs skipped and are checked by `.github/workflows/issue-pr-governance.yml`.
 - `.github/workflows/integration-nightly.yaml` — full suite nightly at 02:00 UTC, explicit deterministic acceptance harness coverage via `tests/quality_wave/test_uat_harness.py`, first bounded PG contracts lane (`tests/int/test_pg_backend.py`, `tests/api/test_status_store_pg.py`, `tests/indexer/test_outbox_roundtrip_pg.py`), runtime contract regressions, and fitness gates.
+  The separate `offline-browser` job runs Chromium against local fixtures, including the full
+  operations workspace and overlay focus checks. Any browser skip fails the job. Live gateway
+  journeys require their own environment and remain opt-in.
   Its full-suite producer checks out complete Git history for provenance and promotion/review
   fixtures, installs the standalone Mimer MCP sidecar requirements separately from the core
   Product dependencies, and excludes only the explicitly qualified `eval` marker from the default

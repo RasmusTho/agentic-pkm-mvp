@@ -449,10 +449,55 @@ jobs:
         run: |
           k6 run scripts/k6_search.js
 
+  offline-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: ${{ github.workspace }}
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      COMPANION_UI_BROWSER_TESTS: "1"
+      STORE_BACKEND: memory
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install browser test dependencies
+        run: |
+          python -m pip install -U pip
+          pip install --requirement requirements.txt
+          pip install -e ".[dev,browser]"
+          pip install --requirement mimer-mcp-sidecar/requirements.txt
+          pip install --no-deps --editable mimer-mcp-sidecar
+          python -m playwright install --with-deps chromium
+
+      - name: Run offline Chromium checks
+        run: |
+          set -euo pipefail
+          # The workspace and overlay checks predate the browser_runtime marker.
+          python3 -m pytest -v --junitxml="$RUNNER_TEMP/browser.xml" \
+            -k 'browser_runtime or test_operations_workspace or test_overlay_frame_returns_to_original_focus_and_selection' \
+            --ignore-glob='tests/companion_ui/test_companion_ui_live_*.py' \
+            tests/companion_ui tests/operations/test_cross_surface_conformance.py \
+            tests/builderops/test_devui_builder_system_control_navigation.py
+          python - "$RUNNER_TEMP/browser.xml" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = list(ET.parse(sys.argv[1]).iter("testcase"))
+          skipped = [case.get("name") for case in cases if case.find("skipped") is not None]
+          if not cases or skipped:
+              raise SystemExit(f"Offline browser proof incomplete: {len(cases)} cases, skipped={skipped}")
+          print(f"{len(cases)} offline browser cases passed")
+          PYTHON
+
   alert:
     # Same rolling-Issue pattern as post-merge-heavy-tests.yml. Only main owns
     # the alert; a manually cancelled run reports nothing.
-    needs: [quality-wave-acceptance, full-suite, pg-contracts, k6-search]
+    needs: [quality-wave-acceptance, full-suite, pg-contracts, k6-search, offline-browser]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
