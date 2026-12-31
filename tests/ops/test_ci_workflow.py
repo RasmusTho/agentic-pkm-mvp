@@ -2328,7 +2328,7 @@ def test_ci_smoke_installs_acl_tools_for_linux_acl_fixture() -> None:
 
 
 def test_pg_acceptance_handoff_preserves_required_coverage() -> None:
-    from app.ops.pg_acceptance import NIGHTLY_SELECTORS, SELECTORS, pytest_arguments
+    from app.ops.pg_acceptance import BUILDER_SYSTEM_SELECTORS, NIGHTLY_SELECTORS, SELECTORS, pytest_arguments
 
     # Accepted PR coverage at the handoff. New selectors may add coverage;
     # neither a permanent test count nor another manual stage gate is added.
@@ -2399,8 +2399,10 @@ def test_pg_acceptance_handoff_preserves_required_coverage() -> None:
         'tests/builderops/test_issue_delivery_readback.py',
         'tests/builderops/test_standalone_consumer_conformance.py',
     }
-    assert accepted_targets.issubset(set(SELECTORS))
-    assert all((REPO_ROOT / selector.split('::')[0]).is_file() for selector in SELECTORS)
+    # Product and Builder System selections run apart, but no accepted target is lost or run twice.
+    combined = (*SELECTORS, *BUILDER_SYSTEM_SELECTORS)
+    assert accepted_targets.issubset(set(combined)) and len(set(combined)) == len(combined)
+    assert all((REPO_ROOT / selector.split('::')[0]).is_file() for selector in combined)
     jobs = yaml.safe_load(_smoke_text())["jobs"]
     assert "pr-index-pg-contracts" not in jobs
     assert pytest_arguments()[pytest_arguments().index('-m') + 1] == 'pg'

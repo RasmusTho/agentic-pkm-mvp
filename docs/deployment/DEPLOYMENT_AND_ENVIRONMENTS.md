@@ -788,8 +788,8 @@ existing-secrets-only boundary for `dev`, qualifies that exact dev operation wit
 then promotes to `test` only on a pass, with the same SHA and image-index digest. No new human approval, Actions environment or self-hosted PR runner is required. Deployment
 retains the existing host-controller and VM channel locks, supervised worker, request journal,
 health/readiness/version, fleet and browser UI gates. Before `committed`, the native worker enters
-`verifying` and runs `app.ops.pg_acceptance` with the retained acceptance selection transferred
-from the GitHub PG job. Required selector absence, skip/xfail, assertion failure, unavailable
+`verifying` and runs `app.ops.pg_acceptance` with the product part of the acceptance selection
+transferred from the GitHub PG job. Required selector absence, skip/xfail, assertion failure, unavailable
 dependency, per-test 120-second timeout or the finite 90-minute native aggregate deadline prevents acceptance.
 The aggregate budget is owned by the shared profile and included in its selection hash; there is
 no per-host override. A trusted Docker attach timeout emits only the fixed
@@ -976,6 +976,46 @@ application Python files stay baked in the admitted image and are checked agains
 The existing app-image producer supplies Git and pytest-timeout. Image revision, admitted digest,
 container image ID and resource tree must agree before a pass is accepted.
 
+The profile is `postmerge-pg.v2` (#6813). It runs the 52 product selectors in two shards:
+
+- One collection fixes the node set. Each shard is an owned child process that gets explicit nodes, its
+  own database `app_test_<n>` on the disposable server, and its own scratch vault.
+- The run passes only when the shards together passed exactly the collected nodes, each once. A missing,
+  repeated, renamed, skipped or unfinished node refuses the run, and so does a shard without a result.
+- The other shard still finishes after a failure, so one run reports every failing test.
+- The tests container runs with Docker's init process, because the parent ends owned process groups and
+  something must reap their orphans. The runner checks this before start.
+- The 13 Builder System selectors run in `.github/workflows/postmerge-builderops-pg.yml` and are not
+  part of v2. See `docs/development/TEST_STRATEGY_HOT_PATH.md :: Builder System PG acceptance`.
+
+#### Changing the PG acceptance profile
+
+The profile is a contract between the Mac controller, the DEV and TEST supervisor sources, and the
+candidate image. The image changes on every merge. The other three change only with an installation.
+A selector change moves `SELECTION_HASH`, so all parties must agree on the new value.
+
+For the step from v1 to v2, the image also accepts the exact v1 binding of an installed v1 supervisor.
+It then runs the 65 v1 selectors in one process and returns a v1 envelope. Actions likewise still reads
+v1 channel receipts. A merge alone therefore changes nothing on DEV or TEST. The order is:
+
+1. Merge. The v1 chain keeps running unchanged, and the Builder System workflow starts.
+2. Let the running candidate finish through TEST, then pause the controller. Before you install, read
+   the controller checkpoint: it must be terminal, and not a DEV pass that still has to go to TEST. The
+   new tooling cannot resume a v1 stage that is `started` or `pending`. In that pause, install the DEV and TEST supervisor sources and the
+   controller tooling from one reviewed SHA that contains v2. Switch all three before resuming: a v2
+   plan is refused by a v1 supervisor and the reverse.
+3. Resume. The next candidate runs v2 on both channels. A v1 DEV pass cannot admit TEST under v2, so do
+   not pause between the DEV and TEST stages. A finished v1 TEST stage stays valid. From the first v2
+   operation the change is roll-forward only: v1 source cannot read a v2 request or receipt in the
+   journal, so repair a problem with a newer v2 source, not by reinstalling v1.
+4. Remove the v1 bridge (`pg_acceptance._serve_v1_supervisor`, `V1_SELECTORS`) and the v1 branch in
+   `postmerge_dev_test._require_recorded_pass`. The pinned retained profiles stay.
+
+Do not change `SELECTORS` or `BUILDER_SYSTEM_SELECTORS` before step 2 is complete. The bridge would
+refuse, and both channels would turn red. If a host has an acceptance memory policy, requalify
+`pg_tests` first, because two test processes run at the same time. PROD plans carry no profile and are
+not affected.
+
 The native PG, web, and journaling resource producers export the same immutable public resource
 closure, including `docker-compose.yaml`, `docker-compose.scalar-rollback.yml`,
 `ops/scalar-rollback/nginx.conf`, the executable `scripts/scalar_rollback_native.sh`, and the
@@ -1002,13 +1042,14 @@ candidate does not veto a later candidate. Actual both-channel equivalent covera
 cleanup are verified on #5675; that evidence establishes the GitHub PG coverage handoff. Permanent
 controller activation is recorded separately and does not alter production promotion authority.
 
-Retained automatic terminal history from the preceding 3600-second profile is a closed,
-read-only compatibility case. Native journal, fresh-prepare fallback, archive/supersession, and
+Retained automatic terminal history from the two `postmerge-pg.v1` profiles (3600 and 5400 seconds) is
+a closed, read-only compatibility case. Each is a literal entry in `pg_acceptance.RETAINED_PROFILES`
+that no selector change can move. Native journal, fresh-prepare fallback, archive/supersession, and
 source-preflight readers may qualify only the exact original request/receipt pair, preserving its
 canonical payload, profile hash, fingerprint, and bytes; a complete committed envelope is
 historical evidence only, while failed or aborted history supplies no acceptance. Incoming plans,
 new workers and receipts, current success/reuse, and transport joins remain strict to the current
-5400-second profile. Missing, nonterminal, unknown, foreign, replayed, or tampered history is
+profile. Missing, nonterminal, unknown, foreign, replayed, or tampered history is
 refused, with no old pending replay or general legacy-policy registry.
 
 Automatic requests bind `image_digest`, `automatic=true` and the fixed verification profile into
@@ -1151,7 +1192,7 @@ the `Deploy suite verdict` job of the single push run for the candidate's exact 
 refuses at once (`deploy_suite_failed`). A missing, pending or unreadable run is polled for at most
 `DEPLOY_SUITE_WAIT_SECONDS` and then refused. Only after the suite passes does the host profile run.
 TEST therefore needs both results green, and either refusal holds the candidate without replay.
-The PG acceptance profile and its `SELECTION_HASH` are unchanged by this split (#6806, #6813).
+The PG acceptance profile is separate from this split; it has its own Builder System split (#6813).
 Activation needs both the DEV deploy root and the Mac controller tooling at a SHA that contains the
 split, because the controller accepts only the host receipt for `PROFILE_VERSION`.
 

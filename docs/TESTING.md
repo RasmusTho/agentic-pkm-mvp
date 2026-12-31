@@ -875,11 +875,14 @@ Current implementation:
 Post-merge image admission is implemented by `.github/workflows/postmerge-dev-test.yml`; the existing
 private host controller performs native same-digest `dev` → `test` deployment and its health/version,
 fleet and UI smoke checks. Automatic native operations also execute `app.ops.pg_acceptance` before
-their committed receipt: native execution preserves all retained PG selectors and the
-120-second thread watchdog. Every selector must execute and every selected test must pass; required
+their committed receipt: native execution runs every product PG selector in two shards (`postmerge-pg.v2`) under the
+120-second thread watchdog. The Builder System PG selectors run in
+`.github/workflows/postmerge-builderops-pg.yml` instead (#6813). They stop gating a channel
+when its supervisor runs v2. Every selector must execute and every selected test must pass; required
 skips, missing tests, xfails, failures, timeout or unavailable isolation refuse acceptance. Future
 tests within the retained selectors are included automatically; the observed count is not a gate.
-Each operation/channel uses its own disposable pgvector database and scratch vault. Exact-SHA
+Each operation/channel uses its own disposable pgvector server, and each shard its own database and
+scratch vault. Exact-SHA
 readonly test/UAT/document resources accompany the admitted image; application imports use the
 image's checked baked code. Tests receive no channel credentials, persistent DSN/vault, host or
 Docker socket, or external network route. Profile/result identity persists in the existing native
@@ -917,7 +920,7 @@ Dedicated PR workflows are path-scoped to the subsystem they validate: PanelAgen
 ### Fixed disposable Product web qualification
 
 `app.ops.postgres_deploy_linux qualify-web <dev|test> <committed-operation-uuid>` runs the
-fixed `native-web-pilots.v1` envelope separately from `postmerge-pg.v1`. It requires the exact
+fixed `native-web-pilots.v1` envelope separately from the PG acceptance profile. It requires the exact
 committed native journal/request, admitted SHA/digest and read-only Git resource tree. It does
 not change the mandatory PG profile, deployment receipt, controller advancement or channel health.
 Missing pilot wrappers are a technical refusal, so the native envelope can be delivered before

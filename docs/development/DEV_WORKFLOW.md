@@ -1669,19 +1669,20 @@ Platform enforcement is a floor, not the process gate. [`PR_HOT_PATH.md`](PR_HOT
 governs when a PR may merge, and the absence of a protection rule on any other surface never waives
 it.
 
-The shared `app/ops/pg_acceptance.py` profile retains the former PR PG acceptance surface and runs
-inside native post-merge dev/test verification after the coverage handoff under #5675. Each stage
-uses the same immutable candidate image with its own disposable pgvector database and scratch
-vault, and requires every selected PG result to pass. Non-PG PR CI remains the merge check; its
+The shared `app/ops/pg_acceptance.py` profile retains the product part of the former PR PG acceptance
+surface and runs inside native post-merge dev/test verification after the coverage handoff under
+#5675. Its Builder System part runs in `.github/workflows/postmerge-builderops-pg.yml` (#6813). Each
+stage uses the same immutable candidate image with its own disposable pgvector server, one database
+and scratch vault per shard, and requires every selected PG result to pass. Non-PG PR CI remains the merge check; its
 success cannot replace the native PG receipt. The independently bounded PG and integration lanes
 remain on `integration-nightly.yaml` (nightly schedule plus `workflow_dispatch`). See
 [`TESTING.md`](../TESTING.md) and the [deployment owner](../deployment/DEPLOYMENT_AND_ENVIRONMENTS.md).
 
-Automatic terminal history from the prior 3600-second profile is a read-only compatibility case:
-only an exact original request/receipt pair may be qualified, preserving its original payload,
-fingerprint, and bytes. Fresh admission, workers, receipts, and current success/reuse remain
-strictly bound to the current 5400-second profile; failed, aborted, incomplete, foreign, or
-tampered history is not acceptance evidence.
+Automatic terminal history from the two `postmerge-pg.v1` profiles (3600 and 5400 seconds) is a
+read-only compatibility case: only an exact original request/receipt pair may be qualified,
+preserving its original payload, fingerprint, and bytes. Fresh admission, workers, receipts, and
+current success/reuse remain strictly bound to the current profile; failed, aborted, incomplete,
+foreign, or tampered history is not acceptance evidence.
 
 The nightly `k6-search` job provisions pgvector in its disposable `k6_search` database, applies
 `alembic upgrade head`, and runs assert-only outbox bootstrap before seeding canonical object and

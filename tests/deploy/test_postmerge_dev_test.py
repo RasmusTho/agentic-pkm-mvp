@@ -21,7 +21,7 @@ import yaml
 
 from app.ops.postgres_deploy import DeployJournal, DeployPlan, PostgresDeployError
 from app.ops.heavy_acceptance import PROFILE_VERSION as HEAVY_PROFILE
-from app.ops.pg_acceptance import MINIMUM_SELECTED, identity
+from app.ops.pg_acceptance import C2_PROFILE, MINIMUM_SELECTED, V1_PROFILE, identity
 from scripts import postmerge_dev_test as driver
 from scripts import postmerge_channel_bug as channel_bug
 
@@ -1394,6 +1394,59 @@ def test_green_candidate_closes_channel_bug(tmp_path, channel_github, channel):
     assert history == {'dev': green.sha, 'test': green.sha}
 
 
+
+
+def _retained_receipt(channel, candidate, known):
+    receipt = _native_receipt(channel, candidate)
+    receipt['pg_acceptance'].update(profile_version=known.version, selection_hash=known.selection_hash,
+                                    selected=known.minimum_selected, passed=known.minimum_selected)
+    return receipt
+
+
+@pytest.mark.parametrize('channel', ['dev', 'test'])
+@pytest.mark.parametrize('known,accepted', [(V1_PROFILE, True), (C2_PROFILE, False)])
+def test_actions_reads_the_receipts_of_an_installed_v1_supervisor(channel, known, accepted):
+    # Actions runs main at once; the installed controller and supervisors stay on v1 (#6813).
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+    receipt = _retained_receipt(channel, candidate, known)
+    pg = receipt['pg_acceptance']
+    check = lambda value: driver._require_recorded_pass(  # noqa: E731
+        value, candidate.sha, candidate.digest, channel, candidate.operation_id(channel))
+    if not accepted:
+        with pytest.raises(Exception):
+            check(pg)
+        return
+    check(pg)
+    for change in ({'selected': 64, 'passed': 64}, {'passed': 64}, {'source_sha': 'c' * 40},
+                   {'image_digest': 'sha256:' + 'c' * 64}, {'selection_hash': '0' * 64},
+                   {'profile_version': 'postmerge-pg.v2'}):
+        with pytest.raises(Exception):
+            check({**pg, **change})
+
+
+def test_replaced_tooling_keeps_a_finished_v1_test_stage_green_but_never_promotes_v1_dev(tmp_path):
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+
+    def tick(channel):
+        directory = tmp_path / channel
+        directory.mkdir()
+        path = directory / 'postmerge-dev-test.json'
+        assert _poll_channel(directory, candidate) == 0
+        stored = json.loads(path.read_text())
+        assert (stored['phase'], stored['channel']) == ('passed', 'test')
+        stored.update(channel=channel, outcome={**stored['outcome'],
+                      **_retained_receipt(channel, candidate, V1_PROFILE)})
+        path.write_text(json.dumps(stored))
+        calls, alerts = [], []
+        driver.poll(directory, build=lambda: candidate.run_id, load=lambda _: candidate,
+                    current_main=lambda: SHA, alert=alerts.append, deploy=lambda *args: calls.append(args))
+        stored = json.loads(path.read_text())
+        return stored['phase'], stored['outcome'].get('reason'), calls, [a['verdict'] for a in alerts]
+
+    phase, reason, calls, verdicts = tick('test')
+    assert (phase, reason, calls) == ('passed', None, []) and 'failed' not in verdicts
+    phase, reason, calls, _verdicts = tick('dev')
+    assert (phase, reason, calls) == ('failed', 'pg_profile_missing_or_mismatched', [])
 
 
 def test_heavy_verdict_reaches_trusted_channel_consumer_without_premature_green(tmp_path, channel_github):

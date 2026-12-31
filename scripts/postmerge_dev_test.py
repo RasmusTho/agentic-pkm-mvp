@@ -28,7 +28,7 @@ from zipfile import ZipFile
 if __package__ in {None, ''}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.ops.pg_acceptance import require_pass
+from app.ops.pg_acceptance import V1_PROFILE, receipt_binding, require_historical_pass, require_pass
 from scripts.postmerge_controller import (
     CandidateRefused, _pause_time, checkpoint_lock, read_checkpoint_document, validate_observation,
 )
@@ -383,8 +383,12 @@ def poll(directory: Path, *, build: Callable[[], int] = latest_build,
         if checkpoint and checkpoint['phase'] == 'passed':
             candidate = Candidate(**checkpoint['candidate'])
             try:
-                require_pass(checkpoint['outcome'].get('pg_acceptance'), candidate.sha, candidate.digest,
-                             checkpoint['channel'], candidate.operation_id(checkpoint['channel']))
+                # A finished TEST stage has nothing left to admit, so replacing the
+                # tooling must not turn its v1 receipt into a red channel. A DEV pass
+                # still admits TEST and therefore needs the current profile.
+                (_require_recorded_pass if checkpoint['channel'] == 'test' else require_pass)(
+                    checkpoint['outcome'].get('pg_acceptance'), candidate.sha, candidate.digest,
+                    checkpoint['channel'], candidate.operation_id(checkpoint['channel']))
             except Exception:
                 # A completed smoke/foreign-profile cache cannot advance dev.
                 # Retire that candidate's cached acceptance, then admit later
@@ -450,6 +454,19 @@ def _save_outcome(path: Path, candidate: Candidate, outcome: dict[str, Any], *,
     return checkpoint
 
 
+def _require_recorded_pass(result: Any, sha: str, digest: str, channel: str, operation_id: str) -> None:
+    """Validate the receipt of a finished stage; never admit a new stage with it.
+
+    Actions runs this code from `main` to report a verdict and advance the channel ref,
+    while the installed controller and supervisors that produced the receipt can still be
+    on v1 (#6813). Remove the v1 branch together with `pg_acceptance._serve_v1_supervisor`.
+    """
+    if receipt_binding(result) == V1_PROFILE.binding:
+        require_historical_pass(result, sha, digest, channel, operation_id, V1_PROFILE.binding)
+    else:
+        require_pass(result, sha, digest, channel, operation_id)
+
+
 def channel_verdict_fingerprint(evidence: dict[str, Any]) -> str:
     # Bind terminal identity in the existing successful workflow receipt even
     # when a first green had no Issue. Last-green history is not terminal identity.
@@ -503,8 +520,8 @@ def validate_channel_evidence(evidence: Any, channel: str) -> Candidate:
             or evidence['receipt_fingerprint'] != channel_verdict_fingerprint(evidence)):
             raise ValueError()
         if evidence['verdict'] == 'passed' or heavy is not None:
-            require_pass(receipt.get('pg_acceptance'), candidate.sha, candidate.digest,
-                         channel, candidate.operation_id(channel))
+            _require_recorded_pass(receipt.get('pg_acceptance'), candidate.sha, candidate.digest,
+                                   channel, candidate.operation_id(channel))
         elif 'pg_acceptance' in receipt:
             raise ValueError()
         return candidate

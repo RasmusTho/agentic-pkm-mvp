@@ -22,6 +22,9 @@ ALLOW_FILES = (
     # required before supervised channel activation; no Product data writes.
     'app/config/database.py',
     'app/ops/postgres_deploy.py',
+    # #6813: the PG acceptance parent creates one scratch database per shard. It accepts only
+    # the disposable loopback `app_test` server (shard_database_url) and never Product data.
+    'app/ops/pg_acceptance.py',
     # #6872: the durable outbox owner is the bounded DB delivery adapter after
     # event-contract extraction; compatibility callers remain thin facades.
     'app/outbox/durable.py',

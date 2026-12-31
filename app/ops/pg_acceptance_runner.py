@@ -359,7 +359,8 @@ class PgAcceptanceRunner:
                 'VAULT_ROOT': '/scratch/vault', 'VAULT_ROOT_TEST': '/scratch/vault', 'TEST_VAULT_ROOT': '/scratch/vault',
             }
             container = self._create('tests', [
-                '--network', 'container:' + database, '--read-only', '--cap-drop', 'ALL',
+                # The sharded parent ends owned process groups, so PID 1 must reap orphans.
+                '--init', '--network', 'container:' + database, '--read-only', '--cap-drop', 'ALL',
                 '--security-opt', 'no-new-privileges', '--no-healthcheck', '--workdir', '/app',
                 '--tmpfs', '/tmp:rw,nosuid,nodev,size=1g', '--tmpfs', '/scratch:rw,nosuid,nodev,size=256m',
                 '--tmpfs', '/app/tmp:rw,nosuid,nodev', '--tmpfs', '/app/tmp-test:rw,nosuid,nodev',
@@ -375,7 +376,7 @@ class PgAcceptanceRunner:
             expected_mounts[str(source / 'pg-acceptance-manifest.json')] = '/pg-manifest.json'
             if (row.get('Image') != image['Id'] or config.get('NetworkMode') != 'container:' + database
                 or config.get('Binds') or config.get('PortBindings') or config.get('Privileged')
-                or config.get('ReadonlyRootfs') is not True or config.get('CapDrop') != ['ALL']
+                or config.get('Init') is not True or config.get('ReadonlyRootfs') is not True or config.get('CapDrop') != ['ALL']
                 or {mount.get('Source'): mount.get('Destination') for mount in observed_mounts if mount.get('Type') == 'bind'} != expected_mounts
                 or any(mount.get('RW') is not False for mount in observed_mounts if mount.get('Type') == 'bind')
                 or any(mount.get('Type') not in {'bind', 'tmpfs'} for mount in observed_mounts)):
