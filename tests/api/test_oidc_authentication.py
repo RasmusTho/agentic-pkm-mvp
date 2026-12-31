@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import threading
@@ -30,6 +31,7 @@ from app.api.agent_sso import (
     AgentSignIn,
     SigningKeys,
     TokenRefused,
+    _usable_keys,
     fetch_key_set,
 )
 from app.api.app import app as product_app
@@ -46,7 +48,6 @@ API_KEY = "configured-key"
 
 _RSA = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 _OTHER = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-_WEAK = rsa.generate_private_key(public_exponent=65537, key_size=1024)
 _EC = ec.generate_private_key(ec.SECP256R1())
 
 
@@ -59,7 +60,6 @@ KEY_SET = {
     "keys": [
         _public(_RSA, "k1", "RS256"),
         _public(_EC, "k2", "ES256"),
-        _public(_WEAK, "weak", "RS256"),
         {"kty": "oct", "kid": "shared", "alg": "HS256", "k": "c2hhcmVkLXNlY3JldC1zaGFyZWQtc2VjcmV0LTMyYg"},
     ]
 }
@@ -195,7 +195,6 @@ def test_token_validation_matrix(client) -> None:
         "altered signature": ".".join([head, body, signature[::-1]]),
         "unknown key id": _token(kid="k9"),
         "no key id": _token(kid=None),
-        "weak key": _token(key=_WEAK, kid="weak"),
         "unsigned": unsigned,
         "shared secret": _token(key="shared-secret-shared-secret-32b", kid="shared", algorithm="HS256"),
         "algorithm other than the key's": _token(algorithm="RS512"),
@@ -456,6 +455,14 @@ def test_one_bad_key_does_not_disable_the_others(client, provider) -> None:
     assert client.get("/search", headers=_bearer(_token())).status_code == 200
     for kid in ("p", "enc"):
         assert client.get("/search", headers=_bearer(_token(key=_OTHER, kid=kid))).status_code == 401
+
+
+def test_a_short_rsa_key_is_not_usable() -> None:
+    # Only the public half of a 1024-bit key: an odd modulus with the top bit set.
+    modulus = base64.urlsafe_b64encode(b"\xff" * 128).rstrip(b"=").decode()
+    short = {**KEY_SET["keys"][0], "kid": "short", "n": modulus}
+    assert jwt.PyJWK(short).key.key_size == 1024
+    assert set(_usable_keys({"keys": [short, *KEY_SET["keys"]]})) == {"k1", "k2"}
 
 
 def test_a_websocket_with_a_token_is_closed(client) -> None:
