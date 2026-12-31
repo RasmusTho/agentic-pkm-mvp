@@ -2408,6 +2408,7 @@ def test_pg_acceptance_handoff_preserves_required_coverage() -> None:
     assert pytest_arguments()[pytest_arguments().index('-m') + 1] == 'pg'
     nightly = INTEGRATION_NIGHTLY_WORKFLOW.read_text(encoding="utf-8")
     assert "python -m app.ops.pg_acceptance --ci --nightly" in nightly
+    assert "tests/stores/test_capabilities_matrix.py::test_pg_store_capabilities" in NIGHTLY_SELECTORS
     assert "tests/migrations/test_heimdal_raw_representation_migration.py" in NIGHTLY_SELECTORS
     assert "tests/heimdal/test_entity_review_operation_journal.py" in NIGHTLY_SELECTORS
     assert "tests/migrations/test_entity_review_operation_journal_schema_parity.py" in NIGHTLY_SELECTORS

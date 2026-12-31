@@ -150,6 +150,7 @@ NIGHTLY_SELECTORS = (
     'tests/stores/test_multi_vault_store_reset_scope.py',
     'tests/stores/test_pg_truncate_reset.py',
     'tests/stores/test_pg_vector_index.py',
+    'tests/stores/test_capabilities_matrix.py::test_pg_store_capabilities',
     'tests/stores/test_store_contract_pg.py',
     'tests/stores/test_vector_generation_identity.py',
     'tests/retrieval/test_pg_generation_contract.py',
