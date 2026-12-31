@@ -15,6 +15,7 @@ read paths plus the lease semantics the exclusion invariant depends on.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import uuid
 from collections.abc import Iterator
@@ -64,7 +65,8 @@ def scratch_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[Config]:
         pytest.skip("DATABASE_URL/DB_DSN not configured")
     admin_dsn = resolve_dsn(explicit_dsn)
     admin_database = conninfo_to_dict(admin_dsn).get("dbname", "")
-    if admin_database != "app_test" and not admin_database.startswith("scratch_"):
+    # A PG acceptance shard names its own scratch database app_test_<n>.
+    if not re.fullmatch(r"app_test(_\d+)?", admin_database) and not admin_database.startswith("scratch_"):
         pytest.skip("YSS-06 Postgres tests require an explicit app_test or scratch admin database")
     try:
         with psycopg.connect(admin_dsn, connect_timeout=2):

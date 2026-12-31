@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from ipaddress import ip_address
 from pathlib import Path
@@ -59,7 +60,7 @@ def _is_allowed_scratch_admin_dsn(dsn: str) -> bool:
     return (host == "127.0.0.1" and port == "15433" and database == "app_dev") or (
         host in {"localhost", "127.0.0.1"}
         and port in {"5432", "15434"}
-        and database == "app_test"
+        and re.fullmatch(r"app_test(_\d+)?", database or "") is not None  # or a PG acceptance shard
     )
 
 

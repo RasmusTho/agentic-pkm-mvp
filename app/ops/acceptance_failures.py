@@ -102,7 +102,7 @@ def assemble(output: bytes | str, prefix: str, *, identity: dict[str, str], outc
     """Build one bounded report. The container is not trusted, so every field is checked again."""
     text = output.decode(errors='replace') if isinstance(output, bytes) else output
     failures: list[dict[str, Any]] = []
-    running: str | None = None
+    running: list[str] = []  # one per shard at most
     started = finished = count = rejected = 0
     for line in text.splitlines():
         if not line.startswith(prefix):
@@ -115,9 +115,12 @@ def assemble(output: bytes | str, prefix: str, *, identity: dict[str, str], outc
                 row.get('node') is None or safe_node(row.get('node')) == row.get('node')):
             rejected += 1
         elif row.get('kind') == 'started' and set(row) == {'kind', 'node'}:
-            started, running = started + 1, row['node'] or 'unnamed'
+            started += 1
+            running.append(row['node'] or 'unnamed')
         elif row.get('kind') == 'finished' and set(row) == {'kind', 'node'}:
-            finished, running = finished + 1, None
+            finished += 1
+            if (name := row['node'] or 'unnamed') in running:
+                running.remove(name)
         elif row.get('kind') == 'failure' and isinstance(row.get('phase'), str) \
                 and isinstance(row.get('class'), str) and (failure := _failure(row)) is not None:
             count += 1
@@ -125,11 +128,12 @@ def assemble(output: bytes | str, prefix: str, *, identity: dict[str, str], outc
                 failures.append(failure)
         else:
             rejected += 1
-    if running is not None:
-        # First, because it is what ended the run.
-        count += 1
-        failures = [{'node': None if running == 'unnamed' else running, 'phase': None,
-                     'class': _ended_class(text, outcome, state), 'exception': None},
+    if running:
+        # First, because they are what ended the run or their shard.
+        count += len(running)
+        ended = _ended_class(text, outcome, state)
+        failures = [*({'node': None if name == 'unnamed' else name, 'phase': None,
+                       'class': ended, 'exception': None} for name in running),
                     *failures][:MAX_FAILURES]
     code = (state or {}).get('ExitCode')
     return {

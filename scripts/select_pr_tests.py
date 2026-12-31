@@ -454,6 +454,7 @@ HEAVY_PR_DEFERRED_TARGETS: dict[str, tuple[str, ...]] = {
         "app/ops/host_secret_contract.py",
         "app/ops/host_secret_controller.py",
         "app/ops/native_source_bootstrap.py",
+        "app/ops/pg_acceptance.py",
         "app/ops/pg_acceptance_runner.py",
         "app/ops/postgres_deploy_host.py",
         "app/ops/postgres_deploy_linux.py",
@@ -503,6 +504,15 @@ HEAVY_PR_DEFERRED_TARGETS: dict[str, tuple[str, ...]] = {
         "scripts/start_full_system.sh",
     ),
 }
+
+# The Builder System PG selection has no other PR home (`Unit tests (not pg)` deselects it).
+# `.github/workflows/postmerge-builderops-pg.yml` runs it on a PR only for these paths (#6813).
+BUILDEROPS_PG_TRIGGERS = (
+    "app/builderops/",
+    "tests/builderops/",
+    "app/ops/pg_acceptance.py",
+    ".github/workflows/postmerge-builderops-pg.yml",
+)
 
 SCOPED_DEPLOY_PARALLEL_ROOTS = ("tests/deploy", "tests/scripts")
 SCOPED_DEPLOY_SERIAL_ROOT = "tests/ops"
@@ -2513,7 +2523,9 @@ def select_tests(
         else CI_INTEGRITY_TARGETS if test_only
         else ALWAYS_TARGETS
     )
-    if any(path in {"app/ops/acceptance_memory.py", "app/ops/pg_acceptance_runner.py"} for path in paths):
+    if any(path in {
+        "app/ops/acceptance_memory.py", "app/ops/pg_acceptance.py", "app/ops/pg_acceptance_runner.py",
+    } for path in paths):
         # These ops-owned modules control real deploy acceptance containers;
         # retain their deployment tests even in a source-only change.
         targets.append("tests/deploy")
@@ -2705,6 +2717,12 @@ def requires_runtime_checks(changed_files: list[str]) -> bool:
     )
 
 
+def requires_builderops_pg(changed_files: list[str]) -> bool:
+    """Whether a PR runs the Builder System PG selection; an unknown diff does."""
+    paths = [path for path in (_normalize(item) for item in changed_files) if path]
+    return not paths or any(path.startswith(BUILDEROPS_PG_TRIGGERS) for path in paths)
+
+
 def _write_github_output(path: str, selection: Selection, *, runtime_checks: bool = True) -> None:
     output = Path(path)
     partitions = scoped_deploy_partitions(selection)
@@ -2745,6 +2763,11 @@ def main() -> int:
         action="store_true",
         help="Print the heavy targets the post-merge/nightly heavy-tests workflow runs, then exit.",
     )
+    parser.add_argument(
+        "--builderops-pg-output",
+        default="",
+        help="Only write whether this diff runs the Builder System PG selection to this GITHUB_OUTPUT path.",
+    )
     args = parser.parse_args()
 
     if args.print_heavy_targets:
@@ -2763,6 +2786,13 @@ def main() -> int:
             changed = []  # Unknown diff requires the full suite, never a partial plan.
             deleted = frozenset()
             locked = None
+
+    if args.builderops_pg_output:
+        required = "true" if requires_builderops_pg(changed) else "false"
+        with Path(args.builderops_pg_output).open("a", encoding="utf-8") as handle:
+            handle.write(f"builderops_pg={required}\n")
+        print(f"builderops_pg={required}")
+        return 0
 
     selection = select_tests(changed, baseline=locked[0] if locked else None, deleted_files=deleted)
     if not selection.full_suite:

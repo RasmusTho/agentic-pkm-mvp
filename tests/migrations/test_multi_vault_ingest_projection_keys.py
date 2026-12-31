@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from ipaddress import ip_address
 from pathlib import Path
@@ -61,7 +62,9 @@ def _is_allowed_scratch_admin_dsn(dsn: str) -> bool:
         if host == "127.0.0.1" and hostaddr != "127.0.0.1":
             return False
     return (host == "127.0.0.1" and port == "15433" and database == "app_dev") or (
-        host in {"localhost", "127.0.0.1"} and port == "5432" and database == "app_test"
+        host in {"localhost", "127.0.0.1"}
+        and port == "5432"
+        and re.fullmatch(r"app_test(_\d+)?", database or "") is not None  # or a PG acceptance shard
     )
 
 
@@ -70,6 +73,8 @@ def _is_allowed_scratch_admin_dsn(dsn: str) -> bool:
     (
         ("postgresql://app:x@127.0.0.1:15433/app_dev", True),
         ("postgresql://app:x@localhost:5432/app_test", True),
+        ("postgresql://app:x@localhost:5432/app_test_1", True),
+        ("postgresql://app:x@localhost:5432/app_test_prod", False),
         ("postgresql://app:x@localhost:5432/app_test?hostaddr=127.0.0.1", True),
         ("postgresql://app:x@127.0.0.1:15432/app", False),
         ("postgresql:///app_test", False),
