@@ -1233,6 +1233,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/components/reasoning",
             "tests/index/test_identity_migration.py",
             "tests/agents/test_set_evaluator.py",
+            "tests/agents/pilot_agent/test_pilot_agent_reason_node.py",
             "tests/llm",
             "tests/cli/test_embed_probe.py",
             "tests/eval",
@@ -1652,6 +1653,8 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
         {
             "app/components/dispatch_failure.py",
             "app/components/reasoning/facade.py",
+            "app/agents/pilot_agent/nodes/reason.py",
+            "tests/agents/pilot_agent/test_pilot_agent_reason_node.py",
             # The Product embedding probe now resolves clients through the LLM
             # fabric; keep the CLI entrypoint on the same focused coverage.
             "app/cli/embed_probe.py",
