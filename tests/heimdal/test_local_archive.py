@@ -383,6 +383,53 @@ def test_api_startup_explicitly_rebinds_returned_volume_proof(
         raw_store.revoke_cold_archive_binding()
 
 
+@pytest.mark.parametrize(
+    ("channel_config", "ambient", "expected_level"),
+    [
+        (None, None, "INFO"),
+        ("# comment\nVAULT_ROOT=/vault\nexport CHANNEL=prod\n", None, "INFO"),
+        ("HEIMDAL_ARCHIVE_METADATA_FILE=/missing/archive.json\n", None, "ERROR"),
+        ("export HEIMDAL_ARCHIVE_METADATA_FILE=/missing/archive.json\n", None, "ERROR"),
+        ("HEIMDAL_ARCHIVE_METADATA_FILE=\n", None, "ERROR"),
+        ("not an assignment\n", None, "ERROR"),
+        (None, "/missing/archive.json", "ERROR"),
+        ("broken-symlink", None, "ERROR"),
+    ],
+)
+def test_api_startup_logs_error_only_when_cold_volume_is_declared(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    channel_config: str | None,
+    ambient: str | None,
+    expected_level: str,
+) -> None:
+    from app.api import app as api_app
+
+    config_path = tmp_path / ".env.prod.local"
+    if channel_config == "broken-symlink":
+        config_path.symlink_to(tmp_path / "missing.env")
+    elif channel_config is not None:
+        config_path.write_text(channel_config, encoding="utf-8")
+    monkeypatch.setenv("PKM_ENVIRONMENT", "prod")
+    monkeypatch.setenv("PKM_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.delenv("HEIMDAL_ARCHIVE_METADATA_FILE", raising=False)
+    if ambient is not None:
+        monkeypatch.setenv("HEIMDAL_ARCHIVE_METADATA_FILE", ambient)
+    bound: list[object] = []
+    monkeypatch.setattr(
+        raw_store, "configure_cold_archive_root", lambda *args, **_kwargs: bound.append(args)
+    )
+    monkeypatch.setattr(api_app.logger, "propagate", True)
+
+    with caplog.at_level("INFO", logger=api_app.logger.name):
+        api_app._run_cold_volume_startup_binding()
+
+    records = [r for r in caplog.records if "cold" in r.getMessage()]
+    assert [r.levelname for r in records] == [expected_level]
+    assert bound == []
+
+
 def test_verified_archive_receipt_precedes_hot_retirement(tmp_path: Path) -> None:
     record, now = _eligible(_insert(b"verified-archive"))
     archive_root = tmp_path / "mounted-cold"
