@@ -26,7 +26,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.meeting_context.note_review import NoteAcceptRequest, NoteProposalRequest
-from app.meeting_context.capture_controller import MeetingCaptureStartRequest
+from app.meeting_context.capture_controller import (
+    MeetingCaptureStartRequest,
+    MeetingFinalizeRequest,
+)
 from app.meeting_context.sidecar_cards import MeetingQuestionRequest
 
 import app.api.routes.canvas as canvas_module
@@ -5806,7 +5809,9 @@ def start_companion_meeting_capture(
 
 
 @router.post("/meeting-capture/finalize")
-def finalize_companion_meeting_capture(request: Request) -> dict[str, Any]:
+def finalize_companion_meeting_capture(
+    request: Request, req: MeetingFinalizeRequest | None = None
+) -> dict[str, Any]:
     """Write a stopped meeting's transcript under governed authority (#6770).
 
     The transcript is written only when the Companion's selected vault is the meeting's own
@@ -5843,7 +5848,11 @@ def finalize_companion_meeting_capture(request: Request) -> dict[str, Any]:
                     },
                 ) from exc
     try:
-        status = MEETING_CAPTURE.finalize(vault_binding_id=binding_id, authorize=authorize)
+        status = MEETING_CAPTURE.finalize(
+            vault_binding_id=binding_id,
+            authorize=authorize,
+            meeting_id=req.meeting_id if req is not None else None,
+        )
     except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
         raise _meeting_capture_refusal(exc) from exc
     return {"capture": jsonable_encoder(status)}

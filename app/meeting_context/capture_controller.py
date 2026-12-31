@@ -20,6 +20,8 @@ The controller owns at most one live desktop meeting per process. It joins the S
   off. **Finalize** then writes the transcript only inside the host's governed write window
   (``authorize``) for the meeting's own binding; without it nothing is written and finalize stays
   available. The controller never authorizes a write itself.
+- **Unsaved meetings** (#7168): a closed meeting whose transcript is not saved never blocks the next
+  start. It is set aside, listed in the status and saved later by its id, for its own binding only.
 """
 
 from __future__ import annotations
@@ -103,6 +105,14 @@ class MeetingMetadataUpdate(BaseModel):
 
 def default_meeting_title(now: datetime | None = None) -> str:
     return f"Möte {(now or datetime.now()).strftime('%Y-%m-%d %H:%M')}"
+
+
+class MeetingFinalizeRequest(BaseModel):
+    """Which stopped meeting to save; the current one when no id is given."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    meeting_id: str | None = Field(default=None, max_length=64)
 
 
 class MeetingCaptureControlError(RuntimeError):
@@ -221,7 +231,7 @@ class _Meeting:
 
 
 class MeetingCaptureController:
-    """At most one desktop meeting per process, controlled from the host."""
+    """At most one capturing meeting per process, controlled from the host."""
 
     def __init__(
         self,
@@ -237,6 +247,8 @@ class MeetingCaptureController:
         self._run_pump = run_pump
         self._lock = threading.RLock()
         self._meeting: _Meeting | None = None
+        #: Closed meetings that a later start set aside before their transcript was saved.
+        self._unsaved: dict[str, _Meeting] = {}
 
     # -- read ------------------------------------------------------------------------------
 
@@ -244,14 +256,20 @@ class MeetingCaptureController:
         # No controller lock: a status read never waits for a stop that is draining ASR.
         meeting = self._meeting
         if meeting is None:
-            return {"active": False, "state": CaptureState.IDLE.value, "controls": ["start"]}
+            return {
+                "active": False,
+                "state": CaptureState.IDLE.value,
+                "unsaved_meetings": [],
+                "controls": ["start"],
+            }
         capture = meeting.capture.status()
         finalized = meeting.finalization is not None
         controls = list(capture.controls)
         if finalized:
             controls = ["start"]
         elif meeting.closed:
-            controls = ["finalize"]  # write the transcript with the host's authority
+            # Write the transcript with the host's authority, now or after the next meeting.
+            controls = ["finalize", "start"]
         elif capture.state is CaptureState.STOPPED:
             controls = ["stop"]  # the microphone is off; closing the session can be retried
         return {
@@ -274,6 +292,10 @@ class MeetingCaptureController:
             "admitted_segments": meeting.session.admitted_segments,
             "closed": meeting.closed,
             "finalization": meeting.finalization,
+            "unsaved_meetings": [
+                {"meeting_id": unsaved_id, "title": unsaved.session.metadata.title}
+                for unsaved_id, unsaved in list(self._unsaved.items())
+            ],
             "controls": controls,
         }
 
@@ -285,12 +307,13 @@ class MeetingCaptureController:
         """The current title of ``meeting_id`` while this controller still holds it."""
         meeting = self._meeting
         if meeting is None or meeting.session.session_id != meeting_id:
-            return None
-        return meeting.session.metadata.title or None
+            meeting = self._unsaved.get(meeting_id)
+        return (meeting.session.metadata.title or None) if meeting is not None else None
 
     def is_active(self) -> bool:
+        """Whether a meeting may still capture or process audio, which rules out a new start."""
         with self._lock:
-            return self._meeting is not None and self._meeting.finalization is None
+            return self._meeting is not None and not self._meeting.closed
 
     # -- control ---------------------------------------------------------------------------
 
@@ -377,6 +400,9 @@ class MeetingCaptureController:
                 source=source,
                 audio_input=audio_input,
             )
+            previous = self._meeting
+            if previous is not None and previous.finalization is None:
+                self._unsaved[previous.session.session_id] = previous
             self._meeting = meeting
             self._start_pump(meeting)
             return self.status()
@@ -505,15 +531,24 @@ class MeetingCaptureController:
             return self.status()
 
     def finalize(
-        self, *, vault_binding_id: str | None, authorize: Authorize | None
+        self,
+        *,
+        vault_binding_id: str | None,
+        authorize: Authorize | None,
+        meeting_id: str | None = None,
     ) -> dict[str, Any]:
-        """Write the closed meeting's transcript inside the host's governed window.
+        """Write a closed meeting's transcript inside the host's governed window.
 
-        Only an ``authorize`` for the meeting's own vault binding is accepted; anything else
-        writes nothing and leaves ``finalize`` available.
+        ``meeting_id`` names the current meeting or one set aside unsaved; the default is the
+        current one. Only an ``authorize`` for the meeting's own vault binding is accepted;
+        anything else writes nothing and leaves ``finalize`` available.
         """
         with self._lock:
             meeting = self._meeting
+            if meeting_id is not None and (
+                meeting is None or meeting.session.session_id != meeting_id
+            ):
+                meeting = self._unsaved.get(meeting_id)
             if meeting is None or meeting.finalization is not None or not meeting.closed:
                 raise MeetingCaptureControlError(
                     "meeting_not_closed", "Stop the meeting before saving its transcript."
@@ -528,6 +563,7 @@ class MeetingCaptureController:
                 vault_binding_id=meeting.vault_binding_id,
                 authorize=authorize,
             )
+            self._unsaved.pop(meeting.session.session_id, None)
             return self.status()
 
     # -- internals -------------------------------------------------------------------------
@@ -601,6 +637,7 @@ __all__ = [
     "MeetingCaptureControlError",
     "MeetingCaptureStartRequest",
     "MeetingCaptureController",
+    "MeetingFinalizeRequest",
     "MeetingMetadataUpdate",
     "default_meeting_title",
     "QueuedSessionSink",
