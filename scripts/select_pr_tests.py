@@ -1598,6 +1598,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "settings": frozenset({
         "tests/architecture/test_database_inputs.py",
         "tests/architecture/test_settings_single_location.py",
+        "tests/architecture/test_tuning_owner.py",
         "tests/db/test_dsn.py",
     }),
     # Audit ownership spans the shared sink, compatibility exports, and its

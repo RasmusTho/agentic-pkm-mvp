@@ -13,6 +13,7 @@ import pytest
 
 from app.instance import context_settings
 from app.instance.context_bound_read import ContextBoundReadRoot
+from app.retrieval import hybrid
 from app.retrieval.hybrid import get_store, hybrid_search
 from app.retrieval.tuning import (
     RetrievalTuningError,
@@ -42,6 +43,8 @@ _TUNING_ENV = (
 def _isolate_tuning(monkeypatch: pytest.MonkeyPatch):
     for key in _TUNING_ENV:
         monkeypatch.delenv(key, raising=False)
+    # The seeded two-dimensional documents must not stay in the process-wide store.
+    monkeypatch.setattr(hybrid, "_STORE", hybrid.MemoryHybridStore())
     reset_retrieval_tuning_cache()
     yield
     reset_retrieval_tuning_cache()
