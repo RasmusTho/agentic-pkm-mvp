@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -43,7 +44,10 @@ TOKEN_RE = re.compile(r"^(?:linux|darwin|docker):[0-9a-f]{64}$")
 PYTHON_RE = re.compile(r"^python(?:3(?:\.\d+)*)?$")
 PF_KTHREAD = 0x00200000
 LINUX_PROCESS_READ_ATTEMPTS = 3
-LINUX_CENSUS_ATTEMPTS = 3
+# Containers stopped just before the census leave a short burst of exiting
+# processes. Wait it out (about five seconds) instead of refusing the deploy.
+LINUX_CENSUS_ATTEMPTS = 20
+LINUX_CENSUS_RETRY_SECONDS = 0.25
 LINUX_DEAD_STATES = frozenset({"X", "x", "Z"})
 LINUX_PROCESS_STATES = frozenset({"D", "I", "K", "P", "R", "S", "T", "W", "X", "Z", "t", "x"})
 
@@ -1624,7 +1628,9 @@ def _enumerate_linux(*, boot_id: str) -> list[ProcessRecord]:
         "INSTANCE_STATE_INVENTORY_TEST_PROC_LIST_READY_FD",
         "INSTANCE_STATE_INVENTORY_TEST_PROC_LIST_CONTINUE_FD",
     )
-    for _attempt in range(LINUX_CENSUS_ATTEMPTS):
+    for attempt in range(LINUX_CENSUS_ATTEMPTS):
+        if attempt:
+            time.sleep(LINUX_CENSUS_RETRY_SECONDS)
         try:
             pids = sorted(
                 int(item.name) for item in Path("/proc").iterdir() if item.name.isdigit()
