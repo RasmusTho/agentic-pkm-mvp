@@ -141,7 +141,10 @@ class DockerBoundary:
                                'Memory': (int(arguments[arguments.index('--memory') + 1])
                                           if '--memory' in arguments else 0) + int(self.fault == 'memory_mismatch'),
                                'MemorySwap': int(arguments[arguments.index('--memory-swap') + 1])
-                                             if '--memory-swap' in arguments else 0},
+                                             if '--memory-swap' in arguments else 0,
+                               'CpuShares': (int(arguments[arguments.index('--cpu-shares') + 1])
+                                             if '--cpu-shares' in arguments else 0)
+                                            - int(self.fault == 'cpu_mismatch_' + name.rsplit('-', 1)[1])},
             }
             return identifier.encode()
         if arguments[0] == 'rm':
@@ -199,6 +202,30 @@ def _native_source_absent(monkeypatch, channel, operation_id):
         assert kwargs == {'timeout': 15}
         return ''
     monkeypatch.setattr(linux, '_command', command)
+
+
+@pytest.mark.parametrize('mismatch', [None, 'db', 'tests'])
+def test_acceptance_containers_carry_the_fixed_cpu_weight(tmp_path, monkeypatch, mismatch):
+    runner, boundary, _sha, _operation_id = _runner(tmp_path, monkeypatch)
+    if mismatch is None:
+        assert runner.verify()['result'] == 'passed'
+    else:
+        boundary.fault = 'cpu_mismatch_' + mismatch
+        with pytest.raises(profile.PgAcceptanceError):
+            runner.verify()
+    commands = [arguments for arguments, _timeout in boundary.commands]
+    created = {arguments[arguments.index('--name') + 1].rsplit('-', 1)[1]: arguments
+               for arguments in commands if arguments[0] == 'create'}
+    assert set(created) == ({'db'} if mismatch == 'db' else {'db', 'tests'})
+    for arguments in created.values():
+        # The flag must precede the image, or Docker passes it to the container.
+        assert arguments[arguments.index('--cpu-shares') + 1] == '8192'
+        image = next(i for i, value in enumerate(arguments) if value in {runner.image, runner_module.POSTGRES_IMAGE})
+        assert arguments.index('--cpu-shares') < image
+    # A mismatched container is refused before it starts, and always removed.
+    starts = [arguments for arguments in commands if arguments[0] == 'start']
+    assert len(starts) == {None: 2, 'db': 0, 'tests': 1}[mismatch]
+    assert boundary.containers == {}
 
 
 @pytest.mark.parametrize('fault', [None, 'timeout', 'incomplete', 'dependency', 'provision', 'profile', 'resource', 'image'])

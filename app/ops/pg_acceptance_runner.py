@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from app.ops.acceptance_durations import assemble_and_retain
 from app.ops import acceptance_failures
-from app.ops.acceptance_memory import AcceptanceMemoryPolicy
+from app.ops.acceptance_memory import AcceptanceMemoryPolicy, cpu_weight_applied, cpu_weight_args
 from app.ops.pg_acceptance import (
     DURATION_PREFIX, FAILURE_PREFIX, IMAGE_REPOSITORY, POSTGRES_IMAGE, PROFILE_DEADLINE, SELECTORS, SELECTION_HASH,
     PgAcceptanceDeadlineExceeded, PgAcceptanceError, identity, require_pass,
@@ -293,12 +293,15 @@ class PgAcceptanceRunner:
         )
         identifier = self._docker('create', '--name', self.name + '-' + suffix,
                                   *labels, '--log-driver', 'json-file', '--log-opt', 'max-size=50m',
-                                  '--log-opt', 'max-file=3',
+                                  '--log-opt', 'max-file=3', *cpu_weight_args(),
                                   *(limit.docker_args() if limit is not None else []), *arguments).decode().strip()
         row = self._owned(suffix)
         if row is None or row['Id'] != identifier or (limit is not None and not limit.applied(row.get('HostConfig'))):
             if limit is not None:
                 logging.getLogger(__name__).error('acceptance_memory_limit_unqualified profile=pg container=%s', suffix)
+            raise PgAcceptanceError()
+        if not cpu_weight_applied(row.get('HostConfig')):
+            logging.getLogger(__name__).error('acceptance_cpu_weight_unqualified profile=pg container=%s', suffix)
             raise PgAcceptanceError()
         return identifier
 
