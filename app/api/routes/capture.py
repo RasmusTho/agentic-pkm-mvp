@@ -57,6 +57,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.routes.ingest_binding import ingest_binding_status
+from app.auth import agent_identity
 from app.api.request_governed_write import governed_context_write, require_capture_context
 from app.instance.context_bound_write import context_bound_write_window, require_selected_targets
 from app.instance.context_bound_read import ContextBoundReadError, resolve_context_read_roots
@@ -339,6 +340,7 @@ def _capture_to_inbox(
 ) -> CaptureResponse | JSONResponse:
     """Append a capture to the vault inbox note through the governed pipeline."""
     trace_id = getattr(request.state, "trace_id", None) or new_trace_id()
+    agent = agent_identity(request)
     if context is None:
         reject_scoped_vault_mutation(request)
         if req.target_binding_id is not None:
@@ -514,6 +516,7 @@ def _capture_to_inbox(
                         "decision_token_id": grant.decision_token.token_id,
                         "authority_receipt_id": authority_receipt.receipt_id,
                         "governed_write": governed_write,
+                        **({"agent": agent.name} if agent is not None else {}),
                     },
                     trace_id=trace_id,
                 )
