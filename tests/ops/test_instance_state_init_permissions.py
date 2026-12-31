@@ -275,9 +275,14 @@ def test_concurrent_heartbeat_initializers_do_not_overwrite_each_other(
         return original_replace(*args, **kwargs)
 
     def observe_flock(*args):
-        if replacing.is_set():
-            second_lock.set()
-        return original_flock(*args)
+        # Let the first initializer go on only after the second one has tried
+        # the lock. Signalled earlier, the first could release it in between.
+        contending = replacing.is_set()
+        try:
+            return original_flock(*args)
+        finally:
+            if contending:
+                second_lock.set()
 
     monkeypatch.setattr(os, "replace", observe_replace)
     monkeypatch.setattr(migration.fcntl, "flock", observe_flock)
