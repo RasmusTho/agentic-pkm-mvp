@@ -117,6 +117,7 @@ def test_synthesize_refuses_missing_local_provider(
 ) -> None:
     monkeypatch.delenv("TTS_PIPER_COMMAND", raising=False)
     monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("app.tts.providers._piper_python_available", lambda: False)
 
     resp = client.post("/api/companion/tts/synthesize", json={"text": "Hej världen."})
 

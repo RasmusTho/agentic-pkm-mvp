@@ -95,6 +95,29 @@ def test_each_sentence_uses_its_language_voice(tmp_path: Path, monkeypatch) -> N
     assert "English" in calls[1][0]
 
 
+def test_repeated_sentence_is_synthesized_once_and_heard_every_time(tmp_path: Path, monkeypatch) -> None:
+    # The briefing reads its first item as preview and again in its section.
+    from app.tts.service import synthesize_tts
+
+    config = _config(tmp_path)
+    text = "Du har ett möte. Review the plan. Du har ett möte. Then rest. Review the plan."
+    frames = {"Du har ett möte.": 100, "Review the plan.": 20, "Then rest.": 3}
+    calls: list[str] = []
+
+    def fake_synthesize(seg_text: str, voice: TTSVoice, output_path: Path, *, rate: float = 1.0) -> None:
+        calls.append(seg_text)
+        _write_wav(output_path, framerate=24000, num_frames=frames[seg_text])
+
+    monkeypatch.setattr("app.tts.service.synthesize_with_voice", fake_synthesize)
+
+    result = synthesize_tts(text=text, config=config)
+
+    assert result["state"] == "generated"
+    assert calls == ["Du har ett möte.", "Review the plan.", "Then rest."]
+    with wave.open(str(config.audio_cache_dir / f"{result['cache_key']}.wav"), "rb") as wav:
+        assert wav.getnframes() == 100 + 20 + 100 + 3 + 20
+
+
 def test_multi_provider_concatenation_normalizes_sample_rate(tmp_path: Path) -> None:
     # Segments produced at different provider sample rates concatenate into one
     # WAV at a single common rate without corruption.

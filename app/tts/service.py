@@ -97,11 +97,18 @@ def _synthesize_mixed(
         with tempfile.TemporaryDirectory(prefix="tts-mixed-") as tmp:
             tmp_dir = Path(tmp)
             part_paths: list[Path] = []
+            # A repeated sentence is synthesized once and joined every time it
+            # occurs; the briefing always repeats its first item.
+            spoken: dict[tuple[str, str], Path] = {}
             for index, (segment, voice) in enumerate(zip(segments, voices)):
-                part_path = tmp_dir / f"segment-{index:04d}.wav"
-                synthesize_with_voice(str(segment["text"]), voice, part_path, rate=rate)
-                if not part_path.exists() or part_path.stat().st_size == 0:
-                    return _unavailable(plan, "provider_did_not_write_audio")
+                sentence = (voice.language, str(segment["text"]))
+                part_path = spoken.get(sentence)
+                if part_path is None:
+                    part_path = tmp_dir / f"segment-{index:04d}.wav"
+                    synthesize_with_voice(sentence[1], voice, part_path, rate=rate)
+                    if not part_path.exists() or part_path.stat().st_size == 0:
+                        return _unavailable(plan, "provider_did_not_write_audio")
+                    spoken[sentence] = part_path
                 part_paths.append(part_path)
             concatenate_wavs(part_paths, output_path)
     except Exception as exc:
