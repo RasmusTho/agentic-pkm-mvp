@@ -106,6 +106,40 @@ def test_stop_signal_ends_without_restart(tmp_path: Path, signum: signal.Signals
     assert len(runs.read_text().splitlines()) == 1
 
 
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_stop_signal_around_the_fork_is_not_lost(tmp_path: Path, when: str) -> None:
+    """A stop just before the signals are held starts nothing; one just after reaches the child."""
+    runs = tmp_path / "runs"
+    program = f"""
+import os, signal, sys, time
+from pathlib import Path
+from app.cli.process_restart import run_with_restart
+hold = signal.pthread_sigmask
+sent = []
+
+def patched(how, signals):
+    first = how == signal.SIG_BLOCK and not sent
+    if first and {when!r} == "before":
+        sent.append(os.kill(os.getpid(), signal.SIGTERM))
+    previous = hold(how, signals)
+    if first and {when!r} == "after":
+        sent.append(os.kill(os.getpid(), signal.SIGTERM))
+    return previous
+
+signal.pthread_sigmask = patched
+
+def target():
+    Path(sys.argv[1]).write_text("started")
+    time.sleep(60)
+
+run_with_restart("probe", target)
+"""
+    done = subprocess.run([sys.executable, "-c", program, str(runs)], timeout=40, check=False)
+    assert done.returncode == 128 + signal.SIGTERM
+    if when == "before":
+        assert not runs.exists()
+
+
 def test_clean_exit_is_not_restarted(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     process = _start(runs, "pass")

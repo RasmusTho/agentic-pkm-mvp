@@ -14,6 +14,7 @@ import signal
 import sys
 import time
 import traceback
+from contextlib import suppress
 from types import FrameType
 from typing import Callable, NoReturn
 
@@ -69,7 +70,9 @@ def run_with_restart(
         nonlocal stopping
         stopping = signum
         if child is not None:
-            os.kill(child, signum)
+            # It may have ended on its own just before the signal.
+            with suppress(ProcessLookupError):
+                os.kill(child, signum)
 
     previous = {item: signal.signal(item, stop) for item in _STOP_SIGNALS}
     delay = first_delay
@@ -77,8 +80,12 @@ def run_with_restart(
         while stopping is None:
             started = time.monotonic()
             # Hold stop signals across the fork so none can fall between the
-            # two processes.
+            # two processes. One that came just before is seen here; a later
+            # one is delivered once the child is known.
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+            if stopping is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                break
             # Keep the child's collector from copying the shared pages.
             gc.freeze()
             pid = os.fork()
