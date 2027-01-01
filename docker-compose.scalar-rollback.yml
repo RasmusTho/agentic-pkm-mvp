@@ -109,6 +109,11 @@ services:
       VAULT_ROOT_TEST: /app/selected-vault
       WATCHER_VAULT_PATH: /app/selected-vault
       API_HEALTHCHECK_URL: http://127.0.0.1:8000/readyz
+      # instance-state is read-only here, so these stores stay inside the container.
+      AGENT_MEMORY_STATE_DIR: ""
+      PROVISIONAL_MEMORY_RECEIPTS_PATH: ""
+      PANEL_STAGING_DB_PATH: ""
+      DECLINED_LEDGER_PATH: ""
     depends_on: !override
       scalar-rollback-guard:
         condition: service_completed_successfully

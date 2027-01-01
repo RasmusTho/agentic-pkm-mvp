@@ -223,7 +223,9 @@ Current implementation: Companion UI read mode uses `POST /api/panel/checkbox-pr
 
 Staged proposal persistence (#1877): the staged `POST /api/panel/confirm` path now backs pending
 Panel proposals and confirm idempotency keys with additive SQLite runtime state under
-`runtime/panel/` by default. This persistence is a restart-survival layer only: recovered proposals
+`runtime/panel/` by default. In the channels, `PANEL_STAGING_DB_PATH` places it on the
+`instance-state` volume, so it also survives an installation (#7210). This persistence is a
+restart-survival layer only: recovered proposals
 remain pending, never execute on load, and still require the normal explicit confirm request,
 WriteGuard, policy/admission checks, deterministic execution, events, and receipt write. Staging
 creates no vault mutation and no durable receipt; durable receipt visibility remains a consequence

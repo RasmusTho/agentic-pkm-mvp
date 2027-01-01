@@ -20,7 +20,7 @@ from app.agent_memory.candidate import (
     validated_memory_scope_id,
 )
 from app.agent_memory.materialization import (
-    DEFAULT_MATERIALIZATION_RECEIPTS_PATH,
+    default_materialization_receipts_path,
     DEFAULT_MEMORY_DIR,
 )
 from app.agent_memory.promotion import PromotedMemory
@@ -210,7 +210,7 @@ def _resolve_vault_root(vault_root: str | Path | None) -> Path | None:
 def _resolve_outbox_path(outbox_path: str | Path | None) -> Path:
     if outbox_path is not None:
         return Path(outbox_path).expanduser()
-    return DEFAULT_MATERIALIZATION_RECEIPTS_PATH
+    return default_materialization_receipts_path()
 
 
 def _materialized_rows(

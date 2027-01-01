@@ -6,7 +6,7 @@ Authority: Canonical deployment + environment-separation contract. `docs/ENVIRON
 Temporal class: operational
 Review cadence: as deployment topology, build pipeline, or channel ports change
 Infrastructure reference review: 2026-10-21 (status ownership and stale October 3 paragraph only)
-Last reviewed: 2026-10-26 (#6342 BWS recovery transaction, repository-only; no new live host or service verification)
+Last reviewed: 2027-01-01 (#7210 state that survives an installation; repository change, checked read-only on DEV and TEST)
 Last live runtime verification: 2026-10-11 UTC (accepted native DEV/TEST activation, health/version/UI and isolated PostgreSQL verification under #5675; the earlier read-only route checks remain separate, and `prod` was not queried)
 Last verified against: `docker-compose.yaml`, `docker-compose.{dev,test,prod}.yml`, `docker-compose.{full-host-vault,legacy-vault,test-vault}.yml`, `Makefile`, `Dockerfile`, `scripts/lib/companion_ui_startup.sh`, `scripts/lib/instance_ownership_host_state.sh`, `companion-ui/companion-app/companion_ui/workspace/serve_dev_page.py`, `serve_production_page.py`, `app/auth.py`, `app/version.py`, `app/api/routes/health_contract.py`, `app/activation/ask_synthesis.py`, `config/platform/product_tars_channel_topology.v1.schema.json`, `app/ops/product_tars_channel_topology.py`, `docs/deployment/profiles/TARS_PROXMOX.md`; owner clarification for the TARS → Bob-1 / builder-system identity mapping is recorded in BuilderOps LearningSignal `lrn_20260910211500_ab12b37b`; Builder Vault dated evidence is recorded in `docs/handoffs/TARS_CHANNEL_ACCESS_MEMORY.md`, `docs/handoffs/TARS_CHANNEL_ACCESS_REPAIR_RECEIPT_2026-09-07.md`, and `docs/handoffs/TARS_DEV_WATCHER_UPGRADE_2026-09-07.md`; read-only live evidence is recorded in [MARR Issue #5618, 2026-10-03 addendum](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5618#issuecomment-5973820903); Issue #5868 and the existing-secret deployment Verify targets, which establish repository behavior only.
 Verification update (2026-10-10): repository support includes post-merge image admission and private-host dev/test orchestration under #5922. Deterministic verification establishes the orchestration, digest and migration boundaries; live activation and functional channel acceptance are recorded separately under #5675.
@@ -1430,6 +1430,47 @@ unsafe links, unexpected owners, or a source detected changing. The test overlay
 same volume at `/app/tmp-test`. Custom heartbeat paths are outside this migration.
 
 **Contract:** the `Dockerfile` bakes each such surface with `RUN mkdir -p /app/<path> && chmod 1777 /app/<path>` immediately after `COPY . .`. `chmod 1777` (world rwx + sticky bit) makes the directory writable and traversable by any uid while still preventing one uid from deleting another's files — the same property `/tmp` relies on system-wide. This is the general chokepoint for the defect class: a new root-owned runtime-writable path gets its own `mkdir -p && chmod 1777` line at that Dockerfile location rather than a bespoke per-module workaround. It applies identically to `dev`/`test`/`prod` because the image is byte-identical across channels (see the identity invariant above) — there is no per-channel variant of this fix.
+
+## What survives an installation
+
+An installation replaces the containers. Only volumes and host folders are kept, so a file under
+`/app/runtime` is gone after the next installation. The one exception is `/app/runtime/dispatcher`,
+which is a host folder.
+
+State that the user would miss belongs on the `instance-state` volume. It is private to the runtime
+user, every long-running app service mounts it, and the TEST recovery keeps it. `/app/tmp`
+(`runtime-tmp`) also survives an installation, but it is shared scratch space and the TEST recovery
+removes it. The place to resume (`LEAVE_POINT_TRACE_DB`, #7206) is there.
+
+`config/runtime.defaults.env` places these stores on `instance-state`, with the same path in every
+channel (#7210):
+
+| Setting | What it keeps |
+| --- | --- |
+| `AGENT_MEMORY_STATE_DIR` | The user's decisions about proposed memories, and the receipts for approved memories. Recall finds an approved memory only through its receipt. |
+| `PROVISIONAL_MEMORY_RECEIPTS_PATH` | Receipts for provisional memories. Recall needs them too. |
+| `PANEL_STAGING_DB_PATH` | Proposals waiting for approval, and the keys of given approvals. Both are removed after seven days. |
+| `DECLINED_LEDGER_PATH` | Suggestions that the user has dismissed. |
+
+Rules for these files:
+
+- Keep the review decisions and the materialization receipts together. Decisions without their
+  receipts make every later approval fail until someone repairs the store by hand. This is why they
+  share one setting. Do not set `AGENT_MEMORY_REVIEW_DECISION_DB` in a channel: it moves only the
+  decisions. A version from before #7210 ignores `AGENT_MEMORY_STATE_DIR` and keeps both files in the
+  container, so a PROD rollback that keeps the newer settings does not separate them.
+- Do not copy the materialization receipts to another place as ordinary files. A marker next to them
+  records the exact file. After a copy, recall still works, but new approvals are refused until
+  someone repairs the marker by hand. The same applies when the volume is restored from a file
+  backup, such as the nightly PROD copy.
+- The defaults in the code are still relative paths under `runtime/`. Runs without this settings
+  file, such as the native web acceptance run, use those.
+- The scalar rollback API mounts `instance-state` read-only, so its overlay empties these settings
+  and it uses container-local files.
+
+The receipt logs for recall, ASK synthesis, the expansion gate and orientation memory intents stay
+under `/app/runtime`. Nothing in the product reads them and they have no size limit, so they start
+over at each installation.
 
 ## Gateways as managed units
 
