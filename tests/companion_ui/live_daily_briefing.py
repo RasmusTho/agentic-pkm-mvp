@@ -28,6 +28,7 @@ from tests.companion_ui.live_core_flow import (
     CoreFlow,
     _PROBE,
     _origin,
+    reports_opened_note,
 )
 from tests.companion_ui.live_smoke_contract import assert_gateway_identity
 
@@ -705,6 +706,9 @@ class DailyBriefingFlow(CoreFlow):
                     route.abort("blockedbyclient")
                     return
                 self.navigation_target = None
+            route.continue_()
+            return
+        if reports_opened_note(r):
             route.continue_()
             return
         action = {"/api/companion/tts/plan": "tts_plan", "/api/companion/tts/synthesize": "tts_synthesis"}.get(urlparse(r.url).path)

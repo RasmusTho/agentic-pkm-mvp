@@ -980,6 +980,15 @@ admits such a copy only when its location and generated name match a target that
 rewriting, and its bytes are that rewrite's recorded before or after version. Any other added,
 changed or missing file still blocks.
 
+The Product offers Resume only after two hours away. The pilot cannot wait that long, so Deep
+Review simulates the absence. First the served page must save the place itself, when it shows the
+note. Then `POST /__native_web_fixture/simulate-absence` makes that saved place three hours older in
+the disposable store, once for each operation. It changes only the times, and it refuses if the
+browser saved no place for that note. The Resume proof names the absence as simulated, with both
+times, and is rejected without that statement. The request guards admit the page's
+`/api/companion/note/opened` call for the note in the page's own address; it is a trace, not a
+budgeted effect.
+
 Native readbacks bind API process, image, resources, UI program, configuration and fixture
 identities at start/before-effect/end. A consumed hook binds a declared mutable target version;
 the actual normal request must still have those exact pre-write bytes. Only the normal guarded

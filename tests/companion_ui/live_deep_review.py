@@ -19,6 +19,7 @@ from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 from app.ops.native_web_acceptance import health_proof_valid, isolated_health
+from app.ops.native_web_reports import absence_proof_valid
 from app.ops.native_web_runtime import CAPTURE_ROUTES
 from tests.companion_ui.live_core_flow import (
     Blocked,
@@ -29,6 +30,7 @@ from tests.companion_ui.live_core_flow import (
     native_command,
     native_gateway,
     read_private_json,
+    reports_opened_note,
     validate_capture_ack,
     validate_manifest,
 )
@@ -249,7 +251,7 @@ def _actual_proof(row: dict[str, Any], report: dict[str, Any]) -> bool:
         restored = proof.get("restored") or {}
         leave = proof.get("runtime_leave_point") or {}
         return (
-            leave.get("status") == "present" and bool(restored)
+            absence_proof_valid(proof) and leave.get("status") == "present" and bool(restored)
             and leave.get("artifact_ref", {}).get("artifact_uuid") == prior.get("artifact_id")
             and leave.get("artifact_ref", {}).get("logical_ref") == prior.get("note_path")
             and all(restored.get(key) == prior.get(key) for key in ("start", "end", "editor_scroll", "reading_scroll"))
@@ -396,6 +398,9 @@ class DeepReview(CoreFlow):
                     return
             route.continue_()
             return
+        if self.identity_ok and reports_opened_note(req):
+            route.continue_()
+            return
         if not self.identity_ok or self.armed is None:
             self._refuse(route, "unarmed_mutation")
             return
@@ -497,10 +502,17 @@ class DeepReview(CoreFlow):
         # The runtime admits the current artifact pointer; geometry remains
         # the real prior same-browser interaction, never runtime trace state.
         self._need_identity()
-        orientation = self._get(urljoin(self.d["api_url"], "/api/companion/orientation"))
-        leave = orientation.get("leave_point") or {}
-        if leave.get("status") != "present" or not self.prior_view:
+        saved = self._leave_point()
+        if saved.get("status") != "present" or not self.prior_view:
             raise Blocked("current_artifact_and_prior_ephemeral_browser_view_required")
+        # Resume is offered after two hours away. The place is the one that the
+        # browser saved; only its age is simulated, in the disposable store.
+        response = self.page.request.post(urljoin(self.d["api_url"], "/__native_web_fixture/simulate-absence"), timeout=self.d["request_ms"], max_redirects=0)
+        if not response.ok:
+            raise Blocked("simulated_absence_refused")
+        absence = response.json()
+        leave = self._leave_point()
+        assert absence.get("captured_at") == saved.get("captured_at") and leave == {**saved, "captured_at": absence.get("moved_to")}, "simulated_absence_changed_more_than_the_time"
         assert leave.get("artifact_ref", {}).get("artifact_uuid") == self.d["known_note_uuid"], "resume_source_identity_mismatch"
         assert self.prior_view.get("vault_id") == self.d["vault_id"] and self.prior_view.get("local_instance_id") == self.d["local_instance_id"] and self.prior_view.get("artifact_id") == self.d["known_note_uuid"], "ephemeral_view_source_scope_mismatch"
         self._admit_navigation()
@@ -514,7 +526,10 @@ class DeepReview(CoreFlow):
         self.page.wait_for_function("document.body.dataset.resumePosition === 'restored'")
         actual = self.page.locator('[data-testid="workspace-note-source-editor"]:visible').first.evaluate("e => ({start:e.selectionStart,end:e.selectionEnd,editor_scroll:e.scrollTop,reading_scroll:e.closest('.note-body').scrollTop})")
         assert actual == {key: self.prior_view[key] for key in actual}, "runtime_admitted_ephemeral_position_not_restored"
-        self._proof(runtime_leave_point=leave, prior_view=self.prior_view, restored=actual)
+        self._proof(runtime_leave_point=leave, absence=absence, prior_view=self.prior_view, restored=actual)
+
+    def _leave_point(self) -> dict[str, Any]:
+        return self._get(urljoin(self.d["api_url"], "/api/companion/orientation")).get("leave_point") or {}
 
     def _overlay_root(self, overlay: str) -> Any:
         # A closed drawer only slides off screen and turns inert, which a plain

@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -149,6 +149,39 @@ def prepare_instance(vault_root: Path, state: Path, *, channel: str) -> dict[str
     if registered != instance_environment(state):
         raise RuntimeError('registered_instance_location_changed')
     return registered
+
+
+SIMULATED_ABSENCE = timedelta(hours=3)
+
+
+def simulate_absence(note_uuid: str) -> dict[str, Any]:
+    """Make the saved place three hours old, in the disposable store only.
+
+    The Product offers Resume after two hours away. The place itself must come
+    from the browser: without one for this note, nothing is created or changed.
+    """
+    import sqlite3
+
+    from app.orientation import leave_point_cursor as cursor
+
+    def earlier(value: str) -> str:
+        return (datetime.fromisoformat(value.replace('Z', '+00:00')) - SIMULATED_ABSENCE).isoformat().replace('+00:00', 'Z')
+
+    database = cursor._db_path()
+    if not database.is_file():
+        raise NativeWebRefusal('browser_leave_point_missing')
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute('SELECT id, payload FROM leave_point_trace_events ORDER BY captured_at DESC, id DESC').fetchall()
+        events = [(row, json.loads(payload)) for row, payload in rows]
+        if not events or events[0][1]['artifact_uuid'] != note_uuid or events[0][1]['source_ref']['kind'] != 'artifact_activation':
+            raise NativeWebRefusal('browser_leave_point_missing')
+        before = events[0][1]['captured_at']
+        for row, event in events:
+            event.update(captured_at=earlier(event['captured_at']), expires_at=earlier(event['expires_at']))
+            connection.execute('UPDATE leave_point_trace_events SET captured_at = ?, payload = ? WHERE id = ?',
+                               (event['captured_at'], json.dumps(event, sort_keys=True), row))
+    return {'simulated': True, 'seconds': int(SIMULATED_ABSENCE.total_seconds()),
+            'captured_at': before, 'moved_to': events[0][1]['captured_at']}
 
 
 def prepare_daily_sources(fixture: dict[str, Any], resource_version: str) -> dict[str, Any]:

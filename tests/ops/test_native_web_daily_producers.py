@@ -32,6 +32,7 @@ def actual_api(tmp_path, monkeypatch):
     monkeypatch.delenv('DATABASE_URL', raising=False)
     monkeypatch.delenv('DB_DSN', raising=False)
     monkeypatch.setenv('INDEX_OUTBOX_PATH', str(tmp_path / 'index-outbox.jsonl'))
+    monkeypatch.setenv('LEAVE_POINT_TRACE_DB', str(tmp_path / 'leave-point.sqlite3'))
     monkeypatch.setenv('PANEL_STAGING_DB_PATH', str(tmp_path / 'panel.sqlite3'))
     monkeypatch.setattr(manager, '_GLOBAL_MANAGER', None)
     monkeypatch.setattr(DEFAULT_WRITE_GUARD, 'snapshot_fn', lambda: {'state': 'healthy'})
@@ -219,6 +220,36 @@ def test_actual_http_source_write_and_guarded_regeneration(actual_api, monkeypat
     restored = client.post('/__native_web_fixture/restore-source')
     assert restored.status_code == 200, restored.text
     assert source.read_bytes() == original_source and note.read_bytes() == original_note
+
+
+@pytest.mark.usefixtures('mock_product_api_routes')
+@pytest.mark.parametrize('fault', ['none', 'nothing_saved', 'other_note', 'not_from_the_browser'])
+def test_simulated_absence_only_ages_the_place_that_was_saved(actual_api, fault):
+    from datetime import datetime, timedelta
+    from app.orientation.leave_point_cursor import capture_leave_point_cursor
+    client, _, _ = actual_api
+    scope = client.get('/api/companion/orientation').json()['scope']
+    if fault != 'nothing_saved':
+        capture_leave_point_cursor(
+            vault_id=scope['vault_id'], channel=scope['channel'],
+            artifact_uuid=fixture.REVIEW_NOTE_UUID if fault == 'other_note' else fixture.NOTE_UUID,
+            source_kind='session_end' if fault == 'not_from_the_browser' else 'artifact_activation',
+            source_ref_id=fixture.NOTE_PATH, capture_reason='artifact_focus')
+    saved = client.get('/api/companion/orientation').json()['leave_point']
+    aged = client.post('/__native_web_fixture/simulate-absence')
+    current = client.get('/api/companion/orientation').json()
+    if fault != 'none':
+        assert aged.status_code == 500 and current['leave_point'] == saved
+        return
+    assert aged.status_code == 200, aged.text
+    assert aged.json() == {'simulated': True, 'seconds': 10800, 'captured_at': saved['captured_at'],
+                           'moved_to': current['leave_point']['captured_at']}
+    assert current['leave_point'] == {**saved, 'captured_at': aged.json()['moved_to']}
+    before, after = (datetime.fromisoformat(aged.json()[key].replace('Z', '+00:00')) for key in ('captured_at', 'moved_to'))
+    assert before - after == timedelta(hours=3)
+    # One absence for each operation; the API process keeps its identity.
+    assert client.post('/__native_web_fixture/simulate-absence').status_code == 500
+    assert client.get('/__native_web_identity').status_code == 200
 
 
 @pytest.mark.usefixtures('mock_product_api_routes')

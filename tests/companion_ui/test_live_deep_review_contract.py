@@ -15,6 +15,7 @@ import stat
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -353,13 +354,33 @@ def test_real_request_guard_binds_exact_apply_and_reserves_before_transport(
         assert sent_again == ["refused"] and runner.effects["panel_confirm"] == 1
 
 
+@pytest.mark.parametrize("fault", [None, "other_note", "extra_field", "start_page", "other_origin", "no_admission", "other_route"])
+def test_request_guard_admits_only_the_report_of_the_note_on_the_page(tmp_path: Path, fault: str | None) -> None:
+    runner = _runner(tmp_path)
+    runner.native_admission()
+    ui = runner.d["ui_url"]
+    note = runner.d["known_note_path"]
+    payload = {"note_path": "Projects/other.md" if fault == "other_note" else note}
+    if fault == "extra_field":
+        payload["text"] = "note text"
+    if fault == "no_admission":
+        runner.identity_ok = False
+    path = "api/companion/note/save/compatibility" if fault == "other_route" else "api/companion/note/opened/compatibility"
+    route, sent = _request(runner, payload, url=("http://127.0.0.1:8111/" if fault == "other_origin" else ui) + path)
+    route.request.frame = SimpleNamespace(url=ui if fault == "start_page" else ui + "workspace?note_path=" + quote(note, safe=""))
+    runner._guard_request(route)
+    assert sent == ["continued" if fault is None else "refused"]
+    assert bool(runner.refused_requests) is (fault is not None)
+    assert not any(runner.effects.values())
+
+
 def _validator_report() -> dict[str, Any]:
     """A structural validator input, explicitly synthetic test data."""
     native = _native(_manifest(Path("/private/tmp/contract-only")))
     proof: dict[str, dict[str, Any]] = {
         "native_admission": {"native": native, "served_sha": "a" * 40, "health": {"full_health": True, "without_model_access": []}},
         "a1_overlay_selection_continuity": {"cycles": 2, "selection": {"start": 3, "end": 8}},
-        "a1_runtime_resume_position": {"runtime_leave_point": {"status": "present", "artifact_ref": {"artifact_uuid": "synthetic", "logical_ref": "note.md"}}, "prior_view": {"artifact_id": "synthetic", "note_path": "note.md", "start": 3, "end": 8, "editor_scroll": 0, "reading_scroll": 10}, "restored": {"start": 3, "end": 8, "editor_scroll": 0, "reading_scroll": 10}},
+        "a1_runtime_resume_position": {"absence": {"simulated": True, "seconds": 10800, "captured_at": "2027-01-01T12:00:00Z", "moved_to": "2027-01-01T09:00:00Z"}, "runtime_leave_point": {"status": "present", "captured_at": "2027-01-01T09:00:00Z", "source_ref": {"kind": "artifact_activation"}, "artifact_ref": {"artifact_uuid": "synthetic", "logical_ref": "note.md"}}, "prior_view": {"artifact_id": "synthetic", "note_path": "note.md", "start": 3, "end": 8, "editor_scroll": 0, "reading_scroll": 10}, "restored": {"start": 3, "end": 8, "editor_scroll": 0, "reading_scroll": 10}},
         "b4_all_overlay_focus_escape_return": {"overlays": {name: {"focus_trap": True, "escape": True, "focus_return": True} for name in ("cmd", "capture", "receipts", "settings", "memory", "map")}},
         "populated_vault_list_and_inspector": {"note_uuid": "synthetic", "list_count": 1, "inspector": True},
         "populated_governed_apply_exact_receipt": {"confirmation": {"status": "executed", "outcome": "success", "receipt": {"receipt_id": "synthetic"}}, "exact_persisted_readback": True, "receipt_history": True},
@@ -414,6 +435,20 @@ def test_required_scenarios_and_actual_proof_gate_acceptance(fault: str) -> None
         report["actual_proof"]["end"]["effects"]["capture"] = 0
     else:
         report["effects"]["capture"] = 2
+    assert not acceptance_passed(report)
+
+
+@pytest.mark.parametrize("change", [
+    {"simulated": False}, {"seconds": 7200}, {"captured_at": None}, {"moved_to": "2027-01-01T10:00:00Z"},
+    {"captured_at": "2027-01-01T11:00:00Z"}, None,
+])
+def test_resume_proof_names_the_simulated_absence(change: dict[str, Any] | None) -> None:
+    report = _validator_report()
+    proof = next(row for row in report["scenarios"] if row["id"] == "a1_runtime_resume_position")["proof"]
+    if change is None:
+        del proof["absence"]
+    else:
+        proof["absence"].update(change)
     assert not acceptance_passed(report)
 
 

@@ -389,6 +389,20 @@ def validate_capture_ack(ack: dict[str, Any], expected_path: str, posts: int) ->
         raise AssertionError("capture_acknowledgement_invalid")
 
 
+def reports_opened_note(request: Any) -> bool:
+    """The page tells the runtime which note it shows, so the start page can offer it again.
+
+    This is a trace and no vault write. Only the note in the page's own address is admitted.
+    """
+    if request.method != "POST" or urlparse(request.url).path not in {
+        "/api/companion/note/opened", "/api/companion/note/opened/compatibility",
+    }:
+        return False
+    page = urlparse(request.frame.url)
+    shown = parse_qs(page.query).get("note_path", [])
+    return page.path in {"/", "/workspace"} and len(shown) == 1 and request.post_data_json == {"note_path": shown[0]}
+
+
 class CoreFlow:
     """One bounded journey, with independent status for full or capture-only steps."""
 

@@ -14,7 +14,9 @@ from typing import Any
 
 from app.ops.native_web_acceptance import EFFECT_LIMITS, NativeWebRefusal, verify_resources
 from app.ops.native_web_daily import DailyBriefingState
-from app.ops.native_web_fixture import INSTANCE_STATE, bootstrap_fixture, fixture_readback, prepare_daily_sources, prepare_instance
+from app.ops.native_web_fixture import (
+    INSTANCE_STATE, NOTE_UUID, bootstrap_fixture, fixture_readback, prepare_daily_sources, prepare_instance, simulate_absence,
+)
 from app.ops.native_web_runtime import CAPTURE_ROUTES, AcknowledgedFixtureState, DailySourceFault, _asset_readback
 
 
@@ -126,6 +128,15 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
     @app.post('/__native_web_fixture/restore-source', include_in_schema=False)
     def restore_source() -> dict[str, Any]:
         return daily_fault.write(True)
+
+    absences: list[dict[str, Any]] = []
+
+    @app.post('/__native_web_fixture/simulate-absence', include_in_schema=False)
+    def fixed_absence() -> dict[str, Any]:
+        if absences:
+            raise NativeWebRefusal('simulated_absence_replayed')
+        absences.append(simulate_absence(NOTE_UUID))
+        return absences[0]
 
     return app
 
