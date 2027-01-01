@@ -1972,7 +1972,7 @@ def test_typesafe_bws_lookup_uses_non_prod_project_and_reader_token(
 ):
     monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
     provider_key = "fixture-typesafe-provider-key"
-    client = _BwsClient("non-prod", "dev/typesafe.api-key", provider_key)
+    client = _BwsClient("non-prod", "shared/typesafe.api-key", provider_key)
     token_calls = []
 
     def keychain_lookup(service, account):
@@ -2033,7 +2033,7 @@ def test_marr_typesafe_reader_rejects_exact_binding_adverse_cases_without_disclo
 ):
     monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
     provider_key = "fixture-typesafe-provider-key"
-    client = _BwsClient("non-prod", "dev/typesafe.api-key", provider_key)
+    client = _BwsClient("non-prod", "shared/typesafe.api-key", provider_key)
     if fault == "wrong-project-organization":
         client.wrong_project_organization = True
     elif fault == "wrong-project-id":
@@ -2118,7 +2118,7 @@ def test_typesafe_bws_lookup_fails_closed_before_provider_dispatch(
 
     def client_factory():
         client_factory_calls.append(True)
-        return _BwsClient("non-prod", "dev/typesafe.api-key", "fixture-provider-key")
+        return _BwsClient("non-prod", "shared/typesafe.api-key", "fixture-provider-key")
 
     with pytest.raises(host_secret_bootstrap.HostSecretBootstrapError):
         reader = host_secret_bootstrap.create_marr_typesafe_bws_reader(

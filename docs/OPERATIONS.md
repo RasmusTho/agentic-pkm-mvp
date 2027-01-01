@@ -1242,7 +1242,7 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   `app.ops.model_access_executor`; launch the documented wrapper instead of the internal model-access
   service module.
 - The repository resolves the MARR-only `typesafe.api-key` binding from the exact
-  `dev/typesafe.api-key` identity in the existing `non-prod` BWS project through the existing
+  `shared/typesafe.api-key` identity in the existing `non-prod` BWS project through the existing
   read-only `non-prod-reader` account (#5801 / #5808). Its BWS reader token remains a
   separate Mac Keychain bootstrap credential. The #5667 receipts #6114638077 and #6114787299 verify
   the current entitlement, existing reader scopes, exact MARR binding, and accepted Demerzel normal

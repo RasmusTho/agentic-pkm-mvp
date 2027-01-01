@@ -21,7 +21,7 @@ from app.ops.model_access_executor import ModelAccessHostSecretOperations
 from app.ops.host_secret_contract import UndeclaredSecretConsumerError, load_host_secret_contract
 
 
-MARR_BWS_IDENTITY = ("non-prod", "dev/typesafe.api-key")
+MARR_BWS_IDENTITY = ("non-prod", "shared/typesafe.api-key")
 
 
 class _FakeCheckOperation:

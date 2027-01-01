@@ -65,7 +65,7 @@ A value-free tool can still leak credentials through process listings, exception
   - Verify: `tests/ops/test_secret_admin.py::test_shared_import_unknown_write_outcome_stays_pending_and_blocks_recovery`
   - Verify: `tests/ops/test_secret_admin.py::test_delayed_shared_write_cannot_land_after_recovery_import`
   - Verify: `tests/deploy/test_deploy_channel_script.py::test_deploy_waits_for_in_progress_shared_import_and_rechecks_parity`
-- [ ] Raw-store-key replacement and all archive-pass writes remain refused under the deferred lifecycle policy in #5667, and initialized PostgreSQL credentials cannot be rotated by BWS alone.
+- [ ] Raw-store-key and archive-pass replacement remain refused under the deferred lifecycle policy in #5667, and initialized PostgreSQL credentials cannot be rotated by BWS alone.
   - Verify: `tests/ops/test_secret_admin.py::test_deferred_protected_key_rotation_is_refused_without_value_disclosure`
   - Verify: `tests/ops/test_secret_admin.py::test_initialized_postgres_password_cannot_be_rotated`
 - [ ] Admin write calls keep secret values out of argv, stdout, stderr, and receipts.
@@ -130,7 +130,7 @@ The current generation allowlist is empty: all declared identities are externall
 protected Heimdal material, or `postgres.password`. Consequently `generate` and `rotate`
 refuse every current identity. Import can preserve an already-active database password;
 BWS-04 alone owns its separately guarded first initialization. The shared
-raw-store-key accepts one first import; replacing it and all archive-pass writes remain
+raw-store-key and archive-pass each accept one first import; replacing either remains
 refused under the deferral in #5667.
 
 `SecretAdmin.check_selected` is the lock-bound preflight seam for BWS-04. Tests exercise

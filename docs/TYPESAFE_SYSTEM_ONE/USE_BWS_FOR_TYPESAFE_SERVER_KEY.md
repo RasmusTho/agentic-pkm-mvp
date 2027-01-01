@@ -22,7 +22,7 @@ Keep the rotated TypeSafe provider key in Bitwarden and let only the existing MA
 
 ## What This Task Does
 
-- Resolve `dev/typesafe.api-key` from the existing `non-prod` BWS project through the existing read-only `non-prod-reader` identity. The item remains restricted in code to the `dev/marr-server-dev` consumer.
+- Resolve `shared/typesafe.api-key` from the existing `non-prod` BWS project through the existing read-only `non-prod-reader` identity. The item remains restricted in code to the `dev/marr-server-dev` consumer.
 - Keep the existing two-project, three-account BWS topology. The `non-prod-reader` and `prod-reader` accounts may read both existing projects under the accepted one-operator permission model; channel lookup selection remains explicit in code.
 - Resolve the BWS machine-account token for the MARR server from macOS Keychain service `yggdrasil.bws-reader`, account `non-prod-reader.token`. The token stays in process memory and is not read from an environment variable, command argument, shell output, or receipt. It has no admin authority.
 - Extend the production MARR host-secret path and strict contract validation to permit only the declared dev/MARR/key/consumer tuple. Keep database and vault environment bindings unchanged. Keychain remains the bootstrap store for the MARR BWS reader token and for unrelated existing Mac secrets; it no longer supplies the TypeSafe provider key.
@@ -35,7 +35,7 @@ Keep the rotated TypeSafe provider key in Bitwarden and let only the existing MA
 
 ## Acceptance Criteria
 
-- [ ] The host-secret contract permits `typesafe.api-key` only for `dev/marr-server-dev`, maps it to `non-prod/dev/typesafe.api-key`, and preserves the MARR-only runtime grant; reader project scope does not alter the code-level consumer allowlist.
+- [ ] The host-secret contract permits `typesafe.api-key` only for `dev/marr-server-dev`, maps it to `non-prod/shared/typesafe.api-key`, and preserves the MARR-only runtime grant; reader project scope does not alter the code-level consumer allowlist.
   - Verify: `tests/ops/test_host_secret_contract.py::test_typesafe_key_uses_non_prod_project_and_marr_only_consumer`
 - [ ] The production MARR startup path reads the BWS token only from the declared Keychain entry, resolves exactly the channel-selected TypeSafe key, and never places either credential in Product or Builder caller environments or receipts.
   - Verify: `tests/ops/test_host_secret_bootstrap.py::test_typesafe_bws_lookup_uses_non_prod_project_and_reader_token`
@@ -44,7 +44,7 @@ Keep the rotated TypeSafe provider key in Bitwarden and let only the existing MA
   - Verify: `tests/ops/test_host_secret_bootstrap.py::test_typesafe_bws_lookup_fails_closed_before_provider_dispatch`
   - Verify: `tests/model_access/test_typesafe_judgment_executor.py::test_bws_lookup_failure_fails_before_provider_call`
   - Verify: `tests/builderops/ckm/test_semantic_typesafe.py::test_bws_lookup_failure_fails_before_provider_dispatch`
-- [ ] The governed value-free admin path can check or import `dev/typesafe.api-key` only in `non-prod`; it retains its controller lock, durable history, and no-value output contract, while non-dev channels and undeclared consumers cannot address the binding.
+- [ ] The governed value-free admin path can check or import `shared/typesafe.api-key` in both projects (#7076); it retains its controller lock, durable history, and no-value output contract, while non-dev channels and undeclared consumers cannot address the binding.
   - Verify: `tests/ops/test_secret_admin.py::test_typesafe_import_targets_non_prod_and_rejects_other_channels`
   - Verify: `tests/ops/test_secret_admin.py::test_typesafe_admin_check_uses_only_marr_project_and_exact_consumer_grant`
 - [ ] Product and Builder fake-provider profile swaps and the shared typed contract remain unchanged; exact provider/model release provenance is observable without key material, and SDK/package version remains adapter-only.
