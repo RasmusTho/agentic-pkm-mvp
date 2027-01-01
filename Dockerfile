@@ -168,6 +168,11 @@ RUN mkdir -p /app/tmp && chmod 1777 /app/tmp
 # pattern already covers).
 RUN mkdir -p /app/runtime && chmod 1777 /app/runtime
 
+# The worker and the watcher restart inside their container after an unexpected
+# exit (app/cli/process_restart.py). Set here, not in Compose, so a rollback to
+# an older image behaves as that image did.
+ENV PROCESS_RESTART_ENABLED=1
+
 EXPOSE 8000
 
 # Probe the existing API readiness endpoint (app/api/routes/health_contract.py

@@ -876,6 +876,23 @@ locally and never changes the ASK response or authorizes a write.
 
 Use this section only when the issue is specifically about watcher deployment, config, or execution mode.
 
+### Process restart inside the container
+
+The worker ends itself on a transient failure and expects to be started again. On the managed
+channels Docker never restarts a container, because only the managed lifecycle may start one. The
+image therefore sets `PROCESS_RESTART_ENABLED=1`, and the worker and `watcher run` keep their loop in
+a child process that is started again after an unexpected exit, also after a kill by the kernel.
+
+- The delay starts at 1 second, doubles up to 60 seconds and resets after a run of five minutes.
+- A managed stop ends both processes, and a clean exit ends the container. Neither is restarted.
+- Each restart is logged as an error: `worker ended unexpectedly (exit code N); starting it again`.
+- A process that keeps failing writes no fresh heartbeat, so its health check stays red.
+- A guarded outbox row whose effect had started stays blocked after the restart and keeps the
+  channel unhealthy (`docs/EVENTS.md :: Legacy singleton feature effects`).
+- It does not start a stopped container. That remains a managed operation.
+
+`watcher run --max-ticks N` and other one-off commands run once.
+
 ### Watcher entrypoint classification
 
 Entrypoints are explicitly classified by environment per `docs/ENVIRONMENTS.md`:

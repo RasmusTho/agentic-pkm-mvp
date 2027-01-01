@@ -834,6 +834,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/watcher",
             "tests/sync",
             "tests/cli/test_uat_seed_cli.py",
+            "tests/cli/test_process_restart.py",
             "tests/architecture/test_watcher_observations.py",
             "tests/cli/test_latency_harness.py",
             *E2E_TARGETS["watcher_sync"],
@@ -1329,6 +1330,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/workers",
             "tests/worker",
+            "tests/cli/test_process_restart.py",
             "tests/architecture/test_dispatch_failure_policy.py",
             "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
             "tests/concurrency/test_event_dedup_store.py",
@@ -1622,7 +1624,12 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # The companion/source predicate is shared by watcher traversal, queued
     # workers and Alpha ingestion. A helper-only edit must execute all three
     # existing source-boundary owners without claiming sibling services.
-    "watcher_sync": frozenset({"app/services/companion_note.py"}),
+    "watcher_sync": frozenset({
+        "app/services/companion_note.py",
+        # The watcher and worker entry points share this restart helper.
+        "app/cli/process_restart.py",
+        "tests/cli/test_process_restart.py",
+    }),
     # Plan conversion produces episode-bound object payloads.
     "properties": frozenset({"app/domain/plan.py"}),
     "store_ingest": frozenset({
@@ -1637,6 +1644,8 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
             "app/components/dispatch_failure.py",
             "tests/architecture/test_dispatch_failure_policy.py",
             "app/cli/outbox_worker.py",
+            "app/cli/process_restart.py",
+            "tests/cli/test_process_restart.py",
             # Promotion's success-only dedup uses this shared store.
             "app/components/concurrency.py",
             "tests/concurrency/test_event_dedup_store.py",
