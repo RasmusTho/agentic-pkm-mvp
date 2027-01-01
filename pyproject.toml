@@ -27,7 +27,6 @@ dependencies = [
     "typesafe-sdk==0.7.2",
     "pydantic>=2.7",
     "rapidfuzz>=3.0",
-    "orjson>=3.11.6",
     "ormsgpack>=1.12",
     "xxhash>=3.6",
     "zstandard>=0.25",
@@ -35,10 +34,11 @@ dependencies = [
     "fastapi>=0.115,<1",
     "python-multipart>=0.0.20",
     "uvicorn>=0.30",
-    # Upper bound is load-bearing: Starlette 1.3 wraps include_router()
-    # sub-routers in an internal representation that breaks naive
-    # app.routes walks (see tests/_route_introspection.py).
-    "starlette>=1.0,<1.3",
+    # Upper bound is load-bearing: router internals change between Starlette
+    # releases and break naive app.routes walks (see
+    # tests/_route_introspection.py). Rate limiting and metrics are validated
+    # on 1.3.x only.
+    "starlette>=1.3.1,<1.4",
     "slowapi>=0.1.9",
     "prometheus-fastapi-instrumentator>=6.0",
     "prometheus-client>=0.20",
@@ -48,7 +48,7 @@ dependencies = [
     "alembic>=1.13",
     "aiosqlite>=0.20",
     "redis>=5.0",
-    "cryptography>=42.0",
+    "cryptography>=50.0.0",
     "PyJWT>=2.15.1",
     # Settings / config
     "pydantic-settings>=2.5",
@@ -65,7 +65,7 @@ dependencies = [
     "langgraph-checkpoint>=2.0",
     "langgraph-checkpoint-sqlite>=2.0",
     "langgraph-prebuilt>=0.3",
-    "langgraph-sdk>=0.1",
+    "langgraph-sdk>=0.4.17",
     # Resilience / async
     "tenacity>=8.0",
     "watchfiles>=0.21",
