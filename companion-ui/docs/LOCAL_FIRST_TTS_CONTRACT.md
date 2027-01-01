@@ -168,21 +168,19 @@ This is longer than the slowest measured run with the longest allowed text
 (`TTS_MAX_CHARS_PER_REQUEST=4000`), so a slow API that still works is not cut off. Other routes
 keep their own limits.
 
-Measured on 2027-01-01 with the app image, the models above and an empty cache, in throwaway
-containers on DEV limited to 2 cores. DEV had other work at the same time; the range covers four
-runs. "Before" is without model reuse, the Swedish voice in the API process and sentence reuse.
+Measured on 2027-01-01 in throwaway containers from the app image, with the models above, an empty
+cache and no model loaded at the start. "Before" is without model reuse, the Swedish voice in the
+API process and sentence reuse. The ranges cover two runs on TEST (2 cores) and four on DEV (limited
+to 2 cores, with other work at the same time).
 
-| Text | Audio | Before | After |
-| --- | --- | --- | --- |
-| Mixed briefing, 317 characters, no repeated sentence | 19 s | 22.5-33.0 s | 13.7-21.0 s |
-| Acceptance briefing, rebuilt from its fixture, 501 characters | 28 s | 29.4-46.5 s | 15.5-20.0 s |
-| Longest text, English, 3965 characters | 238 s | not measured | 247 s |
-| Longest text, mixed, 3983 characters, busy machine | 263 s | not measured | 356 s |
+| Text | Audio | TEST before | TEST after | DEV before | DEV after |
+| --- | --- | --- | --- | --- | --- |
+| Mixed briefing, 317 characters, no repeated sentence | 19 s | 25.3-26.2 s | 19.8-21.2 s | 22.5-33.0 s | 13.7-21.0 s |
+| Acceptance briefing, rebuilt from its fixture, 501 characters | 28 s | 33.9-36.4 s | 19.9-20.5 s | 29.4-46.5 s | 15.5-20.0 s |
+| Longest text, English, 3965 characters | 238 s | - | - | - | 247 s |
+| Longest text, mixed, 3983 characters, busy machine | 263 s | - | - | - | 356 s |
 
-On TEST (2 cores), version `aacf40da6`, before the change, a mixed briefing of 314 characters took
-23.7 s and the acceptance briefing did not finish in 32 s. The change is not yet measured there.
-
-Most of the remaining time is the English model itself, about one second for each second of speech.
+Most of the remaining time is the English model itself, one second or more for each second of speech.
 Synthesizing sentences in parallel gave no gain on 2 cores. With both models loaded, the process
 used about 360 MB, compared with about 200 MB before.
 
