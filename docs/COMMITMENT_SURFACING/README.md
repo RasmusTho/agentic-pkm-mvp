@@ -41,6 +41,27 @@ Recorded on #1960 (2026-06-15, coordinator `deliver-issue-set/v6.1-wave2`):
 - **Therefore:** durable persistence is required first. The substrate is the **vault, stored in the companion-note manner** — an agent-maintained durable vault artefact carrying the existing `CommitmentRecord` shape (kind / state / target_ref / summary / source_goal). It is **NOT** a separate DB (this honors the v6.0 spec's explicit DB-schema-deferral non-goal in `docs/COMMITMENT_AS_FIRST_CLASS/README.md` :: "What this capability is NOT") and **NOT** transient `AgentState`. Writes stay **read/proposal-only and WriteGuard-governed**.
 - **Residual sub-question (does not block this breakdown):** whether a commitment is its own vault artefact or a section within the related note's companion note. This is pinned **inside slice 1** against `COMMITMENT_LAYER_CONTRACT` and `DEFINE_COMMITMENT_STATE_TRANSITIONS`.
 
+## The Review list: queue a note, press Done (#7191)
+
+Owner decision 2027-01-01: an approved `queue_review` action puts its note on the Review list
+(`review_return`) that this capability already surfaces, and the owner takes it off again with Done.
+This is the one exception to the read-only surface described below; every other commitment stays
+read-only in the route and the UI.
+
+- **On the list.** The Panel runtime writes one `review_return` commitment per note through
+  `app/services/review_list.py :: queue_note_for_review`. Its id follows the note's uuid, so a note is
+  listed once, also after it is moved or queued again. Queueing a note that was done earlier reopens
+  the same item.
+- **Off the list.** `POST /api/companion/commitments/{commitment_id}/complete` moves a `review_return`
+  item to `done` and records `last_reviewed`. The UI shows Done only where the runtime declares
+  `can_complete`. Other kinds are refused.
+- **Governance.** Both changes go through WriteGuard and `app/commitments/mutation.py`, and both leave
+  a `panel.action.logged` receipt with the state transition. If the list write fails, the action is
+  reported as `logged`, never `executed`.
+- **Not touched.** The note's `review_state` and `maturity` are unchanged by either step.
+- **Not notes.** Files under `<system_dir>/commitments/` are records, not notes. Ingest, the watcher
+  and the index coverage check leave them out (`app/vault/companion_paths.py`).
+
 ## Implementation tasks
 
 Read and execute in this order. Each task is one file in this directory and maps to one bounded GitHub child issue under parent #1960.
@@ -64,7 +85,7 @@ Tasks 1, 2, and 3 share commitment state: task 1 writes/queries the durable sour
 
 - **CI-1 — Single source of truth.** The surfaced commitment set has exactly one authority: the durable vault artefact(s) from task 1. The route (task 2) and the UI (task 3) are read-only projections of that source. Neither the route nor the UI may invent, cache-as-authority, or mutate commitment state. (Verified at task 2 by an architecture assertion that the route reads the durable query path, not `AgentState`.)
 - **CI-2 — No flicker / no fabricated absence.** Because the source is durable (survives restart, task 1), the surface must not flicker between requests for the same underlying state. A commitment shown to the user in one request must still be shown in the next request unless the durable source changed. The UI must not silently drop a commitment because a read degraded; a degraded read is shown as degraded, not as empty (the `unknown` legality from `DEFINE_COMMITMENT_STATE_TRANSITIONS` applies — absence of certainty is `unknown`, never a fabricated empty list presented as truth).
-- **CI-3 — Read-only all the way down.** Surfacing is read/proposal-only at every layer. WriteGuard governs the only write path (task 1's persistence). The route (task 2) and UI (task 3) perform no writes and assert read-only posture. This matches the existing companion read surfaces (`WorkspaceStateResponse`, vault browser `read_only: True`).
+- **CI-3 — Read-only all the way down.** Surfacing is read/proposal-only at every layer. WriteGuard governs the only write path (task 1's persistence). The route (task 2) and UI (task 3) perform no writes and assert read-only posture. This matches the existing companion read surfaces (`WorkspaceStateResponse`, vault browser `read_only: True`). One exception since #7191: Done on a `review_return` item (see "The Review list" above). CI-1 still holds, because Done changes the durable artefact and the surface re-reads it.
 
 ### Partial-failure seams (walk every one before slicing is final)
 

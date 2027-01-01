@@ -13,6 +13,7 @@ from app.agents.panel.filters import strip_ai_panels
 from app.agents.panel.writeback import (
     annotate_action_ids,
     new_option_id,
+    recorded_only_receipt,
     remove_actions_from_markdown,
     stable_action_id,
     strip_ai_status_block,
@@ -20,7 +21,11 @@ from app.agents.panel.writeback import (
     write_receipts,
 )
 from app.agents.panel.parser import parse_panel
-from app.agents.panel_agent.graph import commit_action_acknowledgements, run_panel_graph
+from app.agents.panel_agent.graph import (
+    REVIEW_LIST_WRITE_FAILED,
+    commit_action_acknowledgements,
+    run_panel_graph,
+)
 from app.agents.panel_agent.intent import PanelActionIntent
 from app.agents.panel_agent.planning import plan_panel_actions
 from app.agents.panel_agent.settings import get_panel_agent_decider, get_panel_agent_pipeline
@@ -28,9 +33,16 @@ from app.agents.panel_agent.state import PanelAgentState
 from app.agents.panel_agent.wiring import get_default_action_wiring
 from app.components.settings.panel_actions_loader import load_panel_action_catalog
 from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
-from app.events.panel import NoteRef, PanelIntentEvent, PanelLogEntry, PanelRuntimeActionResult
+from app.events.panel import (
+    NoteRef,
+    PanelIntentAction,
+    PanelIntentEvent,
+    PanelLogEntry,
+    PanelRuntimeActionResult,
+)
 from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
+from app.outbox.dispatch_topics import HANDLED_DISPATCH_TOPICS
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services.outbox import (
     EVENT_ID_FINGERPRINT,
@@ -39,6 +51,7 @@ from app.services.outbox import (
     derive_idempotency_key,
     write_outbox_event,
 )
+from app.services.review_list import QUEUE_REVIEW_ACTION_ID
 from app.objects import ObjectStore
 from app.knowledge.contracts import WriteReceipt
 from app.knowledge.errors import KnowledgeWriteConflict
@@ -58,7 +71,10 @@ _NO_MATCH_MARKER_TPL = "<!--ai:no-match={hash}-->"
 _FALLBACK_REASONS = {
     "unmapped_action", "unknown_mapping", "ambiguous_action", "watcher_not_allowed",
     "trust_verb_missing", "trust_verb_invalid", "admission_required",
+    REVIEW_LIST_WRITE_FAILED,
 }
+# Reasons the owner reads in the note as a sentence instead of a code.
+_FALLBACK_TEXT = {REVIEW_LIST_WRITE_FAILED: "could not be added to the Review list"}
 
 
 def _no_match_marker(instruction: str) -> str:
@@ -68,6 +84,21 @@ def _no_match_marker(instruction: str) -> str:
 
 def _has_no_match_marker(text: str, instruction: str) -> bool:
     return _no_match_marker(instruction) in text
+
+
+def _is_repeatable(action: PanelIntentAction) -> bool:
+    """Whether an earlier run of this action must not block a new one."""
+    return action.id == "profile.apply_proposal" or (
+        action.mapping is not None and action.mapping.id == QUEUE_REVIEW_ACTION_ID
+    )
+
+
+def _has_receiver(result: PanelRuntimeActionResult, action: PanelIntentAction | None) -> bool:
+    """Whether something picks up this action's event and carries the action out."""
+    if result.status == "triggered":
+        return True
+    mapping = action.mapping if action is not None else None
+    return mapping is not None and mapping.downstream_event in HANDLED_DISPATCH_TOPICS
 
 
 def _resolve_note_file(note_path_str: str | None, vault_root: Path | None) -> Path | None:
@@ -192,7 +223,7 @@ def execute_panel_intent(
     actions = [
         action
         for action in source_actions
-        if action.id == "profile.apply_proposal"
+        if _is_repeatable(action)
         or (
             stable_action_id(action.label) not in executed_ids
             and action.id not in executed_ids
@@ -284,7 +315,10 @@ def execute_panel_intent(
         action_wiring=wiring,
         note_content=note_text,
         panel_hints=panel_hints,
-        executed_action_ids=sorted(executed_ids),
+        # The graph filters on this list too, so a repeatable action is left out of it.
+        executed_action_ids=sorted(
+            executed_ids - {action.id for action in actions if _is_repeatable(action)}
+        ),
         policy_flags=policy_flags,
         vault_root=vault_root,
         producing_binding_id=producing_binding_id,
@@ -298,11 +332,18 @@ def execute_panel_intent(
     # for direct and planner dispatch instead of interpreting status as policy.
     admitted_action_ids = {
         result.id for result in state.action_results
-        if result.checked and (
+        if result.checked
+        and not (result.details or {}).get("completed_effect")
+        and (
             result.status == "triggered"
             or (result.details or {}).get("admitted_owner_handoff") is True
         )
     }
+    actions_by_id = {action.id: action for action in state.actions}
+    awaiting_receiver = any(
+        result.id in admitted_action_ids and _has_receiver(result, actions_by_id.get(result.id))
+        for result in state.action_results
+    )
 
     pipeline_mode = get_panel_agent_pipeline()
     if pipeline_mode == "planner":
@@ -418,7 +459,13 @@ def execute_panel_intent(
         if source_receipt is not None and source_receipt_sink is not None:
             source_receipt_sink(source_receipt)
         if source_receipt is not None:
-            done = [r.label for r in state.action_results if r.checked and r.status in {"triggered", "logged"} and (r.details or {}).get("reason") not in _FALLBACK_REASONS]
+            done = [
+                r.label for r in state.action_results
+                if r.checked
+                and r.status in {"triggered", "logged"}
+                and (r.details or {}).get("reason") not in _FALLBACK_REASONS
+                and not (r.id in actions_by_id and _is_repeatable(actions_by_id[r.id]))
+            ]
             upsert_executed_ids(state.note.uuid, [stable_action_id(label) for label in done])
             note_file = _resolve_note_file(state.note.path, vault_root)
             if note_file is not None:
@@ -452,7 +499,7 @@ def execute_panel_intent(
         source_receipt=source_receipt,
         source_state="committed" if source_receipt else "not_applied",
         projection_state="pending" if source_receipt else "not_required",
-        downstream_state="queued" if admitted_action_ids else "not_required",
+        downstream_state="queued" if awaiting_receiver else "not_required",
     )
 
 
@@ -652,21 +699,25 @@ def _apply_note_writeback(
                 proposed_labels.append((action.id, action.label))
 
     queued_labels: list[str] = []  # async actions (zone_move): queued, not yet executed
+    recorded_labels: list[str] = []  # actions that nothing carries out: recorded only
     fallback_labels: list[tuple[str, str]] = []  # (label, reason) for logged-but-not-triggered actions
 
     # Reasons that represent execution failures or mismatches we want to surface
-    # as bounded fallback receipts (#980). Other "logged" outcomes (e.g. zone_move
-    # routed through the action layer) are treated as queued, matching pre-#980
-    # behavior.
+    # as bounded fallback receipts (#980). Any other "logged" outcome was handed over
+    # as an event: it is queued when something receives that event (e.g. zone_move
+    # through the action layer) and otherwise only recorded. Neither is executed.
+    actions_by_id = {action.id: action for action in state.actions}
     for result in state.action_results:
         if result.checked and result.status in {"triggered", "logged"}:
             reason = str((result.details or {}).get("reason") or "")
             if result.status == "logged" and reason in _FALLBACK_REASONS:
-                fallback_labels.append((result.label, reason))
-            elif (result.intent_type or "").lower() == "zone_move":
+                fallback_labels.append((result.label, _FALLBACK_TEXT.get(reason, reason)))
+            elif result.status == "triggered":
+                executed_labels.append(result.label)
+            elif _has_receiver(result, actions_by_id.get(result.id)):
                 queued_labels.append(result.label)
             else:
-                executed_labels.append(result.label)
+                recorded_labels.append(result.label)
 
     # Detect a no-match / no-op pass: this run produced no executed/queued/proposed
     # outcomes and the graph emitted a no_actions_matched signal. Surface a single
@@ -674,6 +725,7 @@ def _apply_note_writeback(
     no_match_visible = (
         not executed_labels
         and not queued_labels
+        and not recorded_labels
         and not proposed_labels
         and any(
             getattr(evt, "event", None) == "panel.action.logged"
@@ -685,6 +737,7 @@ def _apply_note_writeback(
     if (
         not executed_labels
         and not queued_labels
+        and not recorded_labels
         and not proposed_labels
         and not fallback_labels
         and not no_match_visible
@@ -716,6 +769,7 @@ def _apply_note_writeback(
     if (
         not executed_labels
         and not queued_labels
+        and not recorded_labels
         and not proposed_labels
         and not fallback_labels
         and not no_match_visible
@@ -726,13 +780,11 @@ def _apply_note_writeback(
     annotated = annotate_action_ids(current_text)
 
     # Build the set of ai:id annotation IDs to remove, mapping from label -> stable hash.
-    # Both synchronously executed and async-queued (zone_move) checkboxes are removed;
-    # only their receipt text differs.
-    ids_to_remove: set[str] = set()
-    for label in executed_labels:
-        ids_to_remove.add(stable_action_id(label))
-    for label in queued_labels:
-        ids_to_remove.add(stable_action_id(label))
+    # Executed, queued and recorded-only checkboxes are all removed; only their receipt
+    # text differs.
+    ids_to_remove = {
+        stable_action_id(label) for label in executed_labels + queued_labels + recorded_labels
+    }
 
     updated = remove_actions_from_markdown(annotated, ids_to_remove)
 
@@ -765,6 +817,7 @@ def _apply_note_writeback(
         # The operation's GOV/notification checkpoint follows this very source
         # write. Its diagnostic block cannot already claim queued or executed.
         receipts = [f"\u23f3 {label} (pending owner acknowledgement, {now_str})" for label in executed_labels + queued_labels]
+    receipts += [recorded_only_receipt(label, now_str) for label in recorded_labels]
     # Proposal-offered receipts: visible suggestion line in AI status block.
     # Only emit for proposals that are newly inserted this pass; duplicate
     # proposals on rerun stay silent so receipt blocks remain bounded.

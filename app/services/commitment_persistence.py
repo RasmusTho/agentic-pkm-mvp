@@ -26,8 +26,9 @@ Write posture: read/proposal-only and WriteGuard-governed. Every write asserts t
 WriteGuard at this production call site *before* any filesystem mutation, so a
 write-blocked runtime state raises ``WritesBlockedError`` and leaves no artefact on disk
 (atomic-or-absent), mirroring ``app/agent_memory/materialization.py`` and
-``app/services/companion_note.py``. This slice does NOT perform commitment state
-transitions or auto-closure (governed elsewhere); it only persists and reads.
+``app/services/companion_note.py``. This module does NOT decide commitment state
+transitions or auto-closure; it only persists and reads. The Review list transitions live in
+``app/services/review_list.py`` (#7191).
 """
 
 from __future__ import annotations

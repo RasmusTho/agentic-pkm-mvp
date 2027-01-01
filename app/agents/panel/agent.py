@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 from app.agents.panel_agent.policy import contains_ai_panel_fence, proactive_assist_enabled
 from app.events.schema import OutboxEvent
 from app.objects import ObjectStore
+from app.outbox.dispatch_topics import HANDLED_DISPATCH_TOPICS
+from app.settings.flows import get_flows_for_event
 from app.settings.panel_actions import PanelActionMapping
 
 from .events import panel_intent_to_event
@@ -20,6 +22,7 @@ from .writeback import (
     MAX_RECEIPTS as _MAX_RECEIPTS,
     annotate_action_ids as _annotate_action_ids,
     parse_action_line as _parse_action_line,
+    recorded_only_receipt as _recorded_only_receipt,
     remove_actions_from_markdown as _remove_actions_from_markdown,
     stable_action_id as _stable_action_id,
     write_receipts as _write_receipts,
@@ -269,6 +272,11 @@ def _infer_mapping_for_action_text(action_text: str, mappings: Dict[str, PanelAc
     return None
 
 
+def _has_receiver(event_type: str) -> bool:
+    """Whether the worker or the in-process planner does something with this event."""
+    return event_type in HANDLED_DISPATCH_TOPICS or bool(get_flows_for_event(event_type))
+
+
 def handle_note_update(
     note_id: str,
     old_markdown: str,
@@ -321,7 +329,10 @@ def handle_note_update(
             intents[-1] = intents[-1].model_copy(update={"event_type": inferred.event_type})
             if inferred.text and inferred.text not in mappings:
                 mappings[inferred.text] = inferred
-        receipts.append(f"✅ {action.text}")
+        if inferred is not None and not _has_receiver(inferred.event_type):
+            receipts.append(_recorded_only_receipt(action.text))
+        else:
+            receipts.append(f"✅ {action.text}")
         executed_now.append(action_id)
 
     # Freeform commands: clear status

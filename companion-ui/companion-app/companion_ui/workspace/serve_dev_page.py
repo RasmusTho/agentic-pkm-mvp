@@ -4447,7 +4447,7 @@ def _render_inspector_agent_memory_posture(note: dict) -> str:
     )
 
 
-_RECEIPT_STATES = {"queued", "applied", "blocked", "rejected", "failed"}
+_RECEIPT_STATES = {"queued", "applied", "recorded", "blocked", "rejected", "failed"}
 
 
 def _render_inspector_receipts(note: dict) -> str:
@@ -5783,7 +5783,8 @@ def _commitment_provenance_html(*, render_kind: str, item: dict) -> str:
 
 
 def _render_commitment_item(item: dict) -> str:
-    """Render one read-only commitment row. No mutation affordance.
+    """Render one commitment row. Only an item the runtime lets the owner complete
+    (``can_complete``) gets an action: Done, which takes it off the Review list.
 
     Carries the render ``family`` and ``kind`` markers so the next-action vs
     review-cycle distinction — and the within-Next ``waiting`` vs ``next_action``
@@ -5825,14 +5826,36 @@ def _render_commitment_item(item: dict) -> str:
         if kind
         else ""
     )
+    can_complete = item.get("can_complete") is True
+    target_text = _e(_cap(target_ref))
+    if can_complete and target_ref.endswith(".md"):
+        target_href = "/workspace?note_path=" + quote(target_ref, safe="")
+        target_text = (
+            '<a class="commitment-target-link" data-testid="commitment-target-link" '
+            f'href="{_e(target_href)}">{target_text}</a>'
+        )
     target_html = (
         '<div class="commitment-target" data-testid="commitment-target" '
         f'data-target-ref="{_e(target_ref)}">'
         f'<span class="commitment-arrow" aria-hidden="true">&#8594;</span>'
-        f"{_e(_cap(target_ref))}</div>"
+        f"{target_text}</div>"
         if target_ref
         else ""
     )
+    done_html = ""
+    if can_complete:
+        done_path = f"/api/companion/commitments/{quote(str(item.get('commitment_id') or ''), safe='')}/complete"
+        done_html = (
+            '<div class="commitment-actions">'
+            '<button type="button" class="btn btn--secondary commitment-done" '
+            'data-testid="commitment-done" '
+            f'data-api-path="{_e(done_path)}" '
+            f'aria-label="Done reviewing {_e(_cap(summary or target_ref))}" '
+            'onclick="reviewListDone(this)">Done</button>'
+            '<span class="commitment-done-status" data-testid="commitment-done-status" '
+            'role="status"></span>'
+            "</div>"
+        )
     prov_html = _commitment_provenance_html(render_kind=render_kind, item=item)
     return f"""
             <article
@@ -5841,14 +5864,19 @@ def _render_commitment_item(item: dict) -> str:
               data-commitment-family="{_e(family)}"
               data-commitment-kind="{_e(kind)}"
               data-commitment-id="{commitment_id}"
-              data-affordance-status="read-only">
+              data-affordance-status="{"available" if can_complete else "read-only"}">
               <div class="commitment-item-top">
                 {summary_html}
                 {kind_tag}
               </div>
               {target_html}
               {prov_html}
+              {done_html}
             </article>"""
+
+
+def _any_completable(items: list[dict]) -> bool:
+    return any(item.get("can_complete") is True for item in items)
 
 
 def _render_commitment_group(
@@ -5881,7 +5909,7 @@ def _render_commitment_group(
             class="commitment-group {family_class}"
             data-testid="commitment-group-{_e(family)}"
             data-commitment-family="{_e(family)}"
-            data-affordance-status="read-only">
+            data-affordance-status="{"available" if _any_completable(items) else "read-only"}">
             <div class="commitment-group-head">
               <span class="commitment-group-label" data-testid="commitment-group-label-{_e(family)}">{_e(label)}</span>
               <span class="commitment-group-sub">{_e(sublabel)}</span>
@@ -5892,10 +5920,11 @@ def _render_commitment_group(
 
 
 def _render_commitments_mode(surface: dict | None) -> str:
-    """Render the read-only commitment surface (#2075, parent #1960).
+    """Render the commitment surface (#2075, parent #1960).
 
     Consumes the normalized slice-2 ``runtime.commitments`` field and renders it
-    read-only — strictly no mutation / state-transition affordance. Visually
+    read-only, except for Done on the items the runtime marks as completable
+    (#7191). Visually
     distinguishes the next-action family (next + waiting) from the review-cycle
     family (review_return) via separate labelled groups and per-item markers.
     Degrades honestly: a missing field renders ``not-shown`` and a degraded
@@ -5992,6 +6021,7 @@ def _render_commitments_mode(surface: dict | None) -> str:
         sublabel="returns to you",
         items=review_cycle_items,
     )
+    completable = _any_completable(next_action_items + review_cycle_items)
     as_of = _e(str((surface or {}).get("as_of") or "").strip())
     foot_html = (
         '<div class="commitments-foot" data-testid="commitments-as-of">'
@@ -6005,12 +6035,12 @@ def _render_commitments_mode(surface: dict | None) -> str:
           class="commitments-mode"
           data-testid="commitments-mode"
           data-commitment-state="populated"
-          data-affordance-status="read-only"
-          data-read-only="true"
+          data-affordance-status="{"available" if completable else "read-only"}"
+          data-read-only="{"false" if completable else "true"}"
           data-capability="commitments">
           <div class="rail-state-row">
             <span class="rail-state-label">Commitments</span>
-            <span class="rail-state-value">read-only</span>
+            <span class="rail-state-value">{"active" if completable else "read-only"}</span>
           </div>
           {next_group}
           {review_group}
@@ -7025,6 +7055,18 @@ def _panel_apply_script() -> str:
         var scroll = rail ? rail.scrollTop : 0;
         var acknowledged = null;
         var resultStatus = null;
+        // An approval can put the note on the Review list, so show the list as it is now.
+        function showCommitments(fresh) {
+          var next = fresh.querySelector('[data-testid="commitments-mode"]');
+          if (!next || !rail) return;
+          var node = document.importNode(next, true);
+          var current = rail.querySelector('[data-testid="commitments-mode"]');
+          var body = rail.querySelector('.rail-placeholder-body');
+          if (current) current.replaceWith(node);
+          else if (body) body.appendChild(node);
+          var resting = rail.querySelector('[data-testid="rail-resting-commitments"]');
+          if (resting) resting.remove();
+        }
         function show(node) {
           var proposals = Array.prototype.slice.call(document.querySelectorAll(
             '[data-testid="workspace-panel-proposal-row"], [data-testid="palette-proposal-row"]'));
@@ -7089,6 +7131,7 @@ def _panel_apply_script() -> str:
           return response.text();
         }).then(function (html) {
           var fresh = new DOMParser().parseFromString(html, 'text/html');
+          showCommitments(fresh);
           var projected = matchingRow(fresh, '[data-testid="workspace-panel-proposal-row"]', id);
           show(resultStatus === 'blocked' && projected ? projected : acknowledged);
         }).catch(function () {
@@ -14092,6 +14135,10 @@ def render_index_html(
     }}
     .commitment-arrow, .commitment-cycle {{ color: var(--fg-2); }}
     .commitment-cycle {{ font-family: var(--font-mono); font-size: 11px; margin-right: 5px; }}
+    .commitment-target-link {{ color: inherit; overflow-wrap: anywhere; }}
+    .commitment-target-link:hover {{ color: var(--accent); }}
+    .commitment-actions {{ display: flex; align-items: center; gap: 8px; margin-top: 6px; }}
+    .commitment-done-status {{ font-size: 11px; color: var(--fg-2); line-height: 1.4; }}
     .commitment-prov {{ font-size: 11px; margin-top: 3px; line-height: 1.4; font-style: italic; }}
     /* next_action — warm, clearest (still calm) */
     .commitment-item.k-next {{ border-left-color: var(--accent); }}
@@ -16361,6 +16408,43 @@ def render_index_html(
       }});
   }}
 
+  function reviewListDone(button) {{
+    if (button.disabled) return;
+    var item = button.closest('[data-testid="commitment-item"]');
+    var status = item.querySelector('[data-testid="commitment-done-status"]');
+    button.disabled = true;
+    status.textContent = '';
+    fetch(button.dataset.apiPath, {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: '{{}}'
+    }})
+      .then(function(response) {{
+        return response.json().then(function(data) {{
+          if (!response.ok) {{
+            var detail = data && data.detail ? data.detail : {{}};
+            throw new Error(detail.message || 'Could not be marked as done. Try again.');
+          }}
+          // A 200 can also be the "choose a vault" answer, which completes nothing.
+          if (data.commitment_id !== item.dataset.commitmentId || data.state !== 'done') {{
+            throw new Error('Could not be marked as done. Open your vault and try again.');
+          }}
+        }});
+      }})
+      .then(function() {{
+        item.setAttribute('data-commitment-state', 'done');
+        item.setAttribute('data-affordance-status', 'read-only');
+        button.remove();
+        status.textContent = 'Done. Off your Review list.';
+        var count = item.parentElement.querySelector('.commitment-group-count');
+        if (count) count.textContent = Math.max(0, Number(count.textContent) - 1);
+      }})
+      .catch(function(error) {{
+        button.disabled = false;
+        status.textContent = error.message;
+      }});
+  }}
+
   function vbToggleFilter(el) {{
     var key = el.dataset.key;
     var val = el.dataset.value;
@@ -17675,6 +17759,8 @@ def make_handler(
             re.compile(r"^/api/companion/calibration/revisits/[^/]+/(?:decision|dismiss)$"),
             # DEBRIEF-03 accept/dismiss disposition (dismiss archives, never deletes).
             re.compile(r"^/api/companion/episode-debriefs/debrief-[0-9a-f]{64}/review$"),
+            # Done on a Review list item (#7191).
+            re.compile(r"^/api/companion/commitments/[^/]+/complete$"),
             # MCA #6763: the user's direct meeting question (answer is read-only).
             MEETING_SIDECAR_QUESTION_PATH_PATTERN,
             # #6764: build a verified note proposal, and accept a stored proposal by id.

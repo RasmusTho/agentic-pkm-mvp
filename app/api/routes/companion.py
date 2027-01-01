@@ -154,6 +154,12 @@ from app.relevance import collect_now_moments
 from app.resurfacing.runtime import evaluate_resurfacing_candidates
 from app.knowledge.artifact_identity import inspect_note_artifact_identity
 from app.services.commitment_persistence import load_commitments
+from app.services.review_list import (
+    REVIEW_COMMITMENT_KIND,
+    NotAReviewItemError,
+    ReviewItemNotFoundError,
+    complete_review,
+)
 from app.services.llm import LLMError
 from app.tts.cache import TTSUnsafeCacheRootError, audio_path
 from app.tts.config import load_tts_config
@@ -2049,8 +2055,8 @@ class ScopedVaultNoteListResponse(BaseModel):
 
 
 # Commitments are surfaced from durable vault artefacts (slice 1, #2073), not from any
-# ephemeral AgentState. The surface is read/proposal-only: it carries an explicit
-# read-only marker and never triggers a commitment write or state transition.
+# ephemeral AgentState. Reading the surface never triggers a commitment write or state
+# transition. The owner's Done on a Review item is a separate request (#7191).
 COMMITMENT_SURFACE_SOURCE = "vault.commitment_artefacts"
 
 
@@ -2071,6 +2077,17 @@ class CommitmentSurfaceItem(BaseModel):
     # relative calc lives here, server-side, so the pure HTML render stays
     # clockless. ``None`` when ``last_reviewed`` is absent or unparseable.
     last_reviewed_relative: str | None = None
+    # Whether the owner can press Done on this item (#7191).
+    can_complete: bool = False
+
+
+class CommitmentCompleteResponse(BaseModel):
+    commitment_id: str
+    state: str
+    last_reviewed: str | None = None
+    # False when the item was already done, so nothing changed and no receipt was written.
+    changed: bool
+    receipt_id: str | None = None
 
 
 class CommitmentSurfaceState(BaseModel):
@@ -3366,6 +3383,7 @@ def _commitment_surface_item(
         review_cadence=record.review_cadence,
         last_reviewed=record.last_reviewed,
         last_reviewed_relative=_relative_days_ago(record.last_reviewed, today=today),
+        can_complete=record.commitment_kind == REVIEW_COMMITMENT_KIND and record.state != "done",
     )
 
 
@@ -5018,6 +5036,91 @@ def queue_vault_browser_review(
         artifact_id=artifact_id,
         artifact_uuid=artifact_uuid,
         note_path=note_path,
+    )
+
+
+@router.post(
+    "/commitments/{commitment_id}/complete",
+    response_model=CommitmentCompleteResponse | VaultSelectionRequiredResponse,
+)
+def complete_companion_commitment(
+    commitment_id: str,
+    request: Request,
+) -> CommitmentCompleteResponse | VaultSelectionRequiredResponse:
+    """Take one item off the Review list, on the owner's explicit Done (#7191)."""
+
+    vault_root = _active_companion_vault_root_or_picker(require_initialized=True)
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
+    # Same seal as the other owner writes: the item must be in the sealed binding.
+    require_compatibility_write_root(request, vault_root)
+    try:
+        # The list writer asserts WriteGuard before it changes the file.
+        change = complete_review(
+            commitment_id,
+            vault_root=vault_root,
+            today=datetime.datetime.now(datetime.timezone.utc).date(),
+        )
+    except WritesBlockedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "writeguard_blocked", "state": "blocked", "message": str(exc)},
+        ) from exc
+    except ReviewItemNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail={"error": "commitment_not_found", "message": str(exc)},
+        ) from exc
+    except NotAReviewItemError as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": "commitment_not_completable", "message": str(exc)},
+        ) from exc
+    except KnowledgeWriteConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "commitment_changed",
+                "message": "the item changed while it was being completed; try again",
+            },
+        ) from exc
+
+    record = change.record
+    receipt_id: str | None = None
+    if change.changed:
+        try:
+            receipt_id = confirm_module._emit_projection_event(
+                "panel.action.logged",
+                {
+                    "action_id": record.commitment_id,
+                    "action": {"id": record.commitment_id, "label": "Done"},
+                    "note_path": record.target_ref,
+                    "reason": "review_completed",
+                    "status": "success",
+                    "outcome": "success",
+                    "display_verb": "Reviewed",
+                    "run_label": "Review list",
+                    "transition": change.transition,
+                },
+                trace_id=uuid4().hex,
+            )
+        except confirm_module.PanelReceiptPersistenceError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "authority_receipt_persistence_failed",
+                    "state": "not_acknowledged",
+                    "message": (
+                        "The item is off the Review list, but the receipt for it could "
+                        "not be saved."
+                    ),
+                    "trace_id": exc.trace_id,
+                },
+            ) from exc
+    return CommitmentCompleteResponse(
+        commitment_id=record.commitment_id,
+        state=record.state,
+        last_reviewed=record.last_reviewed,
+        changed=change.changed,
+        receipt_id=receipt_id,
     )
 
 

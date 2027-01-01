@@ -324,6 +324,26 @@ Architectural reading note:
   - `PANEL_AGENT_PIPELINE=direct|planner` selects whether to emit promotion directly (default) or also create plans (planner mode).
 
 ## UAT / Trying it out
+
+### What an approved action leaves behind (#7191)
+
+The line in the note's AI status says what happened, not only that the action was received:
+
+| Line | Meaning | Response and receipt |
+|---|---|---|
+| `✅ <label> (<time>)` | The action was triggered. For `queue_review` the note is on the Review list. A promotion gets the same line when its intent is handed to the promotion handler. | `executed` / `success` |
+| `⏳ <label> (queued, <time>)` | A named downstream handler will carry it out. | `logged` |
+| `ℹ️ <label> (recorded only, nothing was done, <time>)` | Nothing handles this action. Examples: `note.archive`, `ingest.summary.create`. | `logged`; inspector state `recorded` |
+| `⚠️ <label> (<reason>, <time>)` | The effect was refused or failed. | `logged`; a failed Review list write has inspector state `failed` |
+
+`queue_review` puts the note on the Review list itself, so it is `executed` only when the note is on
+the list. See `docs/COMMITMENT_SURFACING/README.md :: The Review list: queue a note, press Done (#7191)`.
+It is also the one checked action that the LLM decider cannot deselect: the owner has already chosen it,
+so a model that picks nothing must not drop it. Other checked actions are still selected by the decider.
+Whether anything handles an action is read from `HANDLED_DISPATCH_TOPICS`. The older inline note path
+(`handle_note_update`) uses the same "recorded only" text, also counts an event that the in-process
+planner has a flow for as handled, and has no Review list effect of its own.
+
 - The quickest way to exercise PanelAgent + watcher flows on a small set of notes is in `docs/runbooks/UAT_PANEL_WATCHER.md` (prep notes, targeted ingest, panel run-many, watcher dry-run/run, and what to observe).
 
 ### Companion UI operational-loop UAT — #1604 (2026-06-06)
@@ -339,6 +359,8 @@ Governed `queue_review` loop proven end-to-end:
 - **Durable receipt visibility** — the workspace orientation governance summary reflected the governed receipts (`latest_receipt_outcome=rejected`, pending proposal/receipt counts, `source_ref.kind=receipt` / `panel.receipts`).
 
 Scope boundary: this proves the **governance-handoff** (`queue_review`) loop and its durable receipt in the governance/receipt layer. The **in-note checkbox-projection** path was not exercised — the note's `AI-åtgärder` option was not a runtime-declared selectable option — and is tracked as follow-up **#1621**. No broader Companion UI production readiness is claimed.
+
+Later correction: this run reported `status=executed` although nothing acted on the event. Since #7191 the same loop is `executed` because the note is put on the Review list, and `panel.governance.requested` is no longer emitted for it.
 
 ### In-note checkbox-projection receipt loop — #1621 (2026-06-06)
 

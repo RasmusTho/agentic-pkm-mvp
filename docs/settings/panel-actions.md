@@ -63,7 +63,7 @@ mappings:
       - "Köa den här anteckningen för granskning"
       - "Queue this note for review"
       - "Queue for review"
-    description: "Stage a governed review proposal for this note without mutating review_state."
+    description: "Put this note on the Review list in Companion until the owner marks it done, without mutating review_state."
     llm_hint: "Choose this when the instruction asks to queue, schedule, or stage the note for review."
     intent_type: "note_lifecycle"
     trust_verb: "APPLY"

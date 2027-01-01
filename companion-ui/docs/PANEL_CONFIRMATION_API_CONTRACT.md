@@ -284,6 +284,10 @@ establish execution. With no triggered action, confirmation uses the existing
 decision without claiming an action executed or adding a mutation to force a
 positive result. Guard, same-turn and idempotency behavior stays unchanged.
 
+For `queue_review` the triggered result means that the note is on the Review list
+(#7191). If the list could not be written, the result is `logged`. An action that
+nothing handles is also `logged`, and the note says that it was recorded only.
+
 The existing Companion page proxy can carry a derived confirmation fragment in
 the optional `X-Companion-Panel-Confirmation` response header. It uses the existing
 Python renderer for the exact POST acknowledgement, matched to proposal,
