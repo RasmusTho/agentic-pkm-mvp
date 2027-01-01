@@ -65,6 +65,29 @@ services:
             "reason=pinned_entrypoint_exits") in capsys.readouterr().err
 
 
+def test_flagged_interpreters_and_python_files_are_pinned(tmp_path: Path) -> None:
+    # The instance-state-init command of root 2318505df.
+    compose = """
+services:
+  instance-state-init:
+    command:
+      - /bin/bash
+      - -p
+      - -c
+      - >-
+        export PATH=/usr/local/bin:/usr/bin:/bin;
+        /bin/bash -p /app/scripts/prepare_instance_state_permissions.sh
+        /app/instance-state /app/instance-ownership
+        && /usr/local/bin/python -I -S /app/app/watcher/prepare_heartbeat_ownership.py
+"""
+    entrypoints = pinned.extract_entrypoints([compose])
+    targets = {"/app/scripts/prepare_instance_state_permissions.sh",
+               "/app/app/watcher/prepare_heartbeat_ownership.py"}
+    assert {(e.kind, e.target) for e in entrypoints} == {("script", target) for target in targets}
+    assert {(r.target, r.reason) for r in pinned.check_candidate(tmp_path, entrypoints)} == {
+        (target, pinned.SCRIPT_MISSING) for target in targets}
+
+
 def test_current_main_supports_pinned_compose_entrypoints() -> None:
     roots = pinned.load_snapshot(SNAPSHOT)
     assert roots, "the snapshot must name the roots DEV and TEST pin"

@@ -1,6 +1,6 @@
-State: Active blocked validation hub #4375.
-Doc role: Parent validation-hub contract
-Authority: The capability README owns stable decomposition. The live GitHub parent owns backlog and validation state after filing.
+State: Retired. Parent #4375 closed as not planned on 2026-12-30.
+Doc role: Historical parent issue
+Authority: See the [retirement note](README.md) for the outcome. The original scope and dependencies follow.
 
 # Parent feature issue — BuilderOps temporal intention authority
 

@@ -7,7 +7,7 @@ managed DevUI deployment, richer Focus/conversation/actions, whole BSC lens and 
 acceptance remain targets. The active BuilderOps control plane does not establish those outcomes.
 Existing GitHub Issues remain executable backlog truth.
 Doc role: Builder System implementation and sequencing plan
-Authority: Owns the proposed dependency order for realizing `docs/DEVUI.md`. Subordinate to accepted ADRs, DDO and BuilderOps control-plane specifications, live Issue contracts, and current-state owner docs.
+Authority: Owns the proposed dependency order for realizing `docs/DEVUI.md`. Subordinate to accepted ADRs, BuilderOps control-plane specifications, live Issue contracts, and current-state owner docs.
 Owner: Builder System governance
 Temporal class: planning
 Review cadence: event-driven after each phase or dependency change
@@ -25,7 +25,7 @@ Deliver an owner entry where the following is experienced as one flow:
 see → decide → act → verify
 ```
 
-The plan builds no new control plane. It composes existing CKM, BuilderOps, DDO, dispatcher, and GitHub boundaries, and activates writes only when their normal gates are satisfied.
+The plan builds no new control plane. It composes existing CKM, BuilderOps, dispatcher, and GitHub boundaries, and activates writes only when their normal gates are satisfied.
 
 The minimum coherent product is one devUI home with three zones (**Now**, **Needs you**, **Ready to
 try**), one contextual focus view, and one command/receipt view. Capability, work, evidence, run,
@@ -53,7 +53,7 @@ or concepts the owner must understand to complete the flow.
 2. One experience means shared navigation and context, not shared authority.
 3. CKM is always a non-authoritative evidence lens.
 4. Static CKM Direction B gains no fetch, approval, persistence, or execution path.
-5. Every authority-bearing action initiated through devUI crosses the separate authenticated BuilderOps/DDO boundary.
+5. Every authority-bearing action initiated through devUI crosses the separate authenticated BuilderOps boundary.
 6. GitHub, Git/worktree, dispatcher, CI, review, merge, and closure remain delivery truth.
 7. Browser, DOM, and local storage never hold durable decisions or run state.
 8. `missing`, `stale`, `unread`, `unavailable`, and `zero` are distinct states.
@@ -98,13 +98,13 @@ it. See `docs/audits/BUILDER_SYSTEM_INTENT_EVIDENCE_GOVERNANCE_2026-08-10.md`.
 | Product/Runtime SoI evidence | bounded SoI Evidence View v0 composer and manifest | Read-only proof delivered by PR #4711; optional Overview reference retains explicit denominator and claim horizons |
 | First narrow command | Existing artifact-first `start-model-inquiry` skill and receipt | FCP-04 / #4697 delivers nonvisual exact preview, authenticated admission, shared facade and destination reservation/readback; operator-owned host activation and visual/capability acceptance remain separate |
 | Builder System Control | Owner docs, process map, skill contracts, bounded capability declarations, source-owned intent/decision/evidence joins, BuilderOps/live evidence | BSC-01..03 pure nonvisual inputs delivered; source-connected route/UI, previews and whole lens remain targets |
-| Proposal/preview | `DeliveryRequest.v1`, `DeliveryPreview.v1`, pure plan compiler | DDO-06 target; compiler seam delivered |
-| Lawful transitions | DDO reducer and versioned lifecycle commands | Pure reducer delivered; durable binding is DDO-05 target |
-| Worker | `WorkerRuntimePort` and context/invocation/result contracts | Seam delivered; durable correlation/reattach target |
+| Proposal/preview | Exact workflow preview bound to the approved scope | The DDO compiler was retired with #4163 |
+| Lawful transitions | Authenticated workflow commands | The workflow must prove authority for each effect |
+| Worker | The selected workflow's context, attempt and result records | The DDO worker schemas, runner and reducer were removed. |
 | Durable state/effects | BuilderOps PostgreSQL transaction/outbox/fencing kernel | Dedicated control plane activated per #5181's 2026-09-12 receipt; complete client-authority cutover and selected workflow effects require their own proof |
 | Live status | `DeliveryRunView.v1` | Specified target, not delivered |
 | Delivery truth | GitHub/dispatcher/Git/CI/review/merge/closure | Existing authority |
-| Results | `DeliveryReceipt.v2` and attempt-terminal evidence | Receipt seam delivered; complete attempt terminality target |
+| Results | Workflow receipts and attempt-terminal evidence | `DeliveryReceipt.v2` was removed with #4163; complete attempt terminality target |
 | Visual base | Yggdrasil Design System and tested Cockpit patterns | PR #5157 supplies the connected read-only repository shell; #4982 supplies illustrative unified-journey design evidence. Fixture-bound BSC validation, complete accessibility, VM102 deployment, and owner acceptance remain separate targets |
 
 The [current-state owner](../DEVUI.md#current-state-and-target) binds these distinctions to the
@@ -138,7 +138,7 @@ owner-pilot, execution-permission, maturity, legality, or owner-acceptance evide
 Infrastructure and authority work may run earlier wherever the selected
 operation requires it; later milestone placement never waives a prerequisite. M2 uses a separately
 authorized Issue-delivery operation. Start Model Inquiry is an earlier integration exercise and
-retains its no-code/no-GitHub-effect boundary. Full DDO completion is not a universal first-loop gate.
+retains its no-code/no-GitHub-effect boundary. The DDO plan (#4163) has been retired.
 
 The Issue operation reuses the existing single-Issue Codex launcher and owning delivery skills.
 Its [implementation sequence](../BUILDER_FACTORY_ACCEPTANCE/README.md#issue-delivery-implementation-slices)
@@ -155,7 +155,7 @@ The first contract tasks are [bounded action admission](../BUILDER_FACTORY_ACCEP
 [owner outcome authority](../BUILDER_FACTORY_ACCEPTANCE/DEFINE_OWNER_OUTCOME_AUTHORITY.md), and
 [managed runtime/pilot reconciliation](../DEVUI_STAGE_A_READ_ONLY_OVERVIEW/RECONCILE_MANAGED_OWNER_PILOT.md).
 The [bounded action contract](../BUILDER_FACTORY_ACCEPTANCE/README.md#bounded-action-admission)
-now separates the inquiry seam from DDO-specific #4169. FCP-04 / #4697 delivers its repository
+defines the inquiry boundary independently of delivery. FCP-04 / #4697 delivers its repository
 admission and destination reservation/readback implementation; live host activation remains
 operator-owned. The outcome and managed-pilot contracts are also defined; source-backed dependent Issue
 maintenance follows their merge. Live readiness still depends on each exact Issue, its consumed
@@ -224,7 +224,7 @@ the next legal step without exposing subsystem topology.
 After the read-only synthesis/overview and before the general delivery-command path, deliver the
 bounded owner-control slice specified in `docs/DEVUI_FOCUS_CONVERSATION_PORT/README.md`. The first
 authenticated action remains the narrow Start Model Inquiry path; it is the smallest useful steering
-surface and is intentionally sequenced before full DDO controls.
+surface.
 
 specified in `docs/DEVUI_FOCUS_CONVERSATION_PORT/README.md`:
 
@@ -239,12 +239,10 @@ specified in `docs/DEVUI_FOCUS_CONVERSATION_PORT/README.md`:
 4. complete the governed Yggdrasil handoff from the stable Focus, source-state, conversation, and
    command/receipt fixtures before deriving any visual implementation slice.
 
-This is not an early activation of the general Stage B DDO command chain. Start Model Inquiry is a
-narrow pre-Issue workflow documented in the Builder System process map, but its cost-bearing Start
+Start Model Inquiry is a narrow pre-Issue workflow documented in the Builder System process map, but its cost-bearing Start
 still crosses the existing BuilderOps control-plane service under the
 [bounded admission contract](../BUILDER_FACTORY_ACCEPTANCE/README.md#bounded-action-admission).
-#4169 owns the DDO-specific bridge. The current loopback-only read
-route is not approval authentication, and single-flight locking alone is not durable idempotency.
+The current loopback-only read route is not approval authentication, and single-flight locking alone is not durable idempotency.
 FCP-04 / #4697 delivers authenticated admission and proposal-scoped operation-key reservation/readback
 in the existing inquiry destination, with production-constructor and no-effect host-boundary proof.
 Its versioned host protocol requires separate operator activation and current permissions before
@@ -282,8 +280,7 @@ trial or acceptance.
 The delivery order is:
 
 1. the authenticated action boundary binds the exact `TypedCommandProposal.v1` and immutable
-   approval manifest for `Start/Hold` on the first bounded Model Inquiry path; a separately
-   approved DDO operation uses `DeliveryRequest.v1` + `DeliveryPreview.v1` under #4169;
+   approval manifest for `Start/Hold` on the first bounded Model Inquiry path;
 2. the deployment/verification owner emits an exact candidate-bound ready-to-try receipt, including
    environment, health/read-only smoke, rollback identity, and source freshness;
 3. the existing owner-disposition boundary records an explicit trial or rejection, and later an
@@ -293,8 +290,7 @@ The delivery order is:
 
 A technical wait, missing receipt, contradictory source, stale candidate, unavailable model, or
 ambiguous launch remains a visible system condition. It does not become an owner decision, a ready
-state, or an automatic retry. The first path uses the admitted non-DDO Model Inquiry workflow;
-full DDO controls remain behind #4169 and its existing authenticated owners.
+state, or an automatic retry. The first path uses the admitted Model Inquiry workflow.
 
 ### Stage B — decide and act: contextual command surface
 
@@ -308,9 +304,7 @@ result reads remain limitations. This reduces context reconstruction but does no
 authenticated Stage B controls or complete M2. The current boundary is owned by
 `docs/DEVUI.md :: Current state and target`.
 
-Full DDO remains a later mechanism chain. It must not block the LLM-assisted overview or the bounded
-first control path above, but every authority-bearing effect still waits for its named authenticated
-owners, exact scope, and truthful readback.
+Every effect still requires its authenticated owner, exact scope and verified readback.
 
 Attach proposal, preview, exact approval, live progress, and lawful controls to the selected item.
 The owner sees **AI can continue**, **Your decision is needed**, or **Blocked by evidence or
@@ -322,15 +316,9 @@ with the consequence of each, a recommendation, and **If you don't answer** (wha
 the safe default). Keep the exact request/preview/evidence scope that approval binds alongside the
 brief. Do not present routine agent choices or technical recovery paths as owner options.
 
-Request/preview design may proceed as read-only contracts and fixtures, but authority-bearing
-activation waits for the existing mechanism chain:
-
-1. #3603 and #4168 establish the durable BuilderOps service/effect path.
-2. #4169 supplies request, preview, initiation, run view, and dormant authenticated controls.
-3. #3604, #4217, and #4466 close terminality and retry-evidence gaps.
-4. #3793 performs the PostgreSQL authority cutover before controls activate.
-5. #4170 validates deterministic delivery, TCD, and crash recovery; #3690 later enacts the accepted
-   cutover wording.
+Read-only previews can use fixtures. Before enabling a control, the selected workflow must
+prove authenticated approval, durable admission, recovery and readback for that operation.
+The original DDO sequence (#4163) was retired. Its reducer and compiler have been removed.
 
 Do not add `CapabilityDeliveryIntent`; `DeliveryRequest.v1` and `DeliveryPreview.v1` carry the
 proposal semantics. Changed source, scope, acceptance profile, or freshness invalidates preview.
@@ -457,8 +445,7 @@ not fixture-derived support or additional #5405 effect authority. The future
 host-profile producer and bob activation remain with FCA-ID-03/04's existing owners. Actual managed
 Overview/Focus integration must consume the addressed delivery/candidate readback and be observed
 on the approved runtime; a bounded caller supplying a pure projection is not that integration.
-Preserve M1 throughout. #4168's DDO reducer/outbox and #5352's Product operation HTTP kernel do not
-become prerequisites of this agent-led documentation route.
+Preserve M1 throughout. This documentation route is independent of the Product HTTP kernel (#5352).
 
 The finite host path is owned by
 [FCA-ID-HOST-CANDIDATE](../BUILDER_FACTORY_ACCEPTANCE/README.md#fca-id-host-candidate--protected-candidate-and-continuation-contract)
@@ -486,7 +473,7 @@ governed action and deployment keeps its own operator/owner acknowledgement and 
 ## Definition of done
 
 The target is complete only when the owner can see, decide, act, and verify in one experience without
-reconstructing the underlying delivery system; every write crosses the authenticated BuilderOps/DDO
+reconstructing the underlying delivery system; every write crosses the authenticated BuilderOps
 authority boundary; CKM remains non-authoritative; read states fail explicitly; run status and
 terminal receipts are grounded in delivery truth; no browser/Product/SQLite/graph fallback authority
 exists; static CKM and CLI/API remain valid independent paths; and every mechanism gate has the

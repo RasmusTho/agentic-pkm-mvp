@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.config.llm import ensure_provider
 from app.config.activation_scope import runtime_activation_scope
 from app.index.doctor import diagnose_index
+from app.api.agent_sso import AgentSignIn
 from app.middleware.trace import TraceIdMiddleware
 from app.observability import configure_metrics, setup_logging
 from app.observability.status_service import register_source_understanding_availability_provider
@@ -312,6 +313,8 @@ def _run_cold_volume_startup_binding() -> None:
         return
     try:
         from app.ops.heimdal_cold_volume import (
+            ArchiveVolumeRefusedError,
+            is_archive_volume_declared,
             load_channel_archive_metadata,
             is_verified_archive_volume_ready,
             require_archive_volume_ready,
@@ -319,10 +322,16 @@ def _run_cold_volume_startup_binding() -> None:
 
         config_root = Path(os.getenv("PKM_CONFIG_ROOT", Path.cwd()))
         channel = os.getenv("PKM_ENVIRONMENT", "prod").lower()
-        metadata = load_channel_archive_metadata(
-            config_root=config_root,
-            channel=channel,
-        )
+        try:
+            metadata = load_channel_archive_metadata(
+                config_root=config_root,
+                channel=channel,
+            )
+        except ArchiveVolumeRefusedError:
+            if is_archive_volume_declared(config_root=config_root, channel=channel):
+                raise
+            logger.info("Heimdal cold volume not configured; cold storage is off")
+            return
         volume_proof = require_archive_volume_ready(
             metadata,
             expected_channel=channel,
@@ -398,6 +407,8 @@ def _create_app() -> FastAPI:
             response.headers['X-PKM-Activation-Scope'] = scope
             response.headers['X-PKM-Full-Channel-Qualified'] = 'false'
             return response
+    # Inside the trace middleware, so a refused agent token also gets a trace id.
+    application.add_middleware(AgentSignIn)
     application.add_middleware(TraceIdMiddleware)
     application.mount("/static", StaticFiles(directory=static_dir), name="static")
     configure_metrics(application)

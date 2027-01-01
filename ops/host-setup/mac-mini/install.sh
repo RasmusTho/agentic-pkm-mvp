@@ -82,6 +82,9 @@ if [ ! -r "$BACKUP_LIST_KEY" ]; then
   echo "        #   no-agent-forwarding,no-X11-forwarding,no-pty <contents of $BACKUP_LIST_KEY.pub>"
 fi
 
+# 4d. TARS storage alert (#6736); set TARS_SSH_HOST to the SSH alias of TARS --
+"$HERE/install_tars_pool_probe.sh"
+
 # 5. Verify + next steps ----------------------------------------------------
 echo
 echo "== Gateway health =="

@@ -71,6 +71,9 @@ AuthSubject = Literal[
     # ADR-0070: the remote MCP ingress. Only that separate listener can establish it,
     # after verifying the host-side remote grant.
     "remote_mcp_grant",
+    # ADR-0072: an agent whose SSO access token was verified and whose identity is on the
+    # host-owned list. Never stored in the role record.
+    "agent_sso_token",
 ]
 
 PrincipalKind = Literal["human", "delegated_operator_role", "background_runtime_role"]

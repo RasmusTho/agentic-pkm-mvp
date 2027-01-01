@@ -28,7 +28,7 @@ from zipfile import ZipFile
 if __package__ in {None, ''}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.ops.pg_acceptance import require_pass
+from app.ops.pg_acceptance import V1_PROFILE, V2_PROFILE, receipt_binding, require_historical_pass, require_pass
 from scripts.postmerge_controller import (
     CandidateRefused, _pause_time, checkpoint_lock, read_checkpoint_document, validate_observation,
 )
@@ -37,6 +37,8 @@ REPOSITORY = 'RasmusTho/agentic-pkm-mvp'
 IMAGE_REPOSITORY = 'ghcr.io/rasmustho/pkm-app'
 BUILD_WORKFLOW = '.github/workflows/app-image-build.yml'
 BUILD_JOB = 'Build SHA-tagged app image'
+# Runs the product PG selection inside the image that BUILD_JOB pushed (#6806).
+PRODUCT_PG_JOB = 'Product PG acceptance'
 # Host-independent deploy suites run sharded in Actions for the exact SHA
 # (#6815); TEST admission needs this verdict job and the native host heavy.
 DEPLOY_SUITE_WORKFLOW = '.github/workflows/postmerge-deploy-suite.yml'
@@ -128,8 +130,24 @@ def _github(path: str) -> bytes:
     return result.stdout
 
 
+def _passed_job_attempt(jobs: list[dict[str, Any]], name: str, run: dict[str, Any], reason: str) -> int:
+    """Return the attempt that holds the most recent `name` job, and refuse unless it passed."""
+    rows = [j for j in jobs if j.get('name') == name]
+    if any(j.get('run_id') != run['id'] or type(j.get('run_attempt')) is not int
+           or j['run_attempt'] < 1 for j in rows):
+        raise CandidateRefused(reason)
+    # A retained admitted attempt survives later workflow reruns. Future jobs
+    # cannot authenticate an earlier image; select only its completed history.
+    attempt = max((j['run_attempt'] for j in rows if j['run_attempt'] <= run['run_attempt']), default=0)
+    latest = [j for j in rows if j['run_attempt'] == attempt]
+    if len(latest) != 1 or latest[0].get('status') != 'completed' or latest[0].get('conclusion') != 'success':
+        raise CandidateRefused(reason)
+    return attempt
+
+
 def load_candidate(run_id: int, *, run_attempt: int | None = None,
                    read: Callable[[str], bytes] | None = None) -> Candidate:
+    """Admit a new candidate, or with `run_attempt` read back one that was admitted before."""
     read = read or _github
     suffix = '' if run_attempt is None else f'/attempts/{run_attempt}'
     run = json.loads(read(f'repos/{REPOSITORY}/actions/runs/{run_id}{suffix}'))
@@ -140,19 +158,12 @@ def load_candidate(run_id: int, *, run_attempt: int | None = None,
     jobs = json.loads(read(f'repos/{REPOSITORY}/actions/runs/{run_id}/jobs?filter=all&per_page=100'))
     if jobs['total_count'] > 100:
         raise CandidateRefused('build_job_listing_incomplete')
-    builds = [j for j in jobs['jobs'] if j.get('name') == BUILD_JOB]
-    if not builds or any(j.get('run_id') != run_id or type(j.get('run_attempt')) is not int
-                         or j['run_attempt'] < 1 for j in builds):
-        raise CandidateRefused('build_job_identity_refused')
-    # A retained admitted attempt survives later workflow reruns. Future jobs
-    # cannot authenticate an earlier image; select only its completed history.
-    builds = [j for j in builds if j['run_attempt'] <= run['run_attempt']]
-    if not builds:
-        raise CandidateRefused('build_job_identity_refused')
-    attempt = max(j['run_attempt'] for j in builds)
-    latest = [j for j in builds if j['run_attempt'] == attempt]
-    if len(latest) != 1 or latest[0].get('status') != 'completed' or latest[0].get('conclusion') != 'success':
-        raise CandidateRefused('build_job_identity_refused')
+    attempt = _passed_job_attempt(jobs['jobs'], BUILD_JOB, run, 'build_job_identity_refused')
+    # The job takes the digest from the image job of its own run. An older pass proves an older
+    # image. Candidates admitted before #6806 have no such job and stay readable.
+    if run_attempt is None and _passed_job_attempt(
+            jobs['jobs'], PRODUCT_PG_JOB, run, 'product_pg_not_passed') < attempt:
+        raise CandidateRefused('product_pg_not_passed')
     # A failed-jobs-only rerun may reuse the already-passed image job. Bind its
     # actual attempt rather than requiring an unnecessary rebuild or new commit.
     artifacts = json.loads(read(f'repos/{REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100'))
@@ -383,8 +394,16 @@ def poll(directory: Path, *, build: Callable[[], int] = latest_build,
         if checkpoint and checkpoint['phase'] == 'passed':
             candidate = Candidate(**checkpoint['candidate'])
             try:
-                require_pass(checkpoint['outcome'].get('pg_acceptance'), candidate.sha, candidate.digest,
-                             checkpoint['channel'], candidate.operation_id(checkpoint['channel']))
+                # A finished TEST stage has nothing left to admit, so replacing the
+                # tooling must not turn its v1 receipt into a red channel. A DEV pass
+                # still admits TEST and therefore needs the current profile.
+                stage = checkpoint['channel']
+                recorded = (checkpoint['outcome'].get('pg_acceptance'), candidate.sha, candidate.digest,
+                            stage, candidate.operation_id(stage))
+                if stage == 'test':
+                    _require_recorded_pass(*recorded)
+                else:
+                    require_pass(*recorded)
             except Exception:
                 # A completed smoke/foreign-profile cache cannot advance dev.
                 # Retire that candidate's cached acceptance, then admit later
@@ -450,6 +469,20 @@ def _save_outcome(path: Path, candidate: Candidate, outcome: dict[str, Any], *,
     return checkpoint
 
 
+def _require_recorded_pass(result: Any, sha: str, digest: str, channel: str, operation_id: str) -> None:
+    """Validate the receipt of a finished stage; never admit a new stage with it.
+
+    Actions runs this code from `main` to report a verdict and advance the channel ref, while
+    the installed controller and supervisors that produced the receipt can still run the v1 or
+    v2 profile (#6813, #6806). Remove a version here when no installation runs it.
+    """
+    binding = receipt_binding(result)
+    if binding in (V1_PROFILE.binding, V2_PROFILE.binding):
+        require_historical_pass(result, sha, digest, channel, operation_id, binding)
+    else:
+        require_pass(result, sha, digest, channel, operation_id)
+
+
 def channel_verdict_fingerprint(evidence: dict[str, Any]) -> str:
     # Bind terminal identity in the existing successful workflow receipt even
     # when a first green had no Issue. Last-green history is not terminal identity.
@@ -503,8 +536,8 @@ def validate_channel_evidence(evidence: Any, channel: str) -> Candidate:
             or evidence['receipt_fingerprint'] != channel_verdict_fingerprint(evidence)):
             raise ValueError()
         if evidence['verdict'] == 'passed' or heavy is not None:
-            require_pass(receipt.get('pg_acceptance'), candidate.sha, candidate.digest,
-                         channel, candidate.operation_id(channel))
+            _require_recorded_pass(receipt.get('pg_acceptance'), candidate.sha, candidate.digest,
+                                   channel, candidate.operation_id(channel))
         elif 'pg_acceptance' in receipt:
             raise ValueError()
         return candidate

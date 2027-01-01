@@ -14,6 +14,8 @@ capability_rationale: "Architecture and versioned contract seam whose mistakes w
 
 # Define Carrier-Neutral Delivery Contracts
 
+> Schemas retired after delivery with [the parent plan](README.md) (#4163). Shared value types and canonical hashing remain in use. The original task and verification steps below are historical.
+
 ## Purpose
 
 Create the stable seam that lets the compiler, reducer, BuilderOps substrate, and CKM evolve

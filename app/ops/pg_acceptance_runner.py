@@ -1,10 +1,13 @@
-"""Disposable PG effects inside the existing locked native deployment operation.
+"""Disposable PG effects around one exact image, for a native deployment and for Actions.
 
+A deployment runs the channel selection inside its existing locked operation. `main` runs the
+product selection for `.github/workflows/app-image-build.yml` with the same isolation (#6806).
 The candidate has a network-none namespace, readonly public Git resources, and
 scratch storage only. Docker and source-object access stay in the trusted worker.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import json
@@ -17,15 +20,17 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 import time
 from typing import Any, Callable
+from uuid import uuid4
 
 from app.ops.acceptance_durations import assemble_and_retain
 from app.ops import acceptance_failures
-from app.ops.acceptance_memory import AcceptanceMemoryPolicy
+from app.ops.acceptance_memory import AcceptanceMemoryPolicy, cpu_weight_applied, cpu_weight_args
 from app.ops.pg_acceptance import (
-    DURATION_PREFIX, FAILURE_PREFIX, IMAGE_REPOSITORY, POSTGRES_IMAGE, PROFILE_DEADLINE, SELECTORS, SELECTION_HASH,
-    PgAcceptanceDeadlineExceeded, PgAcceptanceError, identity, require_pass,
+    CHANNEL_PROFILE, DURATION_PREFIX, FAILURE_PREFIX, IMAGE_REPOSITORY, POSTGRES_IMAGE, PRODUCT_PROFILE,
+    PgAcceptanceDeadlineExceeded, PgAcceptanceError, Profile, identity, require_pass,
 )
 
 RESOURCE_PATHS = (
@@ -72,13 +77,15 @@ class PgAcceptanceRunner:
     def __init__(self, repository: Path, journal_directory: Path, *, sha: str, digest: str,
                  channel: str, operation_id: str, deadline_signal: Callable[[], None] | None = None,
                  memory_policy: AcceptanceMemoryPolicy | None = None,
-                 failure_signal: Callable[[dict[str, Any]], None] | None = None) -> None:
-        self.identity = identity(sha, digest, channel, operation_id)
+                 failure_signal: Callable[[dict[str, Any]], None] | None = None,
+                 profile: Profile = CHANNEL_PROFILE) -> None:
+        self.profile = profile
+        self.identity = identity(sha, digest, channel, operation_id, profile)
         self.memory_policy = memory_policy
         self.repository = repository
         self.deadline_signal = deadline_signal
         self.failure_signal = failure_signal
-        self.name = 'ygg-pg-' + channel + '-' + operation_id + '-' + SELECTION_HASH[:12]
+        self.name = 'ygg-pg-' + channel + '-' + operation_id + '-' + profile.selection_hash[:12]
         self.directory = journal_directory / 'pg-acceptance' / self.name
         self.marker = self.directory.with_name(self.name + '.owner.json')
         self.preparing = self.directory.with_name(self.name + '.owner.preparing')
@@ -280,7 +287,7 @@ class PgAcceptanceRunner:
                     manifest['files'][name] = hashlib.sha256(content).hexdigest()
         if seen != set(objects) or any(not (source / path).exists() for path in RESOURCE_PATHS):
             raise PgAcceptanceError()
-        if any(selector.split('::')[0] not in manifest['files'] for selector in SELECTORS):
+        if any(selector.split('::')[0] not in manifest['files'] for selector in self.profile.selectors):
             raise PgAcceptanceError()
         # Baked package trees are checked in-container but never bind-mounted.
         (source / 'pg-acceptance-manifest.json').write_text(json.dumps(manifest, sort_keys=True))
@@ -293,12 +300,15 @@ class PgAcceptanceRunner:
         )
         identifier = self._docker('create', '--name', self.name + '-' + suffix,
                                   *labels, '--log-driver', 'json-file', '--log-opt', 'max-size=50m',
-                                  '--log-opt', 'max-file=3',
+                                  '--log-opt', 'max-file=3', *cpu_weight_args(),
                                   *(limit.docker_args() if limit is not None else []), *arguments).decode().strip()
         row = self._owned(suffix)
         if row is None or row['Id'] != identifier or (limit is not None and not limit.applied(row.get('HostConfig'))):
             if limit is not None:
                 logging.getLogger(__name__).error('acceptance_memory_limit_unqualified profile=pg container=%s', suffix)
+            raise PgAcceptanceError()
+        if not cpu_weight_applied(row.get('HostConfig')):
+            logging.getLogger(__name__).error('acceptance_cpu_weight_unqualified profile=pg container=%s', suffix)
             raise PgAcceptanceError()
         return identifier
 
@@ -356,7 +366,8 @@ class PgAcceptanceRunner:
                 'VAULT_ROOT': '/scratch/vault', 'VAULT_ROOT_TEST': '/scratch/vault', 'TEST_VAULT_ROOT': '/scratch/vault',
             }
             container = self._create('tests', [
-                '--network', 'container:' + database, '--read-only', '--cap-drop', 'ALL',
+                # The sharded parent ends owned process groups, so PID 1 must reap orphans.
+                '--init', '--network', 'container:' + database, '--read-only', '--cap-drop', 'ALL',
                 '--security-opt', 'no-new-privileges', '--no-healthcheck', '--workdir', '/app',
                 '--tmpfs', '/tmp:rw,nosuid,nodev,size=1g', '--tmpfs', '/scratch:rw,nosuid,nodev,size=256m',
                 '--tmpfs', '/app/tmp:rw,nosuid,nodev', '--tmpfs', '/app/tmp-test:rw,nosuid,nodev',
@@ -372,7 +383,7 @@ class PgAcceptanceRunner:
             expected_mounts[str(source / 'pg-acceptance-manifest.json')] = '/pg-manifest.json'
             if (row.get('Image') != image['Id'] or config.get('NetworkMode') != 'container:' + database
                 or config.get('Binds') or config.get('PortBindings') or config.get('Privileged')
-                or config.get('ReadonlyRootfs') is not True or config.get('CapDrop') != ['ALL']
+                or config.get('Init') is not True or config.get('ReadonlyRootfs') is not True or config.get('CapDrop') != ['ALL']
                 or {mount.get('Source'): mount.get('Destination') for mount in observed_mounts if mount.get('Type') == 'bind'} != expected_mounts
                 or any(mount.get('RW') is not False for mount in observed_mounts if mount.get('Type') == 'bind')
                 or any(mount.get('Type') not in {'bind', 'tmpfs'} for mount in observed_mounts)):
@@ -382,7 +393,7 @@ class PgAcceptanceRunner:
             outcome = 'failed'
             try:
                 try:
-                    attached = self._docker('start', '--attach', container, timeout=PROFILE_DEADLINE)
+                    attached = self._docker('start', '--attach', container, timeout=self.profile.deadline)
                 except PgAcceptanceDeadlineExceeded:
                     outcome = 'deadline'
                     # Observe the actual attach timeout before cleanup can replace
@@ -412,7 +423,7 @@ class PgAcceptanceRunner:
                     raise PgAcceptanceError()
                 result = json.loads(rows[0].split('=', 1)[1])
                 require_pass(result, self.identity['source_sha'], self.identity['image_digest'],
-                             self.identity['channel'], self.identity['operation_id'])
+                             self.identity['channel'], self.identity['operation_id'], self.profile)
                 if result['resource_tree'] != manifest['resource_tree'] or result['app_image_id'] != image['Id']:
                     raise PgAcceptanceError()
                 outcome = 'passed'
@@ -426,3 +437,26 @@ class PgAcceptanceRunner:
                 self._retain_durations(attached, outcome)
         finally:
             self.cleanup()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the product selection inside one exact pushed image, from an Actions checkout."""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument('--sha', required=True)
+    parser.add_argument('--digest', required=True)
+    args = parser.parse_args(argv)
+    with tempfile.TemporaryDirectory(prefix='product-pg-') as directory:
+        runner = PgAcceptanceRunner(Path.cwd(), Path(directory).resolve(), sha=args.sha, digest=args.digest,
+                                    channel='actions', operation_id=str(uuid4()), profile=PRODUCT_PROFILE)
+        try:
+            result = runner.verify()
+        except Exception as error:
+            print(b''.join(runner._attach_output).decode(errors='replace'))
+            print('product PG acceptance refused: ' + type(error).__name__)
+            return 78
+    print('product PG acceptance passed: ' + json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

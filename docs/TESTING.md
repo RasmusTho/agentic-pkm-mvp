@@ -851,7 +851,7 @@ The CI surface should stay small and explicit. The intended steady-state roles a
 | Workflow role | Purpose | Expected posture |
 | --- | --- | --- |
 | `pr-smoke` | Fast merge blocker: lint, settings validation, `not pg` smoke, architecture/contract checks, deterministic Quality Wave UAT harness, fitness summary parsing | required on PRs |
-| `integration-nightly` | Full non-PG/alpha-excluded CI suite in four parallel groups, explicit deterministic Quality Wave acceptance harness, first bounded PG contracts lane, runtime contract regressions, fitness gates | nightly / scheduled |
+| `integration-nightly` | Full non-PG/alpha-excluded CI suite in four parallel groups, explicit deterministic Quality Wave acceptance harness, bounded PG contracts, offline Chromium journeys, runtime contract regressions, fitness gates | nightly / scheduled |
 | `release-uat` | Quality Wave gate (UAT harness + golden vault + full QW suite), fitness gates | release/UAT gate (tags + manual) |
 
 Human-need acceptance scenarios should map onto those roles explicitly instead of silently riding along with smoke:
@@ -864,6 +864,9 @@ Older overlapping workflows may still exist while the surface is being consolida
 Current implementation:
 - `.github/workflows/ci-smoke.yaml` — PR smoke for pull-request creation, reopening, code/integration updates (`synchronize`), and base-ref retargets represented by `edited`, with explicit system dependency parity (`ffmpeg`, `ripgrep`), required `ruff check app tests` and `settings-validate` checks, split baseline pytest and deterministic Quality Wave UAT harness steps, and path-based skipping of the heavy pytest slices for docs-only PRs that do not touch code, tests, scripts, workflow, Docker, dependency, or Makefile surfaces. Pure PR title/body metadata edits keep the workflow jobs skipped and are checked by `.github/workflows/issue-pr-governance.yml`.
 - `.github/workflows/integration-nightly.yaml` — full suite nightly at 02:00 UTC, explicit deterministic acceptance harness coverage via `tests/quality_wave/test_uat_harness.py`, first bounded PG contracts lane (`tests/int/test_pg_backend.py`, `tests/api/test_status_store_pg.py`, `tests/indexer/test_outbox_roundtrip_pg.py`), runtime contract regressions, and fitness gates.
+  The separate `offline-browser` job runs Chromium against local fixtures, including the full
+  operations workspace and overlay focus checks. Any browser skip fails the job. Live gateway
+  journeys require their own environment and remain opt-in.
   Its full-suite producer checks out complete Git history for provenance and promotion/review
   fixtures, installs the standalone Mimer MCP sidecar requirements separately from the core
   Product dependencies, and excludes only the explicitly qualified `eval` marker from the default
@@ -874,12 +877,16 @@ Current implementation:
 
 Post-merge image admission is implemented by `.github/workflows/postmerge-dev-test.yml`; the existing
 private host controller performs native same-digest `dev` → `test` deployment and its health/version,
-fleet and UI smoke checks. Automatic native operations also execute `app.ops.pg_acceptance` before
-their committed receipt: native execution preserves all retained PG selectors and the
-120-second thread watchdog. Every selector must execute and every selected test must pass; required
+fleet and UI smoke checks. The product PG selectors run once per main build, in the `Product PG acceptance`
+job of `App Image Build`, inside the exact pushed image; no build is admitted without that pass (#6806).
+Automatic native operations repeat only the small channel selection of `app.ops.pg_acceptance` before
+their committed receipt. The Builder System PG selectors run in
+`.github/workflows/postmerge-builderops-pg.yml` (#6813). All use the 120-second thread watchdog. Hosts
+whose supervisor still runs an older profile keep the longer in-deploy run. Every selector must execute and every selected test must pass; required
 skips, missing tests, xfails, failures, timeout or unavailable isolation refuse acceptance. Future
 tests within the retained selectors are included automatically; the observed count is not a gate.
-Each operation/channel uses its own disposable pgvector database and scratch vault. Exact-SHA
+Each operation/channel uses its own disposable pgvector server, and each shard its own database and
+scratch vault. Exact-SHA
 readonly test/UAT/document resources accompany the admitted image; application imports use the
 image's checked baked code. Tests receive no channel credentials, persistent DSN/vault, host or
 Docker socket, or external network route. Profile/result identity persists in the existing native
@@ -917,7 +924,7 @@ Dedicated PR workflows are path-scoped to the subsystem they validate: PanelAgen
 ### Fixed disposable Product web qualification
 
 `app.ops.postgres_deploy_linux qualify-web <dev|test> <committed-operation-uuid>` runs the
-fixed `native-web-pilots.v1` envelope separately from `postmerge-pg.v1`. It requires the exact
+fixed `native-web-pilots.v1` envelope separately from the PG acceptance profile. It requires the exact
 committed native journal/request, admitted SHA/digest and read-only Git resource tree. It does
 not change the mandatory PG profile, deployment receipt, controller advancement or channel health.
 Missing pilot wrappers are a technical refusal, so the native envelope can be delivered before

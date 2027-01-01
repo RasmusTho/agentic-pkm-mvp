@@ -18,7 +18,7 @@ pydantic-settings==2.6.1
 annotated-types==0.7.0
 typing-inspection==0.4.2
 python-dotenv==1.2.2
-cryptography==49.0.0
+cryptography==50.0.2
 cffi==2.0.0
 pycparser==3.0
 
@@ -27,3 +27,8 @@ jsonschema==4.23.0
 referencing==0.37.0
 httpx==0.27.2
 requests==2.33.0
+# Transitive pins: the installer upgrades an existing environment in place, so
+# unpinned packages would keep their old, vulnerable versions.
+anyio==4.14.2
+certifi==2026.11.20
+urllib3==2.8.1

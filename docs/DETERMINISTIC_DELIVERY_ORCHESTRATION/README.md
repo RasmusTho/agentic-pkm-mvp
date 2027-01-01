@@ -1,13 +1,23 @@
-State: Active target-state specification. Parent #4163 owns live validation state. DDO-01 #4164, DDO-02 #4165, and DDO-03 #4166 are delivered; DDO-04 #4167 is delivered by PR #4252, which defers the autonomous CI-failure retry loop to #4466; #4168–#4170 and #4466 remain dependency-blocked. The 2026-08-05 autonomous-bug-delivery reconciliation extends DDO-05 through DDO-07 without creating a separate bug-runner state machine.
-Doc role: Builder System capability specification
-Authority: Owns the bounded target, decomposition, cross-task invariants, verification path, and acceptance path for deterministic issue-set delivery. GitHub Issues own executable task state after filing.
+State: Retired on 2026-12-30. Parent #4163 closed as not planned.
+Doc role: Historical Builder System specification
+Authority: Design history only. The status here applies to the parent and task documents in this directory.
 Owner: Builder System governance
-Temporal class: operational
-Review cadence: event-driven
-Source of truth: this directory for the capability contract; live GitHub, dispatcher, CI, PR, review, merge, and closure evidence for delivery truth
-Last reviewed: 2026-08-06
+Temporal class: historical
+Review cadence: on reconsideration
+Source of truth: GitHub for delivery history and the current repository for retained code
+Last reviewed: 2026-12-31
 
 # Deterministic Delivery Orchestration
+
+The owner retired the delivery engine under #4163 in favour of the OpenHands work in #6600.
+The independent fast lane (#4164) remains in use. From the contracts task (#4165), only the shared
+value types and canonical hashing remain. The unused message schemas, plan compiler (#4166),
+reducer and runner (#4167) were removed after delivery. The remaining work (#4168, #4169, #4170
+and #4466) closed as not planned.
+
+Preview, retry limits, owner states and delivery measurements now belong to #6600, #6618,
+#4741 and #5850 respectively. The design and tests named below describe the original proposal.
+See the [development workflow](../development/DEV_WORKFLOW.md) for current delivery paths.
 
 ## Capability boundary
 
@@ -303,11 +313,8 @@ before exposing owner language.
 7. [Validate TCD and Recovery](VALIDATE_TCD_AND_RECOVERY.md) ([#4170](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4170)) — final pilot, failure proof,
    acceptance, and owner-doc promotion.
 
-DDO-01 through DDO-04 are delivered. #4168 becomes the next eligible slice once its own strict
-readiness reconciliation, including the #3793 timing dependency, passes. #4169–#4170 remain serially
-dependency-blocked. [#4466](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4466) carries the
-autonomous CI-failure retry loop, which DDO-04 defers because a retry needs the durable, replayable
-effect identity that DDO-05 delivers; it is blocked on #4168.
+The original sequence ended after DDO-04. The outstanding delivery tasks and the proposed
+CI retry loop (#4466) closed as not planned. See #6618 for the current repair limit.
 
 ## Architecture reconciliation after DDO-03
 
@@ -486,19 +493,18 @@ bounded residual work, and triggers owner-doc promotion only when the capability
 
 ## Relationship to GitHub Issues
 
-| Role | Issue | Live lifecycle on 2026-08-05 |
+| Role | Issue | Delivery history and disposition |
 | --- | --- | --- |
-| Parent validation hub | [#4163](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4163) | `agent:blocked`; never a pickup Issue |
+| Parent validation hub | [#4163](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4163) | closed as not planned |
 | DDO-01 independent-Issue fast lane | [#4164](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4164) | delivered and closed |
 | DDO-02 carrier-neutral contracts | [#4165](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4165) | delivered by [PR #4176](https://github.com/RasmusTho/agentic-pkm-mvp/pull/4176) and closed |
-| DDO-03 plan compiler | [#4166](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4166) | delivered by [PR #4226](https://github.com/RasmusTho/agentic-pkm-mvp/pull/4226) |
-| DDO-04 reducer | [#4167](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4167) | delivered by [PR #4252](https://github.com/RasmusTho/agentic-pkm-mvp/pull/4252); autonomous CI retry deferred to [#4466](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4466) |
-| DDO-05 BuilderOps binding | [#4168](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4168) | blocked pending prerequisite/readiness reconciliation with #3603/#3604/#3793; unblocks [#4466](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4466) |
-| DDO-06 CKM bridge | [#4169](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4169) | blocked on #4168 |
-| DDO-07 acceptance | [#4170](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4170) | blocked on #4167–#4169 |
+| DDO-03 plan compiler | [#4166](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4166) | delivered by [PR #4226](https://github.com/RasmusTho/agentic-pkm-mvp/pull/4226) and later retired |
+| DDO-04 reducer | [#4167](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4167) | delivered by [PR #4252](https://github.com/RasmusTho/agentic-pkm-mvp/pull/4252) and later retired |
+| DDO-05 BuilderOps binding | [#4168](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4168) | closed as not planned |
+| DDO-06 CKM bridge | [#4169](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4169) | closed as not planned |
+| DDO-07 acceptance | [#4170](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4170) | closed as not planned |
 
-The live Issues own executable state. This directory owns the stable decomposition and interaction
-contract. PR [#4162](https://github.com/RasmusTho/agentic-pkm-mvp/pull/4162) is the initial
+This table records the original sequence. See the retirement note at the top for final scope. PR [#4162](https://github.com/RasmusTho/agentic-pkm-mvp/pull/4162) is the initial
 specification publication.
 
 ## Source docs

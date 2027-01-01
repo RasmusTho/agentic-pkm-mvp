@@ -883,6 +883,10 @@ commands of the Compose roots that DEV and TEST pin, recorded in
 rename that made eleven DEV deploys fail at the health stage on 2026-12-25. The census reads
 source and runs `--help` for the pinned `app.cli` command paths, so it takes a few seconds.
 
+Since #7153 a DEV or TEST deployment installs the deployed version's own Compose files. This check
+stays until every DEV and TEST installation has that behavior; see
+`docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Compose files follow the deployed version`.
+
 ## Post-merge heavy tests
 
 Owner decision (verbal, 2026-10-16, recorded in #6154): heavy test sets do not run on the PR path. They run after merge on the ygg verification VM (option B, #6158), with the repository controller now qualifying `dev` before test promotion (#6227); a GitHub-hosted run remains only as the missing-verdict fallback.
@@ -903,7 +907,7 @@ already-selected coverage, not an independent source-only subsystem owner.
 
 - `scripts/select_pr_tests.py :: HEAVY_PR_DEFERRED_TARGETS` filters heavy targets already selected by subsystem ownership or the full-suite route. It keeps a selected heavy target only when the PR changes a listed input, or a non-test file inside the target (a `conftest.py` or helper). Otherwise the selector drops it and reports it as `deferred_targets` (stdout and `GITHUB_OUTPUT`). The full-suite lane skips the deferred shard and logs `SHARD DEFERRED`. A changed test module inside a deferred directory still runs as its own changed-file target.
 - The only entry today is `tests/deploy`. Its retention triggers cover repo files it reads directly: deploy scripts and `scripts/lib/**`, compose files, requirements files, `Dockerfile`, `ops/**`, `config/deploy/**`, release-channel code (`app/release_channels/**`), and the `app/` modules it loads by path. These include copied fixture inputs, so the inventory is not an independent dependency-owner map. It took ~1497 s of PR #6134's 2287 s unit step and timed out PR #6152, because `ops_deploy` owns all of `scripts/`. A census test keeps the trigger set covering every existing repo file that `tests/deploy` references (#6155 review). The rolling channel-bug workflow (`.github/workflows/postmerge-channel-bug.yml`) and receiver (`scripts/postmerge_channel_bug.py`) are direct deploy-test inputs; the workflow also has exact `ops_deploy` ownership so a workflow-only edit selects that coverage alongside governance checks. Add a target only with a timing receipt.
-- VM execution: after the private host controller (`scripts/postmerge_dev_test.py`) commits a candidate's native `dev` deployment, it runs `qualify-heavy dev <operation-id>` through the existing `yggdrasil-bws-deploy` launcher on `ygg-dev`, whose action allowlist admits `qualify-heavy` (#6205). This is repository support from #6227; live host activation remains #6170 and release qualification remains #3347. `app/ops/heavy_acceptance_runner.py` runs `app/ops/heavy_acceptance.py` (profile `postmerge-heavy.v1`) in the admitted image against a scratch depth-1 Git checkout of the exact candidate SHA (as `actions/checkout` provides): network none, read-only root, dropped capabilities, and the host Docker CLI and compose plugin mounted read-only without a socket. It resolves the targets with `select_pr_tests.py`'s own `HEAVY_PR_DEFERRED_TARGETS`, the PR marker expression and the 120-second thread watchdog. An empty selection, a failure, an error, or a docker-gated skip is not a pass. The controller promotes that exact candidate to `test` only after a passing heavy verdict. A failed/refused verdict holds that candidate without replay; later admitted builds still proceed to `dev`. No heavy result gates or reverts a merge to `main`, and `postmerge-pg.v1` is unchanged. The controller runs the profile synchronously, so the next candidate's deployment waits for it, bounded by the profile's 60-minute deadline.
+- VM execution: after the private host controller (`scripts/postmerge_dev_test.py`) commits a candidate's native `dev` deployment, it runs `qualify-heavy dev <operation-id>` through the existing `yggdrasil-bws-deploy` launcher on `ygg-dev`, whose action allowlist admits `qualify-heavy` (#6205). This is repository support from #6227; live host activation remains #6170 and release qualification remains #3347. `app/ops/heavy_acceptance_runner.py` runs `app/ops/heavy_acceptance.py` (profile `postmerge-heavy.v1`) in the admitted image against a scratch depth-1 Git checkout of the exact candidate SHA (as `actions/checkout` provides): network none, read-only root, dropped capabilities, and the host Docker CLI and compose plugin mounted read-only without a socket. It resolves the targets with `select_pr_tests.py`'s own `HEAVY_PR_DEFERRED_TARGETS`, the PR marker expression and the 120-second thread watchdog. An empty selection, a failure, an error, or a docker-gated skip is not a pass. The controller promotes that exact candidate to `test` only after a passing heavy verdict. A failed/refused verdict holds that candidate without replay; later admitted builds still proceed to `dev`. No heavy result gates or reverts a merge to `main`, and the channel PG profile is separate. The controller runs the profile synchronously, so the next candidate's deployment waits for it, bounded by the profile's 60-minute deadline.
 - The heavy runner creates its disposable test container with Docker's explicit `--init` reaper, inspects the created container before `docker start`, and refuses unless `HostConfig.Init` is exactly `True`. The parent `app.ops.heavy_acceptance` entrypoint also refuses a direct PID1 context before collection or child admission; these are fail-closed launcher preconditions, not a claim that the historical native refusal was caused by PID1 or that native capacity is qualified.
 - Native heavy partitioning: `app/ops/heavy_acceptance.py` collects the complete `tests/deploy` node inventory from the exact candidate tree, reuses the qualified source-root planner/partition model, and runs at most four owned child processes. Shared-checkout and existing source-RPC groupings remain intact; every selected node must appear exactly once in the aggregate. Each child keeps the real 120-second thread watchdog, and one 3600-second envelope covers collection, child execution, aggregation, owned-group cleanup, and the final verdict. Worker results preserve the v1 counters/classification/report hash by replaying minimal observed phase evidence, with separate exact completion evidence checked through the candidate planner's `verify_node_results` oracle; missing, duplicate, unexpected, failed, incomplete, collection-error, watchdog, deadline, leaked-child, or docker-gated results fail closed. Collection and every worker are admitted only after a final remaining-budget check. Every owned process group is cleaned and proven absent, including a collector or worker whose leader has already exited; a cleaned leak or unknown cleanup remains non-green, and a slow cleanup cannot turn an expired envelope green. The baked module remains importable without a checkout; source helpers are resolved only from the exact candidate tree during execution. CI partition timings are comparison evidence, not a native VM speed, memory, or capacity qualification.
 - An optional root-owned per-channel policy can bound the heavy container and both PG acceptance
@@ -923,6 +927,32 @@ its immutable image and a durable signed functional PASS plus concrete-plan appr
 heavy, native PG or TEST deploy result alone is not production eligibility, and no production gate
 delays or reverts merges to `main`. The [release owner](../RELEASE_CHANNELS/README.md#promotion-model)
 owns the policy and generated protected-merge identity limits.
+
+## Builder System PG acceptance
+
+The PG acceptance has three selections in `app/ops/pg_acceptance.py` (#6806, #6813). `SELECTORS` is the
+product selection: a job of the `App Image Build` run executes it, and the controller deploys no build
+without that pass. `CHANNEL_SELECTORS` is the small part that every DEV and TEST deployment repeats on
+the channel host. `BUILDER_SYSTEM_SELECTORS` holds the
+`tests/builderops/**` selectors. They test the builder control plane, which a product deployment never
+runs, so they do not gate a channel once no installation runs `postmerge-pg.v1`.
+`.github/workflows/postmerge-builderops-pg.yml` is their only PG home:
+
+- It runs `python -m app.ops.pg_acceptance --ci --builder-system` for every push to `main`. The run
+  uses four shards and one database per shard. It has the same required results as the other selections:
+  no skip, xfail, missing node or timeout is a pass, and each test keeps the 120-second watchdog.
+- On a pull request it runs only when `scripts/select_pr_tests.py :: BUILDEROPS_PG_TRIGGERS` matches
+  the diff, or when the diff is unknown. It is not a required check. `Unit tests (not pg)` deselects
+  these tests, so a green unit job does not prove them.
+- A red run on `main` opens or comments on one rolling Issue, "bug: Builder System PG acceptance is
+  red on main". The next green run on `main` closes it.
+- The job has no deployment credentials and no access to a channel.
+
+A new `pg` test under `tests/builderops/` needs an entry in `BUILDER_SYSTEM_SELECTORS`, or it runs
+nowhere. A new product `pg` test needs an entry in `SELECTORS`. Neither list is bound by an installation,
+with one exception: while a supervisor still runs `postmerge-pg.v1`, change neither, and while one runs
+`postmerge-pg.v2`, do not change `SELECTORS`. The image would refuse to serve it and turn DEV and TEST red.
+A change to `CHANNEL_SELECTORS` always needs a coordinated installation; see `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md`.
 
 ## Historical selector replay
 

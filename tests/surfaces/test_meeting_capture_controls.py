@@ -27,6 +27,7 @@ from app.meeting_context import capture_controller
 from app.meeting_context.capture_controller import (
     MeetingCaptureController,
     MeetingCaptureStartRequest,
+    MeetingFinalizeRequest,
 )
 from app.meeting_context.desktop_session import DesktopMeetingSession
 from app.meeting_context.sidecar_cards import SIDECAR_BOARD
@@ -145,8 +146,10 @@ def test_start_requires_notice(host, monkeypatch: pytest.MonkeyPatch) -> None:
     assert caught.value.detail["error"] == "meeting_already_active"
 
 
-def _finalize() -> dict[str, Any]:
-    return companion_routes.finalize_companion_meeting_capture(_request())["capture"]
+def _finalize(meeting_id: str | None = None) -> dict[str, Any]:
+    return companion_routes.finalize_companion_meeting_capture(
+        _request(), MeetingFinalizeRequest(meeting_id=meeting_id)
+    )["capture"]
 
 
 def test_controls_and_governed_stop(host) -> None:
@@ -173,7 +176,7 @@ def test_controls_and_governed_stop(host) -> None:
     assert stopped.status_code == 200, stopped.text
     capture = stopped.json()["capture"]
     assert capture["state"] == "stopped" and not device.is_open
-    assert capture["closed"] is True and capture["controls"] == ["finalize"]
+    assert capture["closed"] is True and capture["controls"] == ["finalize", "start"]
     assert _files(root) == before  # stopping writes nothing
 
     finalized = _finalize()
@@ -214,11 +217,150 @@ def test_stop_without_authority_writes_nothing(host, monkeypatch: pytest.MonkeyP
             _finalize()
     assert caught.value.detail["error"] == "finalization_authority_required"
     assert _files(root) == before
-    assert controller.status()["controls"] == ["finalize"]
+    assert controller.status()["controls"] == ["finalize", "start"]
 
     # With the meeting's own vault selected, finalize writes the transcript.
     finalized = _finalize()
     assert finalized["finalization"]["receipt"]["completeness"] == "complete"
+
+
+def _other_vault_selected(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    monkeypatch.setattr(
+        companion_routes, "_active_companion_vault_root_or_picker", lambda **_: root.parent
+    )
+
+
+def _stop_unsaved(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """Stop the meeting; saving its transcript is refused."""
+    meeting_capture_routes.stop_meeting_capture()
+    with monkeypatch.context() as other:
+        _other_vault_selected(other, root)
+        with pytest.raises(HTTPException):
+            _finalize()
+
+
+def test_unsaved_meeting_does_not_block_the_next_start(
+    host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _binding_id, controller, device = host
+    first = _start(title="First")["meeting_id"]
+    assert controller.pump(max_chunks=1) == 1
+    _stop_unsaved(monkeypatch, root)
+
+    second = _start(title="Second")
+    assert second["state"] == "recording" and device.is_open
+    assert second["meeting_id"] != first
+    assert second["unsaved_meetings"] == [{"meeting_id": first, "title": "First"}]
+    assert controller.meeting_title(first) == "First"
+
+    # The first transcript is saved while the second meeting records.
+    before = _files(root)
+    saved = _finalize(first)
+    assert saved["meeting_id"] == second["meeting_id"]
+    assert saved["state"] == "recording" and device.is_open
+    assert saved["unsaved_meetings"] == [] and saved["finalization"] is None
+    assert len(_files(root) - before) == 1
+    with pytest.raises(HTTPException) as caught:
+        _finalize(first)  # saved once only
+    assert caught.value.detail["error"] == "meeting_not_closed"
+
+    assert controller.pump(max_chunks=1) == 1
+    meeting_capture_routes.stop_meeting_capture()
+    assert _finalize()["finalization"]["receipt"]["completeness"] == "complete"
+    assert len(_files(root) - before) == 2
+
+
+def test_unsaved_meeting_keeps_its_own_authority(host, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, _binding_id, controller, _device = host
+    first = _start(title="First")["meeting_id"]
+    assert controller.pump(max_chunks=1) == 1
+    _stop_unsaved(monkeypatch, root)
+    _start(title="Second")
+
+    before = _files(root)
+    with monkeypatch.context() as other:
+        _other_vault_selected(other, root)
+        with pytest.raises(HTTPException) as caught:
+            _finalize(first)
+    assert caught.value.detail["error"] == "finalization_authority_required"
+    with pytest.raises(capture_controller.MeetingCaptureControlError):
+        controller.finalize(
+            vault_binding_id="another-binding",
+            authorize=lambda _locator: pytest.fail("asked for a foreign write"),
+            meeting_id=first,
+        )
+    assert _files(root) == before
+    assert [item["meeting_id"] for item in controller.status()["unsaved_meetings"]] == [first]
+
+
+def test_open_meeting_still_blocks_a_start(host, monkeypatch: pytest.MonkeyPatch) -> None:
+    _root, _binding_id, controller, device = host
+    _start()
+    meeting_capture_routes.pause_meeting_capture()
+    with pytest.raises(HTTPException) as caught:
+        _start()
+    assert caught.value.detail["error"] == "meeting_already_active"
+
+    # The microphone is off, but captured audio is still being processed.
+    monkeypatch.setattr(capture_controller.QueuedSessionSink, "drain", lambda *_args: False)
+    with pytest.raises(HTTPException) as caught:
+        meeting_capture_routes.stop_meeting_capture()
+    assert caught.value.detail["error"] == "meeting_still_processing" and not device.is_open
+    with pytest.raises(HTTPException) as caught:
+        _start()
+    assert caught.value.detail["error"] == "meeting_already_active"
+    assert controller.status()["unsaved_meetings"] == []
+
+
+def test_shell_card_saves_unsaved_meetings_and_keeps_typed_details() -> None:
+    script = meeting_capture_controls_script()
+    assert 'data-testid="meeting-capture-unsaved"' in meeting_capture_controls_markup()
+    assert "renderUnsaved(capture.unsaved_meetings || []);" in script
+    assert "command('finalize', {meeting_id: meeting.meeting_id});" in script
+    details = script[script.index("details.addEventListener('submit'") :]
+    assert details.index("if (!saved) { return; }") < details.index("shownMeeting = null;")
+
+
+def test_status_shows_audio_that_is_not_saved_or_transcribed(
+    host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.heimdal import media_ingress
+    from app.media import transcribe
+
+    _root, _binding_id, controller, device = host
+
+    def health() -> tuple[int, int, bool]:
+        controller.wait_idle()
+        capture = meeting_capture_routes.read_meeting_capture()["capture"]
+        assert capture["state"] == "recording" and device.is_open
+        return (
+            capture["waiting_segments"],
+            capture["lost_segments"],
+            capture["transcription_failing"],
+        )
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unavailable")
+
+    # The session binds its ASR engine at start, so the switch is in place before that.
+    real_asr = transcribe.run_asr
+    asr = {"run": real_asr}
+    monkeypatch.setattr(transcribe, "run_asr", lambda *a, **k: asr["run"](*a, **k))
+    _start()
+    with monkeypatch.context() as outage:
+        outage.setattr(media_ingress, "admit_media_bytes", unavailable)
+        assert controller.pump(max_chunks=1) == 1
+        assert health() == (1, 0, False)
+    asr["run"] = unavailable
+    assert controller.pump(max_chunks=1) == 1
+    assert health() == (0, 0, True)
+    asr["run"] = real_asr
+    assert controller.pump(max_chunks=1) == 1
+    assert health() == (0, 0, False)
+
+    script = meeting_capture_controls_script()
+    for field in ("waiting_segments", "lost_segments", "transcription_failing"):
+        assert f"if (capture.{field})" in script
 
 
 def test_chat_shows_capture_state(host) -> None:

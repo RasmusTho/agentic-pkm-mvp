@@ -57,6 +57,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.routes.ingest_binding import ingest_binding_status
+from app.auth import agent_identity
 from app.api.request_governed_write import governed_context_write, require_capture_context
 from app.instance.context_bound_write import context_bound_write_window, require_selected_targets
 from app.instance.context_bound_read import ContextBoundReadError, resolve_context_read_roots
@@ -78,6 +79,8 @@ from app.governance.governed_write import (
     GovernedWriteAdapter,
     GovernedWriteGrant,
 )
+from app.agents.panel.parser import parse_panel as parse_panel_state
+from app.agents.panel_agent.parser import find_panels, parse_panel as parse_panel_block
 from app.knowledge.write_ops import append_note_relative
 from app.model_access.catalog import CatalogError
 from app.outbox.events import INDEX_OUTBOX_PATH
@@ -201,6 +204,9 @@ _PANEL_HEADING_RE = re.compile(
     r"(?<!#)#(#++)(?=\s*+ai-(?:instruktion|åtgärder|logg))", re.IGNORECASE
 )
 _CHECKBOX_RE = re.compile(r"(-\s*+)\[(?=[ xX]\])")
+_INSTRUCTION_LABEL_RE = re.compile(r"^(\s*+(?:instruction|instruktion)):", re.IGNORECASE)
+#: Ends an open panel section, so that the capture below it is not part of the panel.
+_CAPTURE_HEADING = "## Captures"
 
 
 def _inert_capture_line(line: str) -> str:
@@ -208,6 +214,7 @@ def _inert_capture_line(line: str) -> str:
     line = _PANEL_HEADING_RE.sub(
         lambda match: "#" + "\\#" * len(match.group(1)), line
     )
+    line = _INSTRUCTION_LABEL_RE.sub(r"\1\\:", line)
     return _CHECKBOX_RE.sub(r"\1\\[", line)
 
 
@@ -216,6 +223,25 @@ def _compose_entry(text: str, captured_at: str) -> str:
     first = f"- [{captured_at}] {lines[0]}"
     continuation = [f"  {line}" for line in lines[1:]]
     return "\n".join([first, *continuation]) + "\n"
+
+
+def _panel_reading(markdown: str) -> tuple[Any, ...]:
+    """What the two panel parsers read from a note."""
+
+    state = parse_panel_state(markdown)
+    panels = [parse_panel_block(panel.raw_block) for panel in find_panels(markdown)]
+    return (
+        state.instruction_text,
+        state.actions,
+        state.logs,
+        [(panel.instruction, panel.actions) for panel in panels],
+    )
+
+
+def _ends_in_open_panel_section(markdown: str) -> bool:
+    """Whether a line appended to the note would become part of an unfenced panel (#7166)."""
+
+    return _panel_reading(markdown) != _panel_reading(f"{markdown}\n- appended")
 
 
 def _compose_append_entry(
@@ -231,6 +257,8 @@ def _compose_append_entry(
     if not note_path.exists():
         return entry
     existing = note_path.read_text(encoding="utf-8")
+    if _ends_in_open_panel_section(existing):
+        entry = f"\n{_CAPTURE_HEADING}\n\n{entry}"
     if existing and not existing.endswith("\n"):
         return "\n" + entry
     return entry
@@ -339,6 +367,7 @@ def _capture_to_inbox(
 ) -> CaptureResponse | JSONResponse:
     """Append a capture to the vault inbox note through the governed pipeline."""
     trace_id = getattr(request.state, "trace_id", None) or new_trace_id()
+    agent = agent_identity(request)
     if context is None:
         reject_scoped_vault_mutation(request)
         if req.target_binding_id is not None:
@@ -514,6 +543,7 @@ def _capture_to_inbox(
                         "decision_token_id": grant.decision_token.token_id,
                         "authority_receipt_id": authority_receipt.receipt_id,
                         "governed_write": governed_write,
+                        **({"agent": agent.name} if agent is not None else {}),
                     },
                     trace_id=trace_id,
                 )

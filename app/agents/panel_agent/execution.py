@@ -10,6 +10,7 @@ from app.agents.panel_agent.runtime import PanelRuntimeResult, execute_panel_int
 from app.events.panel import PanelIntentEvent
 from app.services.outbox import coerce_outbox_event, derive_idempotency_key, payload_fingerprint, write_outbox_event
 from app.objects import DomainObject, ObjectStore
+from app.rebuildability.product_total_loss import capture_source_frontmatter
 from scripts.yaml_roundtrip import load_frontmatter
 
 
@@ -64,13 +65,17 @@ def refresh_panel_note_object(
         source_text=raw_text,
     )
 
+    # Stored metadata must be JSON: YAML turns an unquoted date into a date object,
+    # which would fail the database write after the scan has been admitted.
+    stored_frontmatter = capture_source_frontmatter(raw_text)
+
     store = ObjectStore()
     existing = store.get_object(note_uuid)
     payload = dict(existing.payload or {}) if existing is not None else {}
     payload.update(
         {
             "raw_text": raw_text,
-            "frontmatter": frontmatter if isinstance(frontmatter, dict) else {},
+            "frontmatter": stored_frontmatter if stored_frontmatter is not None else {},
             "origin": "vault",
         }
     )

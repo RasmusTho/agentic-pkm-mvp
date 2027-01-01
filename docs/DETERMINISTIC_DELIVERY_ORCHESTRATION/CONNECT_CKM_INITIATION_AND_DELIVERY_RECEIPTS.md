@@ -14,6 +14,8 @@ capability_rationale: "Authenticated external boundary plus CKM authority separa
 
 # Connect CKM Initiation and Delivery Receipts
 
+> Closed as not planned with [the parent plan](README.md) (#4163). The original task and verification steps below are historical.
+
 ## Purpose
 
 Give the owner a capability-centric initiation and overview loop in the unified devUI experience

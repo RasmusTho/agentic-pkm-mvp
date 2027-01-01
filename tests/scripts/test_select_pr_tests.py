@@ -1954,6 +1954,11 @@ def test_product_embedding_adapters_select_their_regression_coverage() -> None:
         ("tests/agents/test_reviewer_single_note.py", "vault", "app/agents/reviewer/agent.py"),
         ("tests/agents/test_set_evaluator.py", "llm_eval", "app/components/reasoning/facade.py"),
         (
+            "tests/agents/pilot_agent/test_pilot_agent_reason_node.py",
+            "llm_eval",
+            "app/agents/pilot_agent/nodes/reason.py",
+        ),
+        (
             "tests/boundaries/test_domain_separation_defaults.py",
             "memory_retrieval",
             "app/components/retrieval.py",
@@ -3495,6 +3500,107 @@ def test_post_merge_heavy_alert_body_passes_readiness_validation(tmp_path: Path)
     assert "gh issue comment" in script and "gh issue close" in script
     # A red run must also leave the workflow red, never a quietly green alert job.
     assert script.rstrip().endswith("exit 1")
+
+
+def test_builderops_pg_selection_runs_in_actions_lane(tmp_path: Path) -> None:
+    import yaml
+
+    import scripts.post_merge_heavy_tests_alert as alert
+    from app.ops import pg_acceptance as pg
+    from scripts.validate_issue_readiness import classify_issue_body
+
+    # No channel deployment runs a builder control-plane test, and Actions runs all of them.
+    assert not [s for s in pg.SELECTORS if s.startswith("tests/builderops/")]
+    assert pg.BUILDER_SYSTEM_SELECTORS
+    assert all(s.startswith("tests/builderops/") for s in pg.BUILDER_SYSTEM_SELECTORS)
+
+    path = REPO_ROOT / ".github/workflows/postmerge-builderops-pg.yml"
+    text = path.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(text)
+    assert workflow[True]["push"] == {"branches": ["main"]}
+    assert "pull_request" in workflow[True] and "pull_request_target" not in workflow[True]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "secrets." not in text
+    select, job = workflow["jobs"]["select"], workflow["jobs"]["builderops-pg"]
+    # Every main SHA runs it; a pull request follows the selector.
+    assert "github.event_name == 'push' && 'true'" in select["outputs"]["required"]
+    assert "--builderops-pg-output" in select["steps"][-1]["run"]
+    assert job["if"] == "needs.select.outputs.required == 'true'"
+    assert job["services"]["postgres"]["image"] == pg.POSTGRES_IMAGE
+    run = next(s["run"] for s in job["steps"] if "--builder-system" in s.get("run", ""))
+    # The refusal must survive the pipe into the retained log.
+    assert "set -euo pipefail" in run and "python -m app.ops.pg_acceptance --ci --builder-system" in run
+
+    def selected(changed: str) -> str:
+        output = tmp_path / "output"
+        output.unlink(missing_ok=True)
+        subprocess.run(
+            [sys.executable, "scripts/select_pr_tests.py", *(f"--changed-file={path}" for path in changed.split()),
+             "--builderops-pg-output", str(output)],
+            cwd=REPO_ROOT, check=True, capture_output=True, text=True,
+        )
+        return output.read_text(encoding="utf-8")
+
+    assert selected("app/builderops/control_plane/store.py\n") == "builderops_pg=true\n"
+    assert selected("tests/builderops/test_devui_runtime.py\n") == "builderops_pg=true\n"
+    assert selected("app/ops/pg_acceptance.py\n") == "builderops_pg=true\n"
+    assert selected("docs/VISION.md\napp/services/outbox.py\n") == "builderops_pg=false\n"
+    assert selector.requires_builderops_pg([])  # an unknown diff runs it
+
+    body = alert.render_builderops_pg_alert_body(
+        sha="0123abc", run_url="https://github.com/o/r/actions/runs/1", result="failure"
+    )
+    report = classify_issue_body(body, labels=list(alert.ALERT_LABELS))
+    assert report.readiness_classification == "ready_candidate", report
+    notify = workflow["jobs"]["alert"]
+    assert notify["if"] == "${{ !cancelled() && github.event_name == 'push' }}"
+    assert notify["permissions"] == {"contents": "read", "issues": "write"}
+    assert notify["steps"][-1]["run"] == "scripts/rolling_pg_alert.sh --builderops-pg"
+
+
+@pytest.mark.parametrize("kind", ["--builderops-pg", "--product-pg"])
+def test_rolling_pg_alert_opens_updates_and_closes_one_issue(tmp_path: Path, kind: str) -> None:
+    import os
+
+    import scripts.post_merge_heavy_tests_alert as alert
+    from scripts.validate_issue_readiness import classify_issue_body
+
+    title = alert.PRODUCT_PG_ALERT_TITLE if kind == "--product-pg" else alert.BUILDEROPS_PG_ALERT_TITLE
+    calls, body = tmp_path / "calls", tmp_path / "body.md"
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "$*" >> "{calls}"\n'
+        'case "$1 $2" in\n'
+        '  "api "*) echo "$HEAD_OF_MAIN" ;;\n'
+        '  "issue list") [ -z "$OPEN_ISSUE" ] || echo "$OPEN_ISSUE" ;;\n'
+        f'  "issue create") while [ "$1" != --body-file ]; do shift; done; cp "$2" "{body}" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+
+    def run(result: str, *, head: str = "abc123", existing: str = "") -> list[str]:
+        calls.unlink(missing_ok=True)
+        subprocess.run(
+            [str(REPO_ROOT / "scripts/rolling_pg_alert.sh"), kind], cwd=tmp_path, check=True, capture_output=True,
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_TOKEN": "none", "REPO": "o/r",
+                 "RESULT": result, "SHA": "abc123", "RUN_URL": "https://github.com/o/r/actions/runs/1",
+                 "HEAD_OF_MAIN": head, "OPEN_ISSUE": existing},
+        )
+        return [line for line in calls.read_text(encoding="utf-8").splitlines() if not line.startswith(("api", "issue list"))]
+
+    # An overlapping older run must not change the alert that a newer SHA owns.
+    assert run("failure", head="fff999") == [] and run("success", head="fff999", existing="7") == []
+    assert run("success") == []
+    created = run("failure")
+    assert len(created) == 1 and created[0].startswith(f"issue create --repo o/r --title {title} --body-file ")
+    assert created[0].endswith("--label " + ",".join(alert.ALERT_LABELS))
+    report = classify_issue_body(body.read_text(encoding="utf-8"), labels=list(alert.ALERT_LABELS))
+    assert report.readiness_classification == "ready_candidate", report
+    assert "abc123" in body.read_text(encoding="utf-8")
+    assert [line.split(" --")[0] for line in run("cancelled", existing="7")] == ["issue comment 7"]
+    assert [line.split(" --")[0] for line in run("success", existing="7")] == ["issue close 7"]
 
 
 def test_full_suite_lane_skips_deferred_heavy_shards(tmp_path: Path) -> None:

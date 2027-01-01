@@ -219,11 +219,12 @@ class _GitHubTransport:
                                   "status": "completed", "conclusion": "success"}]}
             elif "/workflows/" in path:
                 data = {"workflow_runs": [self.run]}
-            elif path.endswith("actions/runs/123"):
+            elif path.endswith(("actions/runs/123", "actions/runs/123/attempts/1")):
                 data = self.run
             elif "/jobs?" in path:
-                data = {"total_count": 1, "jobs": [{"name": controller.BUILD_JOB, "run_id": 123,
-                        "run_attempt": 1, "status": "completed", "conclusion": "success"}]}
+                data = {"total_count": 2, "jobs": [
+                    {"name": name, "run_id": 123, "run_attempt": 1, "status": "completed", "conclusion": "success"}
+                    for name in (controller.BUILD_JOB, controller.PRODUCT_PG_JOB)]}
             elif "/artifacts?" in path:
                 data = {"total_count": 1, "artifacts": [self.metadata]}
             elif path.endswith("/zip"):

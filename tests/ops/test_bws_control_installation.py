@@ -1182,10 +1182,16 @@ def test_installation_retains_no_writable_descriptor_on_published_files(case):
             assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
 
 
-def _retirement_case(case, monkeypatch):
+_RETIREMENTS = [
+    ("_RETIRED_6862",), ("_RETIRED_7122",), ("_RETIRED_7150",),
+    ("_RETIRED_7122", "_RETIRED_7150"), ("_RETIRED_6862", "_RETIRED_7122", "_RETIRED_7150"),
+]
+
+
+def _retirement_case(case, monkeypatch, sets=("_RETIRED_6862",)):
     module, paths, args = case
     originals = {}
-    for index, name in enumerate(module._RETIRED_6862):
+    for index, name in enumerate(name for group in sets for name in getattr(module, group)):
         data = b"" if index == 0 else f"# synthetic {index}\n".encode()
         originals[name] = data
         path = paths["application"] / name
@@ -1194,14 +1200,17 @@ def _retirement_case(case, monkeypatch):
         path.chmod(0o644)
         args["changes"] += (module.Change("application", name, digest(data), 0o644, None, 0o644),)
         args["payloads"][("application", name)] = b""
-    monkeypatch.setattr(module, "_RETIRED_6862", {k: digest(v) for k, v in originals.items()})
+    for group in sets:
+        monkeypatch.setattr(module, group, {k: digest(originals[k]) for k in getattr(module, group)})
     monkeypatch.setattr(module, "_source_descriptor_capacity_snapshot", lambda: (0, 10000, 10000))
     return module, paths, args, originals
 
 
-def test_retired_sources_require_verified_backup(case, monkeypatch):
-    module, paths, args, originals = _retirement_case(case, monkeypatch)
+@pytest.mark.parametrize("sets", _RETIREMENTS)
+def test_retired_sources_require_verified_backup(case, monkeypatch, sets):
+    module, paths, args, originals = _retirement_case(case, monkeypatch, sets)
     unrelated = paths["application"] / "app/scripts/start_api.sh"
+    unrelated.parent.mkdir(parents=True, exist_ok=True)
     unrelated.write_bytes(b"untouched")
     before = snapshot(paths)
     with pytest.raises(module.InstallationRefused, match="manifest_refused"):
@@ -1224,7 +1233,7 @@ def test_retired_sources_require_verified_backup(case, monkeypatch):
         bundle = Path(handle.bundle_path)
         rows = json.loads((bundle / "manifest.json").read_bytes())
         retired = {row["path"]: row for row in rows if row["after_sha256"] is None}
-        assert set(retired) == set(originals) and len(retired) == 17
+        assert set(retired) == set(originals)
         for name, data in originals.items():
             row = retired[name]
             assert row["root"] == "application" and row["before"]["mode"] == 0o644
@@ -1240,8 +1249,9 @@ def test_retired_sources_require_verified_backup(case, monkeypatch):
 @pytest.mark.parametrize("fault", [
     "partial", "restore", "foreign", "backup", "drift", "backup_before", "subset", "hardlink", "symlink",
 ])
-def test_retired_sources_compensate_without_overwriting_drift(case, monkeypatch, fault):
-    module, paths, args, originals = _retirement_case(case, monkeypatch)
+@pytest.mark.parametrize("sets", _RETIREMENTS)
+def test_retired_sources_compensate_without_overwriting_drift(case, monkeypatch, fault, sets):
+    module, paths, args, originals = _retirement_case(case, monkeypatch, sets)
     root = paths["application"]
     first = root / next(iter(originals))
     with module._prepare_full_source_files(**args) as handle:

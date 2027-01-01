@@ -14,6 +14,8 @@ capability_rationale: "Physical erasure, backups, immutable receipts, and recove
 
 # Enforce Temporal-Intention Retention And Physical Erasure
 
+> Closed as not planned with [the parent plan](README.md) (#4375). The original task and verification steps below are historical.
+
 ## Purpose
 
 Implement retention expiry or physical-erasure behavior only after TIA-02 accepts exact semantics

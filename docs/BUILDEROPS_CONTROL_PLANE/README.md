@@ -791,10 +791,8 @@ storing a record, observing a workflow terminal receipt and observing a requeste
 termination are distinct facts. No fallback to browser state or a parallel local authority is
 admitted by this contract.
 
-#4169 retains the DDO-specific request/preview compiler, `DeliveryInitiation.v2`, reducer handoff,
-typed lifecycle commands and CKM receipt projection. Its service command/journal admission does not
-directly launch a worker; the existing DDO reducer and BuilderOps outbox/effect owners remain
-responsible for execution. A separately approved Issue workflow must establish its own exact
+The DDO handoff proposed in #4169 was retired with #4163. Recording a command
+in the journal grants no worker launch authority. A separately approved Issue workflow must establish its own exact
 permissions, destination/readback and existing executor fences before admission. An inquiry
 approval grants no Issue, code, GitHub, merge, closure or deployment effect.
 

@@ -28,7 +28,7 @@ deleted.** Local-first (D2: local-only).
 | --- | --- | --- | --- |
 | #4381 builderops: temporal-intention retention and physical erasure | open, blocked on ADR-0065 / TIA-02 | Retention of BuilderOps canonical rows, receipts, backups. A different domain (Builder System) and about erasure mechanism. | No overlap. Do not reuse; do not block on it. |
 | #4378 / #4380 / #4375 (BuilderOps temporal intention) | open, blocked | Same Builder System family as #4381. | No overlap. |
-| #6521 (closed) / #6524 / #6526 / PR #6527 | specified; reclaim + verification open | Docker image retention on DEV/TEST hosts: deterministic reclaim of disposable images by capacity. No value assessment, no artifacts. | No overlap. Shares only the idea "capacity admission before effect"; do not couple. |
+| #6521 (closed) / #6524 / #6526 / PR #6527 | closed; replaced by #6736 | Docker image cleanup on DEV/TEST hosts: unused images are deleted after each deploy. No value assessment, no artifacts. | No overlap. Shares only the idea "capacity admission before effect"; do not couple. |
 | #5062 governed archival flow (children #5063–#5069) | open, blocked | Owns *how* an artifact is moved/archived/restored/erased per class (owner-native adapters, receipts). R0 owns *whether* an artifact is a low-value candidate. | Adjacent, complementary. R0 emits assessments; GAF is a possible later executor of tiering/removal. R0 must not build archive mechanics. |
 | #5336 AUTOOPS-07 | open, blocked | Adapts GAF. | None. |
 | PR #5692 | merged | Wrote the contract and roadmap/capability-model rows (docs only). | Source of R0. |

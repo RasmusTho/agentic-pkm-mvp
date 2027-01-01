@@ -224,7 +224,7 @@
       "owner": "MEM"
     },
     "middleware": {
-      "layer": "execution",
+      "layer": "foundation",
       "status": "support",
       "owner": "HIX"
     },

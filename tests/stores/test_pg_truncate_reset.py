@@ -1,6 +1,5 @@
 """Canonical store reset must honor inbound FK semantics (#3510)."""
 
-import os
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -37,19 +36,24 @@ def test_truncate_reset_names_canonical_fk_cascade_consumers(monkeypatch) -> Non
     assert all("truncate" not in statement and "cascade" not in statement for statement in statements)
 
 
+@pytest.fixture
+def migrated_pg(monkeypatch: pytest.MonkeyPatch):
+    from tests.helpers.migrated_pg import migrated_database
+
+    with migrated_database(monkeypatch) as dsn:
+        yield dsn
+
+
 @pytest.mark.pg
-def test_truncate_reset_observed_semantics_on_migrated_database() -> None:
+def test_truncate_reset_observed_semantics_on_migrated_database(migrated_pg: str) -> None:
     """Live check: cascade children are emptied, SET NULL consumers survive."""
-    if not os.environ.get("DATABASE_URL"):
-        pytest.skip("DATABASE_URL not set")
     object_id = str(uuid4())
     with pg._connect() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass('public.chunks'), to_regclass('public.decisions')")
             row = cur.fetchone()
             reg = list(row.values()) if isinstance(row, dict) else list(row)
-            if not all(reg):
-                pytest.skip("legacy chunk/decision tables absent on this schema")
+            assert all(reg), "the migrated schema has no chunks or decisions table"
             cur.execute(
                 "INSERT INTO store_objects (vault_binding_id, object_id, kind, payload) "
                 "VALUES (%s, %s, 'note', '{}'::jsonb)"

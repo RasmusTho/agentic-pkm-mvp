@@ -606,7 +606,10 @@ def test_recovery_refuses_unsafe_policy_and_index_inputs(retained, tmp_path, mon
     elif case == "split-index":
         _git(worktree, "update-index", "--split-index")
     elif case == "object-symlink":
-        (repo / ".git/objects/ff").symlink_to(worktree)
+        # Object hashes vary per run, so a fixed prefix may already be a real directory.
+        objects = repo / ".git/objects"
+        unused = next(f"{n:02x}" for n in range(256) if not (objects / f"{n:02x}").exists())
+        (objects / unused).symlink_to(worktree)
     else:
         (repo / ".git/objects/info/alternates").write_text(str(worktree / "ignored-private") + "\n")
     result = _cli(retained)

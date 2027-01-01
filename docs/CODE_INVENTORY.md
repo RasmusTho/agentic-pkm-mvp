@@ -70,7 +70,7 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/media` | execution | `support` | SIP |  |
 | `app/meeting_context` | execution | `canonical` | CAO |  |
 | `app/memory_kv` | memory | `support` | MEM |  |
-| `app/middleware` | execution | `support` | HIX |  |
+| `app/middleware` | foundation | `support` | HIX |  |
 | `app/mimer_mcp` | foundation | `support` | EBF |  |
 | `app/model_access` | foundation | `canonical` | EBF | Shared model-access router; imports secret installation code from app.ops. |
 | `app/objects` | memory | `canonical` | PDM |  |
@@ -237,7 +237,7 @@ These issues are not yet created in GitHub. When created, they should be `type:r
 
 Production-support packages active in the runtime but not on the primary data path. Extend with care; keep changes bounded to their named concern.
 
-Notable support packages include: `app/auth`, `app/chat`, `app/components`, `app/config`, `app/context_dimensions`, `app/deps`, `app/diarization`, `app/domain`, `app/eval`, `app/fitness`, `app/guardrails`, `app/jobs`, `app/knowledge`, `app/knowledge_acquisition` (Knowledge Acquisition Platform source plugins + raw-record persistence; `youtube_url` plugin fetch shipped in KA-01, #2796; captionless ASR fallback via the existing `app/media/transcribe.py` chain shipped in KA-02, #2797; deterministic raw→normalized stage with rolling-cue dedup shipped in KA-03, #2798; open extraction registry + `summary` extractor shipped in KA-04, #2799 — `extraction_registry.py`, `extractors/summary_extractor.py`), `app/llm`, `app/mcp`, `app/media`, `app/memory_kv` (KV memory substrate; renamed from `app/memory` in #2480), `app/middleware`, `app/observability` (now includes `log.py` and `redaction.py` merged from former `app/obs/` in #2480), `app/orchestrator`, `app/planner`, `app/policy`, `app/ports`, `app/promotion`, `app/quality`, `app/reasoning`, `app/release_channels`, `app/runtime`, `app/services`, `app/tracing`, `app/web`, `app/write_guard`.
+Notable support packages include: `app/auth`, `app/chat`, `app/components`, `app/config`, `app/context_dimensions`, `app/deps`, `app/diarization`, `app/domain`, `app/eval`, `app/fitness`, `app/guardrails`, `app/jobs`, `app/knowledge`, `app/knowledge_acquisition` (Knowledge Acquisition Platform source plugins + raw-record persistence; `youtube_url` plugin fetch shipped in KA-01, #2796; captionless ASR fallback via the existing `app/media/transcribe.py` chain shipped in KA-02, #2797; deterministic raw→normalized stage with rolling-cue dedup shipped in KA-03, #2798; open extraction registry + `summary` extractor shipped in KA-04, #2799 — `extraction_registry.py`, `extractors/summary_extractor.py`), `app/llm`, `app/mcp`, `app/media`, `app/memory_kv` (KV memory substrate; renamed from `app/memory` in #2480), `app/middleware`, `app/observability` (now includes `log.py` and `redaction.py` merged from former `app/obs/` in #2480), `app/orchestrator`, `app/planner`, `app/policy`, `app/ports`, `app/promotion`, `app/quality`, `app/reasoning`, `app/release_channels`, `app/runtime`, `app/services`, `app/web`, `app/write_guard`.
 
 Agent surfaces: `app/agents`, `app/a2a`.
 

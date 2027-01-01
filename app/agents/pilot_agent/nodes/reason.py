@@ -120,41 +120,6 @@ def reason_node(state: PilotAgentState) -> PilotAgentState:
         )
 
 
-def _parse_decision(response: str) -> str:
-    """Extract decision from LLM response."""
-    response_upper = response.upper()
-    if "PROMOTE" in response_upper and "DECISION:" in response_upper:
-        if "PROMOTE" in response_upper.split("DECISION:")[-1].split("\n")[0]:
-            return "promote"
-    if "EVERGREEN" in response_upper:
-        return "evergreen"
-    if "ARCHIVE" in response_upper:
-        return "archive"
-    return "skip"
-
-
-def _parse_reasoning(response: str) -> str:
-    """Extract reasoning from LLM response."""
-    lines = response.split("\n")
-    for i, line in enumerate(lines):
-        if "REASONING:" in line.upper():
-            # Get everything after REASONING: up to next field or end
-            rest = line.split(":", 1)[-1].strip()
-            if rest:
-                return rest
-            # Try next line
-            if i + 1 < len(lines):
-                return lines[i + 1].strip()
-    # Fallback: return first non-empty line
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not any(
-            keyword in stripped.upper() for keyword in ["DECISION:", "CONFIDENCE:"]
-        ):
-            return stripped
-    return response[:200]  # First 200 chars
-
-
 def _coerce_confidence(value: Any) -> float:
     """Normalize confidence input to a bounded float."""
     try:
@@ -175,28 +140,6 @@ def _update_state(state: PilotAgentState, **updates: Any) -> PilotAgentState:
     for key, value in updates.items():
         setattr(state, key, value)
     return state
-
-
-def _parse_confidence(response: str) -> float:
-    """Extract confidence score from LLM response."""
-    try:
-        lines = response.split("\n")
-        for line in lines:
-            if "CONFIDENCE:" in line.upper():
-                # Extract number after CONFIDENCE:
-                parts = line.split(":", 1)
-                if len(parts) > 1:
-                    value_str = parts[1].strip()
-                    # Try to extract float
-                    for char in value_str:
-                        if char not in "0123456789.":
-                            value_str = value_str[: value_str.index(char)]
-                            break
-                    confidence = float(value_str)
-                    return max(0.0, min(1.0, confidence))  # Clamp to [0, 1]
-    except (ValueError, IndexError, AttributeError):
-        pass
-    return 0.5  # Default
 
 
 __all__ = ["reason_node"]

@@ -32,12 +32,11 @@ from app.ops.host_secret_contract import (
 )
 from app.ops.host_secret_controller import HostSecretController, HostSecretOperation, TerminalEvidence
 from app.ops.pg_acceptance import (
-    LEGACY_SELECTION_HASH,
-    LEGACY_PROFILE_VERSION,
-    PROFILE_VERSION,
-    SELECTION_HASH,
+    CURRENT_BINDING,
+    receipt_binding,
     require_historical_pass,
     require_pass,
+    retained_profile,
 )
 from app.ops.secret_admin import SecretAdmin, SecretHistory, _note
 
@@ -116,9 +115,7 @@ class DeployPlan:
             del payload['image_digest']
             del payload['automatic']
         if self.automatic:
-            payload['verification_profile'] = self.verification_profile or {
-                'version': PROFILE_VERSION, 'selection_hash': SELECTION_HASH,
-            }
+            payload['verification_profile'] = self.verification_profile or dict(CURRENT_BINDING)
         return payload
 
     @classmethod
@@ -138,18 +135,8 @@ class DeployPlan:
             cutover = AuthorityCutover(**selected)
         verification_profile = raw.get('verification_profile')
         if raw.get('automatic', False):
-            if (not isinstance(verification_profile, dict)
-                or set(verification_profile) != {'version', 'selection_hash'}
-                or verification_profile.get('selection_hash') not in {SELECTION_HASH, LEGACY_SELECTION_HASH}
-                or (
-                    verification_profile.get('selection_hash') == SELECTION_HASH
-                    and verification_profile.get('version') != PROFILE_VERSION
-                )
-                or (
-                    verification_profile.get('selection_hash') == LEGACY_SELECTION_HASH
-                    and verification_profile.get('version') != LEGACY_PROFILE_VERSION
-                )
-                or (not historical and verification_profile['selection_hash'] != SELECTION_HASH)):
+            if (verification_profile != CURRENT_BINDING
+                and not (historical and retained_profile(verification_profile) is not None)):
                 raise PostgresDeployError()
         plan = cls(raw['channel'], raw['revision'], tuple(raw['services']), tuple(raw['consumers']),
                    raw['ack_forward_only'], raw.get('image_digest'), raw.get('automatic', False), cutover,
@@ -157,8 +144,7 @@ class DeployPlan:
                    raw.get('activation_scope', 'full'),
                    verification_profile
                    if historical and raw.get('automatic')
-                   and isinstance(verification_profile, dict)
-                   and verification_profile.get('selection_hash') == LEGACY_SELECTION_HASH
+                   and retained_profile(verification_profile) is not None
                    else None)
         plan.validate()
         canonical_raw = dict(raw)
@@ -213,16 +199,8 @@ class DeployPlan:
             raise PostgresDeployError()
         if self.verification_profile is not None and (
             not self.automatic
-            or set(self.verification_profile) != {'version', 'selection_hash'}
-            or self.verification_profile.get('selection_hash') not in {SELECTION_HASH, LEGACY_SELECTION_HASH}
-            or (
-                self.verification_profile.get('selection_hash') == SELECTION_HASH
-                and self.verification_profile.get('version') != PROFILE_VERSION
-            )
-            or (
-                self.verification_profile.get('selection_hash') == LEGACY_SELECTION_HASH
-                and self.verification_profile.get('version') != LEGACY_PROFILE_VERSION
-            )
+            or (self.verification_profile != CURRENT_BINDING
+                and retained_profile(self.verification_profile) is None)
         ):
             raise PostgresDeployError()
         if self.automatic and (
@@ -420,9 +398,7 @@ class DeployReceipt:
         if plan.automatic and self.terminal_result == 'committed':
             try:
                 if historical:
-                    verification_profile = plan.verification_profile or {
-                        'version': PROFILE_VERSION, 'selection_hash': SELECTION_HASH,
-                    }
+                    verification_profile = plan.verification_profile or CURRENT_BINDING
                     require_historical_pass(
                         self.pg_acceptance, plan.revision, plan.image_digest or '',
                         plan.channel, self.operation_id, verification_profile,
@@ -458,8 +434,7 @@ class DeployReceipt:
                     require_historical_pass(
                         self.pg_acceptance, self.pg_acceptance['source_sha'],
                         self.pg_acceptance['image_digest'], self.channel, self.operation_id,
-                        {'version': self.pg_acceptance['profile_version'],
-                         'selection_hash': self.pg_acceptance['selection_hash']},
+                        receipt_binding(self.pg_acceptance),
                     )
                 else:
                     require_pass(self.pg_acceptance, self.pg_acceptance['source_sha'],
@@ -497,6 +472,15 @@ def open_replaced_file(path: str | Path, *, dir_fd: int | None = None) -> tuple[
             return descriptor, info
         os.close(descriptor)
     raise PostgresDeployError()
+
+
+def _require_bound_retained_profile(receipt: DeployReceipt, plan: Any) -> None:
+    """A retained PG envelope counts only beside the request that names its exact profile."""
+    claimed = receipt_binding(receipt.pg_acceptance)
+    if retained_profile(claimed) is not None and (
+        not isinstance(plan, DeployPlan) or plan.verification_profile != claimed
+    ):
+        raise PostgresDeployError()
 
 
 class DeployJournal:
@@ -551,9 +535,7 @@ class DeployJournal:
                     # ordinary current journal state.
                     request = self.operation_request(receipt.operation_id)
                     if (request is not None and isinstance(request[1], DeployPlan)
-                        and request[1].verification_profile == {
-                            'version': LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-                        }):
+                        and retained_profile(request[1].verification_profile) is not None):
                         raise PostgresDeployError()
                 if historical:
                     request = self.operation_request(receipt.operation_id)
@@ -562,20 +544,12 @@ class DeployJournal:
                         # primitive without a request binding. Native
                         # operation_receipt() applies the stricter terminal
                         # pair check before admitting successors.
-                        if (isinstance(receipt.pg_acceptance, dict)
-                            and receipt.pg_acceptance.get('selection_hash') == LEGACY_SELECTION_HASH):
+                        if retained_profile(receipt_binding(receipt.pg_acceptance)) is not None:
                             raise PostgresDeployError()
                         return receipt
-                    if (isinstance(receipt.pg_acceptance, dict)
-                        and receipt.pg_acceptance.get('selection_hash') == LEGACY_SELECTION_HASH
-                        and (not isinstance(request[1], DeployPlan)
-                             or request[1].verification_profile != {
-                            'version': LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-                             })):
-                        raise PostgresDeployError()
-                    if isinstance(request[1], DeployPlan) and request[1].verification_profile == {
-                        'version': LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-                    }:
+                    _require_bound_retained_profile(receipt, request[1])
+                    if (isinstance(request[1], DeployPlan)
+                        and retained_profile(request[1].verification_profile) is not None):
                         receipt.require_profile(request[1], historical=True)
                 return receipt
 
@@ -679,9 +653,7 @@ class DeployJournal:
         """Validate the exact retained terminal pair before exposing legacy history."""
         if (request.get('bootstrap') is not False
             or not plan.automatic
-            or plan.verification_profile != {
-                'version': LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-            }):
+            or retained_profile(plan.verification_profile) is None):
             raise PostgresDeployError()
         request_copies: list[dict[str, Any]] = []
         retained_request_raw = self._read_json(
@@ -777,25 +749,19 @@ class DeployJournal:
             and retained_receipt_raw != current_receipt_raw):
             raise PostgresDeployError()
 
-        legacy_plan = any(
-            isinstance(selected, DeployPlan)
-            and selected.verification_profile == {
-                'version': LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-            }
+        retained_plan = any(
+            isinstance(selected, DeployPlan) and retained_profile(selected.verification_profile) is not None
             for _, selected in request_copies
         )
-        legacy_receipt = any(
-            isinstance(receipt.pg_acceptance, dict)
-            and receipt.pg_acceptance.get('selection_hash') == LEGACY_SELECTION_HASH
-            for receipt in receipt_copies
+        retained_receipt = any(
+            retained_profile(receipt_binding(receipt.pg_acceptance)) is not None for receipt in receipt_copies
         )
-        if legacy_plan or legacy_receipt:
+        if retained_plan or retained_receipt:
+            # Every copy is equal (checked above), and `require_profile` below binds each
+            # receipt to the exact profile that its own request names.
             if any(
-                not isinstance(selected, DeployPlan)
-                or selected.verification_profile != {
-                    'version': LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-                }
-                or not selected.automatic
+                not isinstance(selected, DeployPlan) or not selected.automatic
+                or retained_profile(selected.verification_profile) is None
                 for _, selected in request_copies
             ):
                 raise PostgresDeployError()
@@ -865,13 +831,7 @@ class DeployJournal:
             request = self.operation_request(operation_id)
             if request is None:
                 raise PostgresDeployError()
-            if (isinstance(receipt.pg_acceptance, dict)
-                and receipt.pg_acceptance.get('selection_hash') == LEGACY_SELECTION_HASH
-                and (not isinstance(request[1], DeployPlan)
-                     or request[1].verification_profile != {
-                         'version': LEGACY_PROFILE_VERSION, 'selection_hash': LEGACY_SELECTION_HASH,
-                     })):
-                raise PostgresDeployError()
+            _require_bound_retained_profile(receipt, request[1])
             if request is not None and isinstance(request[1], DeployPlan):
                 receipt.require_profile(request[1], historical=True)
         return receipt

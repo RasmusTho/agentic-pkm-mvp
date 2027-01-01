@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -7180,6 +7180,77 @@ def test_ssh_reconcile_unknown_preserves_native_main_refusal(tmp_path, monkeypat
     assert refusal.value.missing_predicate == 'worker_is_quiescent'
 
 
+def _ssh_prepare_remote(monkeypatch, responses):
+    """Answer prepare RPCs in order; the last answer repeats."""
+    from app.ops import postgres_deploy_linux as linux
+
+    requests = []
+
+    def ssh(_argv, request):
+        requests.append(json.loads(request))
+        response = responses[min(len(requests), len(responses)) - 1]
+        return 0, json.dumps(response).encode()
+
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', ssh)
+    return linux.SshDeployRemote('ygg-prod'), requests
+
+
+def test_ssh_prepare_rejoins_same_operation_until_ready(monkeypatch):
+    from uuid import uuid4
+    from app.ops.postgres_deploy import DeployPlan
+
+    operation_id = str(uuid4())
+    plan = DeployPlan('prod', 'a' * 40, ('db',), ('postgres-db',), False)
+    pending = {'pending': True, 'empty': False, 'ready': False}
+    remote, requests = _ssh_prepare_remote(
+        monkeypatch, [pending, pending, {'pending': True, 'empty': False, 'ready': True}]
+    )
+
+    assert remote.prepare(operation_id, plan, bootstrap=False) is False
+    assert len(requests) == 3
+    assert requests[0]['action'] == 'prepare'
+    assert requests[0]['operation_id'] == operation_id
+    assert requests[1] == requests[2] == requests[0]
+
+
+def test_ssh_prepare_wait_is_bounded(monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.postgres_deploy import DeployPlan, PostgresDeployError
+
+    plan = DeployPlan('prod', 'a' * 40, ('db',), ('postgres-db',), False)
+    remote, requests = _ssh_prepare_remote(
+        monkeypatch, [{'pending': True, 'empty': False, 'ready': False}]
+    )
+    # Each prepare RPC costs the supervisor's 25-second wait.
+    monkeypatch.setattr(linux, 'time', SimpleNamespace(monotonic=lambda: 25.0 * len(requests)))
+
+    with pytest.raises(PostgresDeployError):
+        remote.prepare(str(uuid4()), plan, bootstrap=False)
+    assert len(requests) == linux._PREPARE_WAIT_SECONDS / 25
+
+
+@pytest.mark.parametrize('case', ['refused', 'malformed', 'cutover'])
+def test_ssh_prepare_stops_on_refusal_and_cutover(monkeypatch, case):
+    from dataclasses import replace
+    from uuid import uuid4
+    from app.ops.postgres_deploy import DeployPlan, PostgresDeployError
+
+    plan = DeployPlan('dev', 'a' * 40, ('db',), ('postgres-db',), False)
+    response = {
+        'refused': {'refused': True}, 'malformed': {},
+        'cutover': {'pending': True, 'empty': False, 'ready': False},
+    }[case]
+    if case == 'cutover':
+        plan = replace(plan, principal_cutover=True)
+    remote, requests = _ssh_prepare_remote(monkeypatch, [response])
+
+    with pytest.raises(PostgresDeployError):
+        remote.prepare(str(uuid4()), plan, bootstrap=False)
+    assert len(requests) == 1
+
+
 def test_ssh_reconcile_failed_sends_exact_same_id_and_existing_secrets_mode(monkeypatch):
     import json
     from uuid import uuid4
@@ -9652,6 +9723,232 @@ def test_native_source_projection_refuses_unavailable_ollama_before_stopping_ser
     assert "hostile-child-canary" not in result.stdout + result.stderr
 
 
+_VERSIONED_COMPOSE_FILES = (
+    "docker-compose.yaml", "docker-compose.dev.yml", "docker-compose.test.yml",
+    "docker-compose.bws.yml", "docker-compose.bws-external.yml",
+    "docker-compose.full-host-vault.yml", "docker-compose.legacy-vault.yml",
+    "docker-compose.test-vault.yml", "docker-compose.scalar-rollback.yml",
+    "config/runtime.defaults.env", "ops/scalar-rollback/nginx.conf",
+    "scripts/postgres_entrypoint.sh",
+)
+
+
+def _write_compose_version(root: Path, version: str) -> None:
+    for name in _VERSIONED_COMPOSE_FILES:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# version: {version}\n", encoding="utf-8")
+        path.chmod(0o755 if name.endswith(".sh") else 0o644)
+    for overlay in ("docker-compose.dev.yml", "docker-compose.test.yml"):
+        with (root / overlay).open("a", encoding="utf-8") as stream:
+            stream.write(_HEIMDAL_FIXED_OVERLAY)
+
+
+def _commit_compose_files(root: Path, message: str) -> str:
+    subprocess.run(["git", "add", "-A", "--", *_VERSIONED_COMPOSE_FILES], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", message], cwd=root, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def _installed_compose_versions(root: Path) -> set[str]:
+    return {
+        (root / name).read_text(encoding="utf-8").splitlines()[0].removeprefix("# version: ")
+        if (root / name).is_file() else "absent"
+        for name in _VERSIONED_COMPOSE_FILES
+    }
+
+
+def _compose_version_harness(
+    tmp_path: Path, *, channel: str = "dev", supervised: bool = True,
+    change_target: Callable[[Path], None] = lambda root: None,
+) -> tuple[Path, dict[str, str], str, str]:
+    """A host whose installed Compose files are older than both its pin and the target."""
+    if supervised:
+        root, env, _ = _native_source_harness(tmp_path, channel=channel, ready=True)
+    else:
+        root, env, _ = _deploy_harness(tmp_path)
+        _configure_successful_channel_preflights(root, env, tmp_path, channel=channel)
+    prod_overlay = (root / "docker-compose.prod.yml").read_bytes()
+    _write_compose_version(root, "current")
+    current_sha = _commit_compose_files(root, "current version")
+    _write_compose_version(root, "target")
+    change_target(root)
+    target_sha = _commit_compose_files(root, "target version")
+    _write_compose_version(root, "installed")
+    assert (root / "docker-compose.prod.yml").read_bytes() == prod_overlay
+    (root / f"config/deploy/{channel}.env").write_text(
+        f"APP_IMAGE_TAG={current_sha}\n", encoding="utf-8")
+    env.update(FAKE_SHA=target_sha, APP_IMAGE_TAG=target_sha, VCS_REF=target_sha)
+    if supervised:
+        env["BWS_DEPLOY_TARGET_REVISION"] = target_sha
+    # Record which version each Compose call reads, and refuse an absent file as Compose does.
+    docker = tmp_path / "bin/docker"
+    text = docker.read_text(encoding="utf-8")
+    marker = 'case "$*" in\n'
+    assert marker in text
+    docker.write_text(text.replace(marker, '''if [ "${1:-}" = compose ]; then
+  previous=""
+  for argument in "$@"; do
+    if [ "${previous}" = -f ] && [ ! -f "${argument}" ]; then exit 14; fi
+    previous="${argument}"
+  done
+  printf 'compose-version %s cmd=%s\\n' \
+    "$(sed -n '1s/^# version: //p' "${PWD}/docker-compose.yaml")" "$*" >> "${FAKE_DEPLOY_EVENT_LOG:?}"
+fi
+''' + marker, 1), encoding="utf-8")
+    return root, env, current_sha, target_sha
+
+
+def _compose_versions_for(env: dict[str, str], command: str) -> set[str]:
+    return {event.split()[1] for event in _deploy_events(env)
+            if event.startswith("compose-version ") and command in event}
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_supervised_deploy_starts_the_candidates_compose_files(tmp_path: Path, channel: str) -> None:
+    root, env, _current_sha, target_sha = _compose_version_harness(tmp_path, channel=channel)
+    host_script = (root / "scripts/deploy_channel.sh").read_bytes()
+    # The supervisor runs with this umask; the services read the files as another user.
+    env["BASH_ENV"] = str(tmp_path / "umask.sh")
+    (tmp_path / "umask.sh").write_text("umask 0077\n", encoding="utf-8")
+
+    result = _run_deploy(root, env, target_sha, channel=channel)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _compose_versions_for(env, " up -d --force-recreate") == {"target"}
+    assert _compose_versions_for(env, " pull ") == {"target"}
+    assert _installed_compose_versions(root) == {"target"}
+    assert _read_pin_tag(root / f"config/deploy/{channel}.env") == target_sha
+    assert {(root / name).stat().st_mode & 0o777 for name in _VERSIONED_COMPOSE_FILES
+            if not name.endswith(".sh")} == {0o644}
+    assert (root / "scripts/postgres_entrypoint.sh").stat().st_mode & 0o777 == 0o755
+    assert (root / "scripts/deploy_channel.sh").read_bytes() == host_script
+    assert not list((root / "config/deploy").glob("*.compose.*"))
+
+
+@pytest.mark.parametrize("failure,kept", [
+    ("image_pull", "current"), ("source_preflight", "current"), ("after_migration", "target"),
+])
+def test_failed_deploy_keeps_pin_and_compose_files_together(
+    tmp_path: Path, failure: str, kept: str
+) -> None:
+    def change_target(root: Path) -> None:
+        if failure == "after_migration":
+            _commit_migration(root, "0001_reversible.py")
+
+    root, env, current_sha, target_sha = _compose_version_harness(
+        tmp_path, change_target=change_target)
+    env.update({
+        "image_pull": {"FAKE_DOCKER_FAIL_MATCH": " pull ", "DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS": "0"},
+        "source_preflight": {"FAKE_OLLAMA_UP_RC": "43"},
+        "after_migration": {"FAKE_VERSION_SHA": "0" * 40},
+    }[failure])
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode != 0
+    pin = _read_pin_tag(root / "config/deploy/dev.env")
+    assert pin == {"current": current_sha, "target": target_sha}[kept], result.stderr
+    assert _installed_compose_versions(root) == {kept}
+    recreated = _compose_versions_for(env, " up -d --force-recreate")
+    # A source preflight refusal never touches the running services.
+    assert recreated == (set() if failure == "source_preflight" else {kept}), result.stderr
+
+
+@pytest.mark.parametrize("fault,returncode", [("missing", 78), ("invalid", 78), ("blank_value", 90)])
+def test_unusable_candidate_compose_files_are_refused_before_services_stop(
+    tmp_path: Path, fault: str, returncode: int
+) -> None:
+    def change_target(root: Path) -> None:
+        if fault == "missing":
+            (root / "docker-compose.yaml").unlink()
+        elif fault == "blank_value":
+            (root / "docker-compose.dev.yml").write_text(
+                "# version: target\n" + _HEIMDAL_FIXED_OVERLAY
+                + "    environment:\n"
+                  "      HEIMDAL_CAPTURE_WATCH_DIR: ${HEIMDAL_CAPTURE_WATCH_DIR:-}\n",
+                encoding="utf-8")
+
+    root, env, current_sha, target_sha = _compose_version_harness(
+        tmp_path, change_target=change_target)
+    if fault == "invalid":
+        env["FAKE_DOCKER_FAIL_MATCH"] = "config --quiet"
+    pin = root / "config/deploy/dev.env"
+    pin_before = pin.read_bytes()
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode == returncode, result.stdout + result.stderr
+    assert f"Compose files of {target_sha} refused" in result.stderr
+    assert f"Compose files of the pinned version {current_sha} restored" in result.stderr
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=pin_write" in result.stderr
+    assert "YGGDRASIL_DEPLOY_FAILURE_REASON=compose_files_refused" in result.stderr
+    assert pin.read_bytes() == pin_before
+    assert not (root / "config/deploy/dev.previous.env").exists()
+    assert _installed_compose_versions(root) == {"current"}
+    assert not [event for event in _deploy_events(env) if event.startswith("docker ")
+                and any(command in event for command in (" stop ", " up ", " pull ", " run ", " rm "))]
+
+
+@pytest.mark.parametrize("unwritable", ["dev.previous.env", "dev.env"])
+def test_compose_files_return_when_the_pin_cannot_be_written(tmp_path: Path, unwritable: str) -> None:
+    root, env, current_sha, target_sha = _compose_version_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    pin_before = pin.read_bytes()
+    mv = tmp_path / "bin/mv"
+    mv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "${{!#}}" = "{root}/config/deploy/{unwritable}" ]; then exit 91; fi\n'
+        'exec /bin/mv "$@"\n', encoding="utf-8")
+    mv.chmod(0o755)
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode == 91, result.stdout + result.stderr
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=pin_write" in result.stderr
+    assert f"Compose files of the pinned version {current_sha} restored" in result.stderr
+    assert pin.read_bytes() == pin_before
+    assert _installed_compose_versions(root) == {"current"}
+    assert not _compose_versions_for(env, " pull ")
+
+
+@pytest.mark.parametrize("failure", ["image_pull", "source_preflight"])
+def test_compose_files_follow_the_target_pin_when_its_rollback_fails(tmp_path: Path, failure: str) -> None:
+    root, env, _current_sha, target_sha = _compose_version_harness(tmp_path)
+    env.update({
+        "image_pull": {"FAKE_DOCKER_FAIL_MATCH": " pull ", "DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS": "0"},
+        "source_preflight": {"FAKE_OLLAMA_UP_RC": "43"},
+    }[failure])
+    # The target's pin is written; every later write of the pin fails.
+    pin = root / "config/deploy/dev.env"
+    mv = tmp_path / "bin/mv"
+    mv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "${{!#}}" = "{pin}" ] && grep -q "{target_sha}" "{pin}"; then exit 91; fi\n'
+        'exec /bin/mv "$@"\n', encoding="utf-8")
+    mv.chmod(0o755)
+
+    result = _run_deploy(root, env, target_sha)
+
+    assert result.returncode != 0
+    assert _read_pin_tag(pin) == target_sha, result.stderr
+    assert _installed_compose_versions(root) == {"target"}, result.stderr
+
+
+@pytest.mark.parametrize("channel,supervised", [("prod", True), ("dev", False), ("test", False)])
+def test_prod_and_unsupervised_deploys_keep_their_compose_files(
+    tmp_path: Path, channel: str, supervised: bool
+) -> None:
+    root, env, _current_sha, target_sha = _compose_version_harness(
+        tmp_path, channel=channel, supervised=supervised)
+
+    result = _run_deploy(root, env, target_sha, channel=channel)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _compose_versions_for(env, " up -d --force-recreate") == {"installed"}
+    assert _installed_compose_versions(root) == {"installed"}
+
+
 def test_native_source_projection_retains_pin_snapshot_when_restore_fails(
     tmp_path: Path,
 ) -> None:
@@ -11790,190 +12087,6 @@ def test_full_startup_uses_same_strict_source_summary_parser() -> None:
     script = (REPO_ROOT / "scripts/start_full_system.sh").read_text()
     assert "from app.ops.native_source_bootstrap import source_rebuild_counts" in script
     assert "values = [*source_rebuild_counts(payload), 0]" in script
-
-
-def _cache_activation_harness(tmp_path, monkeypatch, *, channel='test', automatic=True):
-    from types import SimpleNamespace
-    from uuid import uuid4
-    from app.ops import postgres_deploy_linux as linux
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
-    from app.ops.pg_acceptance import IMAGE_REPOSITORY
-    from app.ops.postgres_deploy import DeployJournal, DeployPlan, PostgresDeployError
-
-    directory = tmp_path / 'config/deploy'
-    directory.mkdir(parents=True)
-    directory.joinpath(channel + '.env').write_text(
-        f'APP_IMAGE_REPOSITORY={IMAGE_REPOSITORY}\nAPP_IMAGE_TAG={"a" * 40}\n'
-        f'APP_IMAGE_DIGEST_SUFFIX=@sha256:{"4" * 64}\n')
-    directory.joinpath(channel + '.previous.env').write_text(
-        f'APP_IMAGE_TAG={"a" * 40}\nAPP_IMAGE_DIGEST_SUFFIX=@sha256:{"5" * 64}\n')
-    directory.joinpath('prod.previous.env').write_text(f'APP_IMAGE_TAG={6:040x}\n')
-    directory.joinpath(channel + '.migration-pending.env').write_text(
-        f'FROM_SHA={7:040x}\nTARGET_SHA={8:040x}\nACK_FORWARD_ONLY=0\n')
-    journal = DeployJournal(tmp_path / 'journal', channel)
-    operation_id = str(uuid4())
-    for stage in ('prepared', 'preflighted', 'materialized', 'activating'):
-        journal.write(operation_id, stage)
-    source = tmp_path / 'secret-handles'
-    source.mkdir()
-    effects = linux.LinuxEffects(SimpleNamespace(
-        channel=channel, root=tmp_path, journal=journal, source_directory=source))
-    effects.source = SimpleNamespace(verify=lambda: None)
-    effects.environment = lambda: {'HOST_SECRET_PROVIDER': 'bws'}
-    effects.active_consumers = tuple(DATABASE_CONSUMERS)
-    effects.consumer_values = {name: {} for name in
-                              ('heimdal-api-ingress', 'heimdal-capture-watch', 'heimdal-raw-migrate')}
-    plan = DeployPlan(channel, 'a' * 40, tuple(DATABASE_CONSUMERS.values()),
-                      tuple(DATABASE_CONSUMERS), image_digest='sha256:' + '9' * 64,
-                      automatic=automatic)
-    images = {f'sha256:{number:064x}': {
-        'id': f'sha256:{number:064x}', 'tags': [f'{IMAGE_REPOSITORY}:{number:040x}'],
-        'digests': [f'{IMAGE_REPOSITORY}@sha256:{number:064x}'],
-        'created': '2020-01-01T00:00:00Z',
-    } for number in range(1, 16)}
-    # Current, previous and admitted target share one source SHA but have three
-    # different digests. Digest-only previous and target images stay protected.
-    for number in (4, 5, 9):
-        images[f'sha256:{number:064x}']['tags'] = [IMAGE_REPOSITORY + ':' + 'a' * 40] if number == 4 else []
-        images[f'sha256:{number:064x}']['digests'] = [IMAGE_REPOSITORY + '@sha256:' + str(number) * 64]
-    images[f'sha256:{10:064x}']['tags'].append('other.example.invalid/app:retained')
-    images[f'sha256:{11:064x}']['tags'] = ['other.example.invalid/db:retained']
-    images[f'sha256:{12:064x}']['tags'] = []
-    images[f'sha256:{12:064x}']['digests'] = []
-    images[f'sha256:{14:064x}']['tags'] = []
-    images[f'sha256:{15:064x}']['tags'] = [IMAGE_REPOSITORY + ':local-only']
-    images[f'sha256:{15:064x}']['digests'] = []
-    containers = {f'{number + 100:064x}': {
-        'id': f'{number + 100:064x}', 'image_id': f'sha256:{number:064x}',
-        'ref': f'{IMAGE_REPOSITORY}:{number:040x}',
-    } for number in (1, 2, 3)}
-    state = {'images': images, 'containers': containers, 'fault': '', 'ps_reads': 0,
-             'deploy_fails': False, 'deploy_calls': 0}
-    calls, warnings = [], []
-
-    def command(argv, **options):
-        calls.append(tuple(argv))
-        if argv[0] == 'bash':
-            state['deploy_calls'] += 1
-            assert options['pass_fds'] == (effects.lock_fd,)
-            assert all(path.stat().st_mode & 0o777 == 0o600 for path in source.iterdir())
-            if state['deploy_fails']:
-                raise PostgresDeployError()
-            return ''
-        assert argv[0] == 'docker' and 'env' not in options
-        assert not any('.Config.Env' in argument for argument in argv)
-        if argv[1] == 'ps':
-            assert argv == ['docker', 'ps', '--all', '--quiet', '--no-trunc']
-            state['ps_reads'] += 1
-            if state['fault'] == 'census':
-                raise RuntimeError('private-canary-must-not-enter-warning')
-            if state['ps_reads'] == 2:
-                if state['fault'] == 'stale_pin':
-                    directory.joinpath('prod.env').write_text(f'APP_IMAGE_TAG={13:040x}\n')
-                if state['fault'] == 'stale_container':
-                    state['containers'][f'{199:064x}'] = {
-                        'id': f'{199:064x}', 'image_id': f'sha256:{13:064x}',
-                        'ref': f'{IMAGE_REPOSITORY}:{13:040x}',
-                    }
-            return '\n'.join(state['containers'])
-        if argv[1:3] == ['image', 'ls']:
-            return '\n'.join(state['images'])
-        if argv[2] == 'inspect':
-            assert argv[3] == '--format'
-            ids = argv[5:]
-            if state['fault'] == 'malformed' and argv[1] == 'image':
-                return 'private-canary-must-not-enter-warning'
-            if state['fault'] == 'stale_alias' and argv[1] == 'image' and len(ids) == 1:
-                state['images'][ids[0]]['tags'].append('other.example.invalid/app:new-alias')
-            rows = state['containers'] if argv[1] == 'container' else state['images']
-            return '\n'.join(json.dumps(rows[item]) for item in ids)
-        if argv[1:3] == ['image', 'rm']:
-            assert len(argv) in {4, 5} and '--force' not in argv
-            if len(argv) == 5:
-                assert argv[3] == '--no-prune'
-            if state['fault'] == 'deletion':
-                raise PostgresDeployError()
-            image_id = argv[-1]
-            del state['images'][image_id]
-            # Docker's default removal also deletes untagged parent images;
-            # --no-prune is required to confine this effect to the selected ID.
-            if '--no-prune' not in argv:
-                for parent_id in state.get('parents', {}).get(image_id, ()):
-                    assert not state['images'][parent_id]['tags']
-                    del state['images'][parent_id]
-            return ''
-        raise AssertionError('unexpected Docker cache command')
-
-    monkeypatch.setattr(linux, '_command', command)
-    monkeypatch.setattr(linux, '_emit_native_diagnostic', warnings.append)
-    return effects, plan, state, calls, warnings
-
-
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-def test_retained_request_image_survives_automatic_activation(tmp_path, monkeypatch, channel):
-    from dataclasses import replace
-    from uuid import uuid4
-
-    effects, plan, state, calls, warnings = _cache_activation_harness(tmp_path, monkeypatch, channel=channel)
-    image_id = f'sha256:{13:064x}'
-    prior = replace(plan, revision=f'{13:040x}', image_digest=image_id)
-    operation_id = str(uuid4())
-    payload = {'operation_id': operation_id, 'plan': json.loads(json.dumps(prior.payload())), 'bootstrap': False}
-    effects.config.journal._store_exact_json(f'{operation_id}.request.json', payload, limit=8192)
-    before = set(state['images'])
-    with effects.channel_lock():
-        effects.activate(plan)
-    assert image_id in state['images'] and set(state['images']) == before
-    assert state['deploy_calls'] == 1 and calls[-1][0] == 'bash'
-    assert not [call for call in calls if call[:3] == ('docker', 'image', 'rm')]
-    assert warnings == [
-        b'PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
-        b'MESSAGE=optional image cache recovery skipped: reason=retained_inventory_unproven\n'
-    ]
-    assert not list((tmp_path / 'secret-handles').iterdir())
-
-
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-@pytest.mark.parametrize('deploy_fails', [False, True])
-def test_incomplete_retention_inventory_skips_automatic_cleanup(tmp_path, monkeypatch, channel, deploy_fails):
-    from app.ops.postgres_deploy import PostgresDeployError
-
-    effects, plan, state, calls, warnings = _cache_activation_harness(tmp_path, monkeypatch, channel=channel)
-    state['deploy_fails'] = deploy_fails
-    before = set(state['images'])
-    with effects.channel_lock():
-        if deploy_fails:
-            with pytest.raises(PostgresDeployError):
-                effects.activate(plan)
-        else:
-            effects.activate(plan)
-    assert set(state['images']) == before
-    assert state['deploy_calls'] == 1 and calls[-1][0] == 'bash'
-    assert not any(call[0] == 'docker' for call in calls)
-    assert len(warnings) == 1 and b'reason=retained_inventory_unproven' in warnings[0]
-    assert not list((tmp_path / 'secret-handles').iterdir())
-
-
-@pytest.mark.parametrize('channel,automatic', [('dev', False), ('test', False), ('prod', False), ('prod', True)])
-def test_cache_cleanup_excludes_manual_and_prod_paths(tmp_path, monkeypatch, channel, automatic):
-    effects, plan, state, calls, warnings = _cache_activation_harness(
-        tmp_path, monkeypatch, channel=channel, automatic=automatic)
-    before = set(state['images'])
-    with effects.channel_lock():
-        effects._reclaim_image_cache(plan)
-    assert set(state['images']) == before and calls == [] and warnings == []
-
-
-def test_cache_cleanup_requires_existing_native_lock(tmp_path, monkeypatch):
-    from app.ops.postgres_deploy import PostgresDeployError
-
-    effects, plan, state, calls, warnings = _cache_activation_harness(tmp_path, monkeypatch)
-    before = set(state['images'])
-    effects._reclaim_image_cache(plan)
-    with pytest.raises(PostgresDeployError):
-        effects.activate(plan)
-    assert set(state['images']) == before and calls == []
-    assert len(warnings) == 1 and b'reason=retained_inventory_unproven' in warnings[0]
 
 
 @pytest.mark.parametrize("channel", ["dev", "test"])

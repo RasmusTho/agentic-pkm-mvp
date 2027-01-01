@@ -1,0 +1,129 @@
+name: Builder System PG acceptance
+
+# The Builder System PG selection (#6813). A product deployment never runs the
+# builder control plane, so these tests are not part of a channel gate. They run here for
+# every main SHA, and on a pull request only when scripts/select_pr_tests.py says
+# that the diff touches them. A red main opens one rolling alert Issue.
+# No deployment credentials: the only database is the job's own service container.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: builderops-pg-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Builder System PG selection
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      required: ${{ github.event_name == 'push' && 'true' || steps.select.outputs.builderops_pg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select from the PR diff
+        id: select
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          python3 scripts/select_pr_tests.py --base-ref "origin/$BASE_REF" --head-ref HEAD \
+            --builderops-pg-output "$GITHUB_OUTPUT"
+
+  builderops-pg:
+    name: Builder System PG acceptance
+    needs: select
+    if: needs.select.outputs.required == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        # Same image as app.ops.pg_acceptance.POSTGRES_IMAGE.
+        image: mirror.gcr.io/pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: app_test
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev
+          --health-cmd "pg_isready -U app"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # The runner derives app_test_<n> from this URL, one database per shard.
+      DATABASE_URL: postgresql://app:app@127.0.0.1:5432/app_test
+      PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/companion-ui/companion-app
+      STORE_BACKEND: pg
+      LLM_PROVIDER: mock
+      PKM_ENVIRONMENT: test
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            dev-requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r dev-requirements.txt
+
+      - name: Run the sharded Builder System selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m app.ops.pg_acceptance --ci --builder-system | tee builderops-pg.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: builderops-pg-log
+          path: builderops-pg.log
+          if-no-files-found: ignore
+
+  alert:
+    # Same rolling-Issue pattern as integration-nightly.yaml. Only main owns the alert.
+    name: Builder System PG alert
+    needs: [select, builderops-pg]
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Open, update, or close the alert Issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.builderops-pg.result }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: scripts/rolling_pg_alert.sh --builderops-pg

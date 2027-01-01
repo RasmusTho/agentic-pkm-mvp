@@ -55,6 +55,7 @@ _METADATA_STATES = frozenset(
 )
 _CHANNELS = frozenset({"dev", "test", "prod"})
 _METADATA_CONFIG_KEY = "HEIMDAL_ARCHIVE_METADATA_FILE"
+_CONFIG_ASSIGNMENT = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _ARCHIVE_ID = re.compile(r"^[a-z][a-z0-9-]{2,63}$")
 _UUID = re.compile(r"^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
 _DEVICE = re.compile(r"^/dev/disk[0-9][0-9A-Za-z._-]*$")
@@ -784,6 +785,39 @@ def _channel_archive_metadata_authority(
     if metadata.channel != channel:
         raise _refused()
     return metadata_path, metadata
+
+
+def is_archive_volume_declared(
+    *,
+    config_root: Path,
+    channel: str,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return False only when the channel clearly declares no archive volume.
+
+    Same rule as ``scripts/lib/heimdal_cold_volume_preflight.sh``: malformed or
+    unreadable channel config is never treated as absence.
+    """
+    source = os.environ if env is None else env
+    if source.get(_METADATA_CONFIG_KEY):
+        return True
+    config_path = config_root / f".env.{channel}.local"
+    try:
+        if not config_root.is_dir():
+            return True
+        text = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return config_path.is_symlink()
+    except (OSError, UnicodeError):
+        return True
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assignment = _CONFIG_ASSIGNMENT.match(line)
+        if assignment is None or assignment[1] == _METADATA_CONFIG_KEY:
+            return True
+    return False
 
 
 def load_channel_archive_metadata(
@@ -2120,6 +2154,7 @@ __all__ = [
     "create_command",
     "is_verified_archive_volume_ready",
     "load_archive_metadata",
+    "is_archive_volume_declared",
     "load_channel_archive_metadata",
     "mount_archive_volume",
     "mount_from_bootstrap",

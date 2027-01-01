@@ -2328,7 +2328,7 @@ def test_ci_smoke_installs_acl_tools_for_linux_acl_fixture() -> None:
 
 
 def test_pg_acceptance_handoff_preserves_required_coverage() -> None:
-    from app.ops.pg_acceptance import NIGHTLY_SELECTORS, SELECTORS, pytest_arguments
+    from app.ops.pg_acceptance import BUILDER_SYSTEM_SELECTORS, NIGHTLY_SELECTORS, SELECTORS, pytest_arguments
 
     # Accepted PR coverage at the handoff. New selectors may add coverage;
     # neither a permanent test count nor another manual stage gate is added.
@@ -2399,13 +2399,16 @@ def test_pg_acceptance_handoff_preserves_required_coverage() -> None:
         'tests/builderops/test_issue_delivery_readback.py',
         'tests/builderops/test_standalone_consumer_conformance.py',
     }
-    assert accepted_targets.issubset(set(SELECTORS))
-    assert all((REPO_ROOT / selector.split('::')[0]).is_file() for selector in SELECTORS)
+    # Product and Builder System selections run apart, but no accepted target is lost or run twice.
+    combined = (*SELECTORS, *BUILDER_SYSTEM_SELECTORS)
+    assert accepted_targets.issubset(set(combined)) and len(set(combined)) == len(combined)
+    assert all((REPO_ROOT / selector.split('::')[0]).is_file() for selector in combined)
     jobs = yaml.safe_load(_smoke_text())["jobs"]
     assert "pr-index-pg-contracts" not in jobs
     assert pytest_arguments()[pytest_arguments().index('-m') + 1] == 'pg'
     nightly = INTEGRATION_NIGHTLY_WORKFLOW.read_text(encoding="utf-8")
     assert "python -m app.ops.pg_acceptance --ci --nightly" in nightly
+    assert "tests/stores/test_capabilities_matrix.py::test_pg_store_capabilities" in NIGHTLY_SELECTORS
     assert "tests/migrations/test_heimdal_raw_representation_migration.py" in NIGHTLY_SELECTORS
     assert "tests/heimdal/test_entity_review_operation_journal.py" in NIGHTLY_SELECTORS
     assert "tests/migrations/test_entity_review_operation_journal_schema_parity.py" in NIGHTLY_SELECTORS
@@ -3511,6 +3514,23 @@ def test_no_workflow_silently_ignores_alembic_upgrade_failures() -> None:
         assert "alembic upgrade head || true" not in text, (
             f"{workflow_path.name} masks migration failures with '|| true'"
         )
+
+
+def test_nightly_offline_browser_requires_real_execution(tmp_path: Path) -> None:
+    jobs = yaml.safe_load(INTEGRATION_NIGHTLY_WORKFLOW.read_text())["jobs"]
+    job = jobs["offline-browser"]
+    assert "offline-browser" in jobs["alert"]["needs"]
+    assert job["env"]["COMPANION_UI_BROWSER_TESTS"] == "1"
+    run = job["steps"][-1]["run"]
+    assert "test_operations_workspace" in run and "browser_runtime" in run
+    assert "test_overlay_frame_returns_to_original_focus_and_selection" in run
+    assert "test_companion_ui_live_*.py" in run
+    check = run.split("<<'PYTHON'\n", 1)[1].split("\nPYTHON", 1)[0]
+    proof = tmp_path / "browser.xml"
+    for case, succeeds in [('<testcase name="journey"/>', True), ('<testcase><skipped/></testcase>', False), ("", False)]:
+        proof.write_text(f"<testsuite>{case}</testsuite>")
+        result = subprocess.run([sys.executable, "-", str(proof)], input=check, text=True)
+        assert (result.returncode == 0) == succeeds
 
 
 def test_integration_nightly_uses_collision_safe_test_imports() -> None:

@@ -1,2 +1,3 @@
-# Compatibility include only. Root requirements.txt is the canonical runtime manifest.
+# Compatibility include only. Root requirements.txt is the canonical runtime manifest and
+# holds every pin, including security updates.
 -r ../requirements.txt

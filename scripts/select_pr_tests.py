@@ -454,6 +454,7 @@ HEAVY_PR_DEFERRED_TARGETS: dict[str, tuple[str, ...]] = {
         "app/ops/host_secret_contract.py",
         "app/ops/host_secret_controller.py",
         "app/ops/native_source_bootstrap.py",
+        "app/ops/pg_acceptance.py",
         "app/ops/pg_acceptance_runner.py",
         "app/ops/postgres_deploy_host.py",
         "app/ops/postgres_deploy_linux.py",
@@ -503,6 +504,15 @@ HEAVY_PR_DEFERRED_TARGETS: dict[str, tuple[str, ...]] = {
         "scripts/start_full_system.sh",
     ),
 }
+
+# The Builder System PG selection has no other PR home (`Unit tests (not pg)` deselects it).
+# `.github/workflows/postmerge-builderops-pg.yml` runs it on a PR only for these paths (#6813).
+BUILDEROPS_PG_TRIGGERS = (
+    "app/builderops/",
+    "tests/builderops/",
+    "app/ops/pg_acceptance.py",
+    ".github/workflows/postmerge-builderops-pg.yml",
+)
 
 SCOPED_DEPLOY_PARALLEL_ROOTS = ("tests/deploy", "tests/scripts")
 SCOPED_DEPLOY_SERIAL_ROOT = "tests/ops"
@@ -1223,6 +1233,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/components/reasoning",
             "tests/index/test_identity_migration.py",
             "tests/agents/test_set_evaluator.py",
+            "tests/agents/pilot_agent/test_pilot_agent_reason_node.py",
             "tests/llm",
             "tests/cli/test_embed_probe.py",
             "tests/eval",
@@ -1587,6 +1598,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "settings": frozenset({
         "tests/architecture/test_database_inputs.py",
         "tests/architecture/test_settings_single_location.py",
+        "tests/architecture/test_tuning_owner.py",
         "tests/db/test_dsn.py",
     }),
     # Audit ownership spans the shared sink, compatibility exports, and its
@@ -1642,6 +1654,8 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
         {
             "app/components/dispatch_failure.py",
             "app/components/reasoning/facade.py",
+            "app/agents/pilot_agent/nodes/reason.py",
+            "tests/agents/pilot_agent/test_pilot_agent_reason_node.py",
             # The Product embedding probe now resolves clients through the LLM
             # fabric; keep the CLI entrypoint on the same focused coverage.
             "app/cli/embed_probe.py",
@@ -2513,7 +2527,9 @@ def select_tests(
         else CI_INTEGRITY_TARGETS if test_only
         else ALWAYS_TARGETS
     )
-    if any(path in {"app/ops/acceptance_memory.py", "app/ops/pg_acceptance_runner.py"} for path in paths):
+    if any(path in {
+        "app/ops/acceptance_memory.py", "app/ops/pg_acceptance.py", "app/ops/pg_acceptance_runner.py",
+    } for path in paths):
         # These ops-owned modules control real deploy acceptance containers;
         # retain their deployment tests even in a source-only change.
         targets.append("tests/deploy")
@@ -2705,6 +2721,12 @@ def requires_runtime_checks(changed_files: list[str]) -> bool:
     )
 
 
+def requires_builderops_pg(changed_files: list[str]) -> bool:
+    """Whether a PR runs the Builder System PG selection; an unknown diff does."""
+    paths = [path for path in (_normalize(item) for item in changed_files) if path]
+    return not paths or any(path.startswith(BUILDEROPS_PG_TRIGGERS) for path in paths)
+
+
 def _write_github_output(path: str, selection: Selection, *, runtime_checks: bool = True) -> None:
     output = Path(path)
     partitions = scoped_deploy_partitions(selection)
@@ -2745,6 +2767,11 @@ def main() -> int:
         action="store_true",
         help="Print the heavy targets the post-merge/nightly heavy-tests workflow runs, then exit.",
     )
+    parser.add_argument(
+        "--builderops-pg-output",
+        default="",
+        help="Only write whether this diff runs the Builder System PG selection to this GITHUB_OUTPUT path.",
+    )
     args = parser.parse_args()
 
     if args.print_heavy_targets:
@@ -2763,6 +2790,13 @@ def main() -> int:
             changed = []  # Unknown diff requires the full suite, never a partial plan.
             deleted = frozenset()
             locked = None
+
+    if args.builderops_pg_output:
+        required = "true" if requires_builderops_pg(changed) else "false"
+        with Path(args.builderops_pg_output).open("a", encoding="utf-8") as handle:
+            handle.write(f"builderops_pg={required}\n")
+        print(f"builderops_pg={required}")
+        return 0
 
     selection = select_tests(changed, baseline=locked[0] if locked else None, deleted_files=deleted)
     if not selection.full_suite:

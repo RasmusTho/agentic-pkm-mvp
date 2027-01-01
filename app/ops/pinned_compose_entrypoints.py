@@ -1,8 +1,9 @@
 """Check a candidate against the launch commands of the pinned channel Compose roots (#6992).
 
-DEV and TEST do not start a new image with that image's own ``docker-compose.yaml``. The deploy
-supervisor runs the Compose files of the deploy root it was installed from, which can be many
-merges older than the candidate. On 2026-12-25 a merge made ``python -m app.workers.outbox_worker``
+A deploy root installed before #7153 does not start a new image with that image's own
+``docker-compose.yaml``. The deploy supervisor runs the Compose files of the source installation,
+which can be many merges older than the candidate. Retire this module when every DEV and TEST root
+installs the deployed version's own Compose files. On 2026-12-25 a merge made ``python -m app.workers.outbox_worker``
 exit at once while those roots still ran it, and eleven DEV deploys failed at the health stage.
 
 This module records which entrypoints the pinned roots run (a snapshot committed under
@@ -13,7 +14,7 @@ This module records which entrypoints the pinned roots run (a snapshot committed
 * ``python -m app.cli <words>``: the Click command path still exists (``--help`` exits 0);
 * ``python -m <module> <words>`` for any other module: each word is still a string literal in
   that module, where its argument parser or dispatch names it;
-* ``bash /app/<script>``: the script exists, unless the root mounts it into the container.
+* ``bash /app/<script>.sh`` or ``python /app/<file>.py``: the file exists, unless the root mounts it into the container.
 
 A refusal carries a named reason, so a broken launch is seen before merge instead of as a health
 timeout on DEV.
@@ -57,7 +58,11 @@ SCRIPT_MISSING = "pinned_entrypoint_script_missing"
 _MODULE = re.compile(
     r"\bpython3?\s+-m\s+\"?(?:\$\$?\{[A-Z_]+:-)?([A-Za-z_][\w.]*)\}?\"?((?:[ \t]+[a-z][\w-]*)*)"
 )
-_SCRIPT = re.compile(r"\bbash\s+(/app/[\w./-]+\.sh)\b")
+# A shell script or a Python file run by path, with single-letter interpreter flags
+# such as ``bash -p`` and ``python -I -S``.
+_SCRIPT = re.compile(
+    r"\b(?:bash(?:\s+-[A-Za-z]+)*\s+(/app/[\w./-]+\.sh)|python3?(?:\s+-[A-Za-z]+)*\s+(/app/[\w./-]+\.py))\b"
+)
 _ENV = re.compile(r"\$\{[A-Z_]+:-([^}]*)\}")
 
 
@@ -148,8 +153,9 @@ def extract_entrypoints(compose_texts: Iterable[str]) -> list[Entrypoint]:
             found[(service, entry.kind, entry.target, entry.words)] = entry
         mounted = _mounted_targets(spec.get("volumes") or [])
         for match in _SCRIPT.finditer(text):
-            if match.group(1) not in mounted:
-                entry = Entrypoint(service, "script", match.group(1), (), working_dir)
+            target = match.group(1) or match.group(2)
+            if target not in mounted:
+                entry = Entrypoint(service, "script", target, (), working_dir)
                 found[(service, entry.kind, entry.target, entry.words)] = entry
     return list(found.values())
 

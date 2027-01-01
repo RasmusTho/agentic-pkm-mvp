@@ -7,6 +7,9 @@ One loopback listener (the Funnel mapping's backend) serves:
   token for this resource, re-checked against the live runtime grant; there is no
   unauthenticated MCP route.
 
+With the host-owned SSO setting (ADR-0072 §7) the owner's SSO access token is required instead,
+the metadata names SSO as the authorization server, and no other OAuth route is served.
+
 Tool semantics are the delivered v1 layer (``mimer_mcp_sidecar.semantic``) unchanged, so receipts,
 errors, and ``capture_ambiguous`` / verify-before-retry behaviour are identical to stdio. Only the
 granted subset of {health, capture} is listed or callable; ``ask``, ``retrieve`` and ``read_note``
@@ -37,8 +40,15 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from app.remote_mcp.grant import RemoteGrant, read_owner_only
-from app.remote_mcp.oauth import CONFIG_PATH_ENV, AuthorizationServer, OAuthError, load_config
-from app.remote_mcp.oauth_http import SlidingWindow, public_routes
+from app.remote_mcp.oauth import (
+    CONFIG_PATH_ENV,
+    AuthorizationServer,
+    OAuthConfig,
+    OAuthError,
+    load_config,
+)
+from app.remote_mcp.oauth_http import SlidingWindow, protected_resource_routes, public_routes
+from app.remote_mcp.sso import SsoResourceServer
 
 _LOG = logging.getLogger("mimer.remote_mcp")
 
@@ -239,9 +249,9 @@ async def _send_plain(
 
 
 class _BearerGate:
-    """ASGI gate for the MCP path: valid access token + live grant, or 401 before the SDK runs."""
+    """ASGI gate for the MCP path: valid access token + live grant, or refused before the SDK."""
 
-    def __init__(self, oauth: AuthorizationServer, manager: Any) -> None:
+    def __init__(self, oauth: AuthorizationServer | SsoResourceServer, manager: Any) -> None:
         self._oauth = oauth
         self._manager = manager
         self._rate = SlidingWindow(MCP_RATE_PER_MINUTE, 60)
@@ -264,10 +274,14 @@ class _BearerGate:
             scheme, _, value = headers[0][1].decode("latin-1").partition(" ")
             token = value.strip() if scheme.lower() == "bearer" else None
         try:
-            grant = self._oauth.verify_access_token(token)
+            if isinstance(self._oauth, SsoResourceServer):
+                grant = await self._oauth.admit(token)
+            else:
+                grant = self._oauth.verify_access_token(token)
         except OAuthError as exc:
-            # Always answer 401 with the challenge (a client with an expired token must learn to
-            # refresh); the global budget above bounds the lookups. Past the cap, only the
+            # A bad token always gets 401 with the challenge (a client with an expired token must
+            # learn to refresh). SSO mode also refuses with 403 and 503, where a new sign-in would
+            # not help. The global budget above bounds the lookups. Past the cap, only the
             # per-failure log lines are suppressed, and capped failures are not recorded, so a
             # trickle of junk cannot keep the window full.
             if self._failures.exceeded():
@@ -277,7 +291,11 @@ class _BearerGate:
             else:
                 self._failures.record()
                 self._burst_logged = False
-                _LOG.warning("remote_mcp security_event op=bearer outcome=%s", exc.error)
+                _LOG.warning("remote_mcp security_event op=bearer outcome=%s", exc.reason)
+            if exc.status != 401:
+                retry = [(b"retry-after", b"60")] if exc.status == 503 else []
+                await _send_plain(send, exc.status, {"error": exc.error}, retry)
+                return
             challenge = f'Bearer resource_metadata="{self._metadata_url}"'
             if token:
                 challenge += ', error="invalid_token"'
@@ -322,8 +340,18 @@ def issuer_allowed_hosts(issuer_url: str) -> list[str]:
     return [f"{host}:{port}"]
 
 
-def build_app(oauth: AuthorizationServer, client: httpx.Client) -> Starlette:
-    """The complete public-listener app: OAuth discovery/token plus the gated MCP path."""
+def authorization(
+    config: OAuthConfig, config_path: Path
+) -> AuthorizationServer | SsoResourceServer:
+    """The one active mode: SSO when the setting is present, otherwise the embedded server."""
+
+    if config.sso is not None:
+        return SsoResourceServer(config)
+    return AuthorizationServer(config, config_path=config_path)
+
+
+def build_app(oauth: AuthorizationServer | SsoResourceServer, client: httpx.Client) -> Starlette:
+    """The complete public-listener app: the mode's OAuth routes plus the gated MCP path."""
 
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from mcp.server.transport_security import TransportSecuritySettings
@@ -350,8 +378,12 @@ def build_app(oauth: AuthorizationServer, client: httpx.Client) -> Starlette:
     gate = _BearerGate(oauth, manager)
     # POST only: in stateless mode a GET would open a standalone SSE stream that nothing ever
     # writes to, and DELETE has no session to end. Both get 405 (Streamable HTTP allows it).
+    if isinstance(oauth, SsoResourceServer):
+        oauth_routes = protected_resource_routes(oauth.protected_resource_metadata)
+    else:
+        oauth_routes = public_routes(oauth)
     return Starlette(
-        routes=[*public_routes(oauth), Route(mcp_path, gate, methods=["POST"])],
+        routes=[*oauth_routes, Route(mcp_path, gate, methods=["POST"])],
         lifespan=lifespan,
     )
 
@@ -415,9 +447,7 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - proces
             credential_file=args.credential_file,
             port=args.port,
         )
-        oauth = AuthorizationServer(
-            load_config(config.oauth_config), config_path=config.oauth_config
-        )
+        oauth = authorization(load_config(config.oauth_config), config.oauth_config)
         client = ingress_client(config.ingress_socket, read_credential(config.credential_file))
     except (OSError, ValueError) as exc:
         parser.error(f"refused: {type(exc).__name__}")

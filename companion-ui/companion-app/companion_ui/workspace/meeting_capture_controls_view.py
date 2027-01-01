@@ -66,6 +66,7 @@ def meeting_capture_controls_markup() -> str:
               <button type="button" data-command="stop" hidden>Stop</button>
               <button type="button" data-command="finalize" hidden>Save transcript</button>
             </div>
+            <div class="meeting-capture-unsaved" data-testid="meeting-capture-unsaved" hidden></div>
             <a class="meeting-capture-sidecar" data-testid="meeting-capture-sidecar" hidden>Open the meeting sidecar</a>
           </div>
         </section>"""
@@ -80,6 +81,7 @@ def meeting_capture_controls_style() -> str:
     .meeting-capture-start, .meeting-capture-details, .meeting-capture-notice-block { display: grid; gap: 4px; margin: 6px 0; }
     .meeting-capture-start label, .meeting-capture-details label { color: var(--fg-2); }
     .meeting-capture-notice { border-left: 2px solid var(--border); margin: 4px 0; padding-left: 8px; }
+    .meeting-capture-unsaved { display: grid; gap: 4px; margin: 6px 0; }
     .meeting-capture-controls { display: flex; gap: 6px; margin: 6px 0; }
     .meeting-capture-state { color: var(--fg-2); }
     .meeting-capture-state[data-tone="danger"] { color: var(--status-danger); }
@@ -110,6 +112,8 @@ def meeting_capture_controls_script() -> str:
     var acknowledged = false;
     var shownMeeting = null;
     var shownNoticeSha = null;  // the hash of the text on screen; only this is ever acknowledged
+    var unsaved = root.querySelector('[data-testid="meeting-capture-unsaved"]');
+    var shownUnsaved = null;
     var buttons = root.querySelectorAll('[data-command]');
     var notices = {{}};
     var timer = null;
@@ -139,10 +143,41 @@ def meeting_capture_controls_script() -> str:
         text += ' · Transcript saved.';
       }}
       if (capture.error) {{ text += ' · ' + capture.error; }}
-      if (capture.processing_error) {{ text += ' · Some audio could not be transcribed.'; }}
+      if (capture.waiting_segments) {{
+        text += ' · Audio is not being saved right now (' + capture.waiting_segments + ' waiting). The hub keeps trying.';
+      }}
+      if (capture.lost_segments) {{ text += ' · Audio lost: ' + capture.lost_segments + ' part(s).'; }}
+      if (capture.transcription_failing) {{
+        text += ' · The audio is saved, but transcription is failing.';
+      }} else if (capture.processing_error && !capture.lost_segments) {{
+        text += ' · Some audio could not be transcribed.';
+      }}
       return text;
     }}
+    function renderUnsaved(meetings) {{
+      // Rebuilt only when the list changes, so a refresh never takes a button from under a click.
+      var key = JSON.stringify(meetings);
+      if (key === shownUnsaved) {{ return; }}
+      shownUnsaved = key;
+      unsaved.textContent = '';
+      unsaved.hidden = !meetings.length;
+      meetings.forEach(function(meeting) {{
+        var row = document.createElement('div');
+        var name = document.createElement('span');
+        name.textContent = 'Not saved: ' + (meeting.title || '(untitled)') + ' ';
+        var save = document.createElement('button');
+        save.type = 'button';
+        save.textContent = 'Save transcript';
+        save.addEventListener('click', function() {{
+          command('finalize', {{meeting_id: meeting.meeting_id}});
+        }});
+        row.appendChild(name);
+        row.appendChild(save);
+        unsaved.appendChild(row);
+      }});
+    }}
     function render(capture) {{
+      renderUnsaved(capture.unsaved_meetings || []);
       var controls = capture.controls || [];
       var startOffered = controls.indexOf('start') >= 0;
       if (startOffered && form.hidden) {{ resetAcknowledgement(); }}  // a new meeting's form
@@ -166,7 +201,8 @@ def meeting_capture_controls_script() -> str:
       }} else {{
         sidecar.hidden = true;
       }}
-      setState(describe(capture), capture.error ? 'danger' : '');
+      var trouble = capture.error || capture.waiting_segments || capture.lost_segments || capture.transcription_failing;
+      setState(describe(capture), trouble ? 'danger' : '');
     }}
     function refusal(response) {{
       return response.json().catch(function() {{ return {{}}; }}).then(function(body) {{
@@ -204,12 +240,14 @@ def meeting_capture_controls_script() -> str:
         // Stopping never writes; saving the transcript is the separate governed step.
         if (name === 'start') {{ title.value = ''; agenda.value = ''; return load(); }}
         if (name === 'stop' && (body.capture.controls || []).indexOf('finalize') >= 0) {{
-          return command('finalize');
+          return command('finalize', {{meeting_id: body.capture.meeting_id}});
         }}
+        return true;
       }}).catch(function(error) {{
         busy = false;
         setState(error.message, 'danger');
         load();
+        return false;
       }});
     }}
     language.addEventListener('change', showNotice);
@@ -227,7 +265,8 @@ def meeting_capture_controls_script() -> str:
     }});
     details.addEventListener('submit', function(event) {{
       event.preventDefault();
-      command('metadata', {{title: editTitle.value, agenda: editAgenda.value}}).then(function() {{
+      command('metadata', {{title: editTitle.value, agenda: editAgenda.value}}).then(function(saved) {{
+        if (!saved) {{ return; }}  // refused: keep what the user typed
         shownMeeting = null;  // show what the runtime kept (a cleared title gets its default)
         return load();
       }});

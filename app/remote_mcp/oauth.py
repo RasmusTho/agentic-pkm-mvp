@@ -25,14 +25,18 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Iterator, Mapping, Sequence
 from urllib.parse import unquote_plus, urlencode, urlsplit
 
+from app.middleware.sso_tokens import https_url, required_text
 from app.remote_mcp.grant import GrantRefused, GrantRemoved, RemoteGrant, load_grant
 
 CONFIG_SCHEMA = "mimer_remote_oauth.v1"
+#: Written only with an ``sso`` setting. An image from before SSO mode refuses this schema, so an
+#: image rollback cannot silently turn the embedded server back on.
+SSO_CONFIG_SCHEMA = "mimer_remote_oauth.v2"
 CONFIG_PATH_ENV = "MIMER_REMOTE_OAUTH_CONFIG"
 #: The only accepted redirect (Claude's connector callback), matched exactly.
 REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
@@ -53,13 +57,21 @@ class OAuthError(Exception):
     """An RFC 6749 error response. ``redirectable`` errors go back to the client callback."""
 
     def __init__(
-        self, error: str, description: str, *, status: int = 400, redirectable: bool = False
+        self,
+        error: str,
+        description: str,
+        *,
+        status: int = 400,
+        redirectable: bool = False,
+        reason: str | None = None,
     ) -> None:
         super().__init__(f"{error}: {description}")
         self.error = error
         self.description = description
         self.status = status
         self.redirectable = redirectable
+        #: Logged for the operator; never contains token material.
+        self.reason = reason or error
 
 
 def normalise_resource(value: str) -> str | None:
@@ -111,6 +123,33 @@ def _https_origin(value: object, *, path_allowed: bool) -> str:
 
 
 @dataclass(frozen=True)
+class SsoSettings:
+    """The one SSO provider and the one person this server accepts in SSO mode (ADR-0072 §7)."""
+
+    issuer: str
+    jwks_url: str
+    #: The connector's own client id in SSO, used for nothing else.
+    audience: str
+    #: The owner's stable subject at the provider, never a name or e-mail address.
+    owner_subject: str
+
+    @classmethod
+    def parse(cls, raw: object) -> SsoSettings:
+        names = {field.name for field in fields(cls)}
+        if not isinstance(raw, dict) or set(raw) != names:
+            raise ValueError(f"the SSO setting must have exactly: {', '.join(sorted(names))}")
+        try:
+            return cls(
+                issuer=https_url(raw["issuer"]),
+                jwks_url=https_url(raw["jwks_url"]),
+                audience=required_text(raw["audience"]),
+                owner_subject=required_text(raw["owner_subject"]),
+            )
+        except ValueError as exc:
+            raise ValueError("the SSO setting has an empty value or a URL that is not https") from exc
+
+
+@dataclass(frozen=True)
 class OAuthConfig:
     issuer: str
     resource: str
@@ -120,6 +159,8 @@ class OAuthConfig:
     owner_login: str
     store_path: Path
     grant_path: Path
+    #: When set, SSO is the authorization server and the embedded one is not served.
+    sso: SsoSettings | None = None
 
     @property
     def authorization_endpoint(self) -> str:
@@ -130,7 +171,7 @@ class OAuthConfig:
         return f"{self.issuer}/oauth/token"
 
     def as_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": CONFIG_SCHEMA,
             "issuer": self.issuer,
             "resource": self.resource,
@@ -141,12 +182,25 @@ class OAuthConfig:
             "store_path": str(self.store_path),
             "grant_path": str(self.grant_path),
         }
+        if self.sso is not None:
+            payload.update(schema=SSO_CONFIG_SCHEMA, sso=asdict(self.sso))
+        return payload
 
 
-def load_config(path: Path) -> OAuthConfig:
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or raw.get("schema") != CONFIG_SCHEMA:
+def load_config(path: Path, *, ignore_sso: bool = False) -> OAuthConfig:
+    """Read and validate a config. ``ignore_sso`` is only for the commands that replace the mode."""
+
+    return _parse_config(json.loads(path.read_text(encoding="utf-8")), ignore_sso=ignore_sso)
+
+
+def _parse_config(raw: object, *, ignore_sso: bool = False) -> OAuthConfig:
+    if not isinstance(raw, dict) or raw.get("schema") not in (CONFIG_SCHEMA, SSO_CONFIG_SCHEMA):
         raise ValueError("not a remote OAuth config")
+    if ignore_sso:
+        raw = {key: value for key, value in raw.items() if key != "sso"} | {"schema": CONFIG_SCHEMA}
+    if ("sso" in raw) != (raw["schema"] == SSO_CONFIG_SCHEMA):
+        # A half-made change of mode is refused, never guessed.
+        raise ValueError(f"the SSO setting and schema {SSO_CONFIG_SCHEMA} belong together")
     issuer = _https_origin(raw["issuer"], path_allowed=False)
     resource = _https_origin(raw["resource"], path_allowed=True)
     authorization_origin = _https_origin(raw["authorization_origin"], path_allowed=False)
@@ -171,6 +225,7 @@ def load_config(path: Path) -> OAuthConfig:
         owner_login=raw["owner_login"],
         store_path=Path(raw["store_path"]),
         grant_path=Path(raw["grant_path"]),
+        sso=SsoSettings.parse(raw["sso"]) if "sso" in raw else None,
     )
 
 
@@ -338,6 +393,32 @@ def _single(params: Mapping[str, Sequence[str]], name: str, *, required: bool = 
     return values[0]
 
 
+def live_grant(
+    config: OAuthConfig, clock: Callable[[], float], *, redirectable: bool = False
+) -> RemoteGrant:
+    """The active runtime grant, or ``OAuthError``: 403 when it has ended, 503 when unreadable."""
+
+    try:
+        grant = load_grant(config.grant_path)
+    except GrantRemoved as exc:
+        # Rollback by removal ends the grant: callers revoke rather than wait it out.
+        raise OAuthError(
+            "access_denied", "remote grant removed", status=403, redirectable=redirectable
+        ) from exc
+    except GrantRefused as exc:
+        raise OAuthError(
+            "temporarily_unavailable",
+            "remote grant unavailable",
+            status=503,
+            redirectable=redirectable,
+        ) from exc
+    if not grant.active or grant.expires_at.timestamp() <= clock():
+        raise OAuthError(
+            "access_denied", "remote grant is not active", status=403, redirectable=redirectable
+        )
+    return grant
+
+
 class AuthorizationServer:
     def __init__(
         self,
@@ -346,6 +427,9 @@ class AuthorizationServer:
         clock: Callable[[], float] = time.time,
         config_path: Path | None = None,
     ) -> None:
+        if config.sso is not None:
+            # Exactly one mode is active; this also keeps SSO mode away from the token store.
+            raise ValueError("the embedded server is off while the SSO setting is present")
         self.config = config
         #: When set, client credentials are re-read on every token request, so
         #: ``rotate-secret`` takes effect on the running server without a restart.
@@ -378,25 +462,7 @@ class AuthorizationServer:
     # --- runtime grant --------------------------------------------------------------------
 
     def _live_grant(self, *, redirectable: bool = False) -> RemoteGrant:
-        try:
-            grant = load_grant(self.config.grant_path)
-        except GrantRemoved as exc:
-            # Rollback by removal ends the grant: callers revoke rather than wait it out.
-            raise OAuthError(
-                "access_denied", "remote grant removed", status=403, redirectable=redirectable
-            ) from exc
-        except GrantRefused as exc:
-            raise OAuthError(
-                "temporarily_unavailable",
-                "remote grant unavailable",
-                status=503,
-                redirectable=redirectable,
-            ) from exc
-        if not grant.active or grant.expires_at.timestamp() <= self._clock():
-            raise OAuthError(
-                "access_denied", "remote grant is not active", status=403, redirectable=redirectable
-            )
-        return grant
+        return live_grant(self.config, self._clock, redirectable=redirectable)
 
     # --- authorization (tailnet-only origin) ----------------------------------------------
 
@@ -835,8 +901,8 @@ def provision(
         store_path=store_path,
         grant_path=grant_path,
     )
+    _parse_config(config.as_payload())  # refuse a bad argument before anything is replaced
     write_config(path, config)
-    load_config(path)  # validate what was written
     return config, secret
 
 
@@ -851,6 +917,22 @@ def _hand_over_secret(path: Path, client_id: str, secret: str) -> None:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump({"client_id": client_id, "client_secret": secret}, handle)
         handle.write("\n")
+
+
+def _require_replaceable(path: Path) -> None:
+    """Refuse to provision over an existing config that is, or may have been, in SSO mode."""
+
+    if not os.path.lexists(path):
+        return
+    try:
+        current = load_config(path)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(
+            "the existing config is not valid; restore it, or repair its SSO setting with use-sso"
+            " or use-embedded"
+        ) from exc
+    if current.sso is not None:
+        raise ValueError("the SSO setting is on; run use-embedded first")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -870,6 +952,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     rotate.add_argument("--config", type=Path, required=True)
     rotate.add_argument("--handover-out", type=Path, required=True, help="new file, created 0600")
+    use_sso = sub.add_parser(
+        "use-sso", help="make one SSO provider the authorization server (restart to apply)"
+    )
+    use_sso.add_argument("--config", type=Path, required=True)
+    for name in ("--issuer", "--jwks-url", "--audience", "--owner-subject"):
+        use_sso.add_argument(name, required=True)
+    use_embedded = sub.add_parser(
+        "use-embedded", help="return to the embedded server (restart to apply)"
+    )
+    use_embedded.add_argument("--config", type=Path, required=True)
     revoke = sub.add_parser("revoke-tokens", help="revoke every issued token")
     revoke.add_argument("--config", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -877,6 +969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command in {"provision", "rotate-secret"} and args.handover_out.exists():
             raise ValueError("--handover-out must not exist")
         if args.command == "provision":
+            _require_replaceable(args.config)
             config, secret = provision(
                 args.config,
                 issuer=args.issuer,
@@ -893,14 +986,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             secret = secrets.token_urlsafe(32)
             write_config(
                 args.config,
-                OAuthConfig(**{**current.__dict__, "client_secret_sha256": _sha256(secret)}),
+                replace(current, client_secret_sha256=_sha256(secret)),
             )
             _hand_over_secret(args.handover_out, current.client_id, secret)
             print(json.dumps({"handover_file": str(args.handover_out)}))
+        elif args.command in {"use-sso", "use-embedded"}:
+            sso = None
+            if args.command == "use-sso":
+                names = [field.name for field in fields(SsoSettings)]
+                sso = SsoSettings.parse({name: getattr(args, name) for name in names})
+            write_config(args.config, replace(load_config(args.config, ignore_sso=True), sso=sso))
+            print(json.dumps({"authorization_server": "sso" if sso else "embedded"}))
         else:
             revoked = OAuthStore(load_config(args.config).store_path).revoke_all()
             print(json.dumps({"revoked": revoked}))
-    except (ValueError, KeyError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     return 0

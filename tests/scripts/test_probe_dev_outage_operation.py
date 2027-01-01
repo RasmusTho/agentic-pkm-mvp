@@ -918,13 +918,16 @@ class FixedDevAdapterTests(unittest.TestCase):
             ),
         )
         self.assertNotEqual(-1, held.fileno())
+        faulted = h.files.read("config")
         result = h.restore()
         restored = h.files.read("config")
         self.assertEqual(
             (original.data, original.mode, original.uid, original.gid, original.mtime_ns),
             (restored.data, restored.mode, restored.uid, restored.gid, restored.mtime_ns),
         )
-        self.assertNotEqual(original.inode, restored.inode)
+        # Compare with the file restore replaced: it exists until the rename, so
+        # its inode cannot be reused. The original inode was freed by the fault.
+        self.assertNotEqual(faulted.inode, restored.inode)
         self.assertEqual(protected, {key: h.files.read(key) for key in protected})
         self.assertIsNone(h.files.read("incident"))
         self.assertIsNotNone(active_incident)
@@ -5768,262 +5771,253 @@ def test_actual_temporary_dev_preserves_foreign_canonical_state_directory():
         case.tearDown()
 
 
-def test_whole_caller_normalizes_three_owned_143_stops_and_restores_original_service(self):
-    for index, original_service in enumerate(("active", "inactive", "absent")):
-        with self.subTest(original_service=original_service):
-            if index:
-                self.fresh()
-            reset_records = []
+def _assert_whole_caller_normalizes_three_owned_143_stops(self, original_service):
+    reset_records = []
 
-            def setup(kernel):
-                response = kernel.response
-                before_profile = target.unit_profile(kernel.unit)
-                kernel.before_profile = before_profile
-                kernel.original_config = kernel.fixture_original_config
+    def setup(kernel):
+        response = kernel.response
+        before_profile = target.unit_profile(kernel.unit)
+        kernel.before_profile = before_profile
+        kernel.original_config = kernel.fixture_original_config
 
-                def manager(argv, payload):
-                    if argv == target.systemd("reset-failed"):
-                        record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
-                        evidence = record["owned_stops"][-1]
-                        self.assertEqual(
-                            ("failed", "exit-code", "1", "143"),
-                            tuple(
-                                evidence[key]
-                                for key in ("terminal_state", "result", "exit_code", "exit_status")
-                            ),
-                        )
-                        self.assertTrue(evidence["normalization_intent"])
-                        self.assertFalse(evidence["normalization_confirmed"])
-                        self.assertEqual(len(reset_records) + 1, len(record["owned_stops"]))
-                        # The last-exit evidence is durably present before reset.
-                        reset_records.append(record)
-                    return response(argv, payload)
-
-                kernel.response = manager
-
-            kernel = self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
-                whole_worker=True, original_service=original_service, platform_setup=setup
-            )
-            effects = [
-                process.argv[1]
-                for process in kernel.processes
-                if process.argv
-                in {target.systemd("stop"), target.systemd("reset-failed"), target.systemd("start")}
-            ]
-            expected = ["stop", "reset-failed", "start"] * 2 + ["stop", "reset-failed"]
-            expected = (
-                expected + ["start"] if original_service == "active" else ["start"] + expected
-            )
-            self.assertEqual(expected, effects)
-            self.assertEqual(3, len(reset_records))
-            final_record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
-            self.assertTrue(final_record["disarmed"])
-            self.assertTrue(
-                all(row["normalization_confirmed"] for row in final_record["owned_stops"])
-            )
-            self.assertEqual(
-                3, len({row["incarnation_sha256"] for row in final_record["owned_stops"]})
-            )
-            self.assertEqual(kernel.before_profile, target.unit_profile(kernel.unit))
-            self.assertEqual(
-                "active" if original_service == "active" else "inactive", kernel.unit["ActiveState"]
-            )
-            self.assertEqual("success", kernel.unit["Result"])
-            if original_service == "absent":
-                self.assertNotIn(kernel.fixture_original_config_path, kernel.os.files)
-            else:
-                self.assertEqual(
-                    kernel.original_config, kernel.os.files[kernel.fixture_original_config_path]
-                )
-            self.assertFalse(
-                any(
-                    "99-ygg-dev-owner-" in path or "/source/" in path
-                    for path in kernel.os.files
-                    if path.startswith(kernel.scope.root) or path.startswith("/run/systemd/system/")
-                )
-            )
-            self.assertFalse((self.root / "native-incident.json").exists())
-
-
-def test_whole_caller_owned_stop_refuses_ambiguity_without_reset_retry_or_rewind(self):
-    cases = (
-        "unexpected_failed",
-        "wrong_exit",
-        "signal_kill",
-        "wrong_result",
-        "foreign_pid",
-        "foreign_invocation",
-        "foreign_start",
-        "pending_job",
-        "restart_count",
-        "restarting",
-        "stale_stop",
-        "foreign_cgroup",
-        "remaining_process",
-        "lost_stop_ack",
-        "marker_inode",
-        "config_change",
-        "source_change",
-        "history_advance",
-        "lost_reset_ack",
-        "reset_still_failed",
-        "reset_foreign_invocation",
-        "reset_history_advance",
-        "last_stop_wrong_exit",
-        "last_reset_lost_ack",
-    )
-    for index, case in enumerate(cases):
-        with self.subTest(case=case):
-            if index:
-                self.fresh()
-            failed_stop = 3 if case.startswith("last_") else 1
-            state = {"stops": 0, "resets": 0}
-
-            def setup(kernel):
-                if case == "unexpected_failed":
-                    kernel.unit.update(ActiveState="failed", SubState="failed", MainPID="0")
-                    kernel._processes()
-                response = kernel.response
-
-                def manager(argv, payload):
-                    stopping = argv == target.systemd("stop")
-                    resetting = argv == target.systemd("reset-failed")
-                    if stopping:
-                        state["stops"] += 1
-                    if resetting:
-                        state["resets"] += 1
-                    if stopping and state["stops"] == failed_stop:
-                        state["config_before"] = kernel.os.files[kernel.normal_binding().config]
-                        path = self.root / "native-incident.json"
-                        state["incident_before"] = path.read_bytes() if path.exists() else None
-                        state["starts_before"] = sum(
-                            p.argv == target.systemd("start") for p in kernel.processes
-                        )
-                    raw = response(argv, payload)
-                    if state["stops"] != failed_stop:
-                        return raw
-                    history = kernel.scope.controller_directory + "/operations.jsonl"
-                    if stopping:
-                        changes = {
-                            "wrong_exit": {"ExecMainStatus": "1"},
-                            "last_stop_wrong_exit": {"ExecMainStatus": "1"},
-                            "signal_kill": {"ExecMainCode": "2", "ExecMainStatus": "9"},
-                            "wrong_result": {"Result": "timeout"},
-                            "foreign_pid": {"ExecMainPID": "7777"},
-                            "foreign_invocation": {"InvocationID": "f" * 32},
-                            "foreign_start": {"ExecMainStartTimestampMonotonic": "1"},
-                            "pending_job": {"Job": "41 /org/freedesktop/systemd1/job/41"},
-                            "restart_count": {"NRestarts": "1"},
-                            "restarting": {"ActiveState": "activating", "SubState": "auto-restart"},
-                            "stale_stop": {"InactiveEnterTimestampMonotonic": "1"},
-                            "foreign_cgroup": {"ControlGroup": "/system.slice/foreign.service"},
-                        }
-                        kernel.unit.update(changes.get(case, {}))
-                        if case == "remaining_process":
-                            kernel.os.files[
-                                "/sys/fs/cgroup" + kernel.unit["ControlGroup"] + "/cgroup.procs"
-                            ] = b"7777\n"
-                        elif case == "lost_stop_ack":
-                            kernel.forced_returncodes = {argv: 1}
-                        elif case == "marker_inode":
-                            marker = next(
-                                path for path in kernel.os.files if "/99-ygg-dev-owner-" in path
-                            )
-                            kernel.os.meta[marker].st_ino += 1
-                        elif case == "config_change":
-                            kernel.os.files[kernel.normal_binding().config] += b"# foreign config\n"
-                        elif case == "source_change":
-                            path = kernel.normal_binding().package + "/" + target.LAUNCHER
-                            kernel.os.add(
-                                path, kernel.os.files[path] + b"# foreign source\n", mode=0o664
-                            )
-                        elif case == "history_advance":
-                            kernel.os.files[history] = b"\n"
-                    if resetting:
-                        if case in {"lost_reset_ack", "last_reset_lost_ack"}:
-                            kernel.forced_returncodes = {argv: 1}
-                        elif case == "reset_still_failed":
-                            kernel.unit.update(
-                                ActiveState="failed", SubState="failed", Result="exit-code"
-                            )
-                        elif case == "reset_foreign_invocation":
-                            kernel.unit["InvocationID"] = "f" * 32
-                        elif case == "reset_history_advance":
-                            kernel.os.files[history] = b"\n"
-                    return raw
-
-                kernel.response = manager
-
-            with self.assertRaises(Exception) as caught:
-                self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
-                    whole_worker=True, platform_setup=setup
-                )
-            self.assertIn(type(caught.exception).__name__, {"Unknown", "Refusal"})
-            kernel = self.lifecycle_kernel
-            reached_reset = case.startswith("reset_") or case in {
-                "lost_reset_ack",
-                "last_reset_lost_ack",
-            }
-            expected_resets = (
-                0 if case == "unexpected_failed" else failed_stop - 1 + int(reached_reset)
-            )
-            self.assertEqual(expected_resets, state["resets"])
-            self.assertEqual(0 if case == "unexpected_failed" else failed_stop, state["stops"])
-            if case != "unexpected_failed":
-                self.assertEqual(
-                    state["starts_before"],
-                    sum(p.argv == target.systemd("start") for p in kernel.processes),
-                )
-                path = self.root / "native-incident.json"
-                self.assertEqual(
-                    state["incident_before"], path.read_bytes() if path.exists() else None
-                )
-                if case not in {"config_change"}:
-                    self.assertEqual(
-                        state["config_before"], kernel.os.files[kernel.normal_binding().config]
-                    )
+        def manager(argv, payload):
+            if argv == target.systemd("reset-failed"):
                 record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
-                self.assertFalse(record["disarmed"])
-                if reached_reset:
-                    self.assertTrue(record["owned_stops"][-1]["normalization_intent"])
-                    self.assertFalse(record["owned_stops"][-1]["normalization_confirmed"])
-            if "history_advance" in case:
+                evidence = record["owned_stops"][-1]
                 self.assertEqual(
-                    b"\n", kernel.os.files[kernel.scope.controller_directory + "/operations.jsonl"]
+                    ("failed", "exit-code", "1", "143"),
+                    tuple(
+                        evidence[key]
+                        for key in ("terminal_state", "result", "exit_code", "exit_status")
+                    ),
                 )
-            self.assertEqual(2 if failed_stop == 3 else 0, len(self.h.deliveries))
-            self.assertFalse(kernel.os.fds)
+                self.assertTrue(evidence["normalization_intent"])
+                self.assertFalse(evidence["normalization_confirmed"])
+                self.assertEqual(len(reset_records) + 1, len(record["owned_stops"]))
+                # The last-exit evidence is durably present before reset.
+                reset_records.append(record)
+            return response(argv, payload)
+
+        kernel.response = manager
+
+    kernel = self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
+        whole_worker=True, original_service=original_service, platform_setup=setup
+    )
+    effects = [
+        process.argv[1]
+        for process in kernel.processes
+        if process.argv
+        in {target.systemd("stop"), target.systemd("reset-failed"), target.systemd("start")}
+    ]
+    expected = ["stop", "reset-failed", "start"] * 2 + ["stop", "reset-failed"]
+    expected = (
+        expected + ["start"] if original_service == "active" else ["start"] + expected
+    )
+    self.assertEqual(expected, effects)
+    self.assertEqual(3, len(reset_records))
+    final_record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
+    self.assertTrue(final_record["disarmed"])
+    self.assertTrue(
+        all(row["normalization_confirmed"] for row in final_record["owned_stops"])
+    )
+    self.assertEqual(
+        3, len({row["incarnation_sha256"] for row in final_record["owned_stops"]})
+    )
+    self.assertEqual(kernel.before_profile, target.unit_profile(kernel.unit))
+    self.assertEqual(
+        "active" if original_service == "active" else "inactive", kernel.unit["ActiveState"]
+    )
+    self.assertEqual("success", kernel.unit["Result"])
+    if original_service == "absent":
+        self.assertNotIn(kernel.fixture_original_config_path, kernel.os.files)
+    else:
+        self.assertEqual(
+            kernel.original_config, kernel.os.files[kernel.fixture_original_config_path]
+        )
+    self.assertFalse(
+        any(
+            "99-ygg-dev-owner-" in path or "/source/" in path
+            for path in kernel.os.files
+            if path.startswith(kernel.scope.root) or path.startswith("/run/systemd/system/")
+        )
+    )
+    self.assertFalse((self.root / "native-incident.json").exists())
 
 
-def test_whole_caller_normalized_gc_is_finite_and_reload_cannot_clear_failed_state(self):
-    for index, mode in enumerate(("retained", "cleared")):
-        with self.subTest(manager_metadata=mode):
-            if index:
-                self.fresh()
+_OWNED_STOP_AMBIGUITIES = (
+    "unexpected_failed",
+    "wrong_exit",
+    "signal_kill",
+    "wrong_result",
+    "foreign_pid",
+    "foreign_invocation",
+    "foreign_start",
+    "pending_job",
+    "restart_count",
+    "restarting",
+    "stale_stop",
+    "foreign_cgroup",
+    "remaining_process",
+    "lost_stop_ack",
+    "marker_inode",
+    "config_change",
+    "source_change",
+    "history_advance",
+    "lost_reset_ack",
+    "reset_still_failed",
+    "reset_foreign_invocation",
+    "reset_history_advance",
+    "last_stop_wrong_exit",
+    "last_reset_lost_ack",
+)
 
-            def setup(kernel):
-                response = kernel.response
 
-                def manager(argv, payload):
-                    raw = response(argv, payload)
-                    if mode == "cleared" and argv == target.systemd("reset-failed"):
-                        kernel.unit.update(
-                            InvocationID="",
-                            ExecMainPID="0",
-                            ExecMainCode="0",
-                            ExecMainStatus="0",
-                            ExecMainStartTimestampMonotonic="0",
-                            InactiveEnterTimestampMonotonic="0",
-                            ControlGroup="",
-                        )
-                    return raw
+def _assert_whole_caller_owned_stop_refuses_ambiguity(self, case):
+    failed_stop = 3 if case.startswith("last_") else 1
+    state = {"stops": 0, "resets": 0}
 
-                kernel.response = manager
+    def setup(kernel):
+        if case == "unexpected_failed":
+            kernel.unit.update(ActiveState="failed", SubState="failed", MainPID="0")
+            kernel._processes()
+        response = kernel.response
 
-            self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
-                whole_worker=True, platform_setup=setup
+        def manager(argv, payload):
+            stopping = argv == target.systemd("stop")
+            resetting = argv == target.systemd("reset-failed")
+            if stopping:
+                state["stops"] += 1
+            if resetting:
+                state["resets"] += 1
+            if stopping and state["stops"] == failed_stop:
+                state["config_before"] = kernel.os.files[kernel.normal_binding().config]
+                path = self.root / "native-incident.json"
+                state["incident_before"] = path.read_bytes() if path.exists() else None
+                state["starts_before"] = sum(
+                    p.argv == target.systemd("start") for p in kernel.processes
+                )
+            raw = response(argv, payload)
+            if state["stops"] != failed_stop:
+                return raw
+            history = kernel.scope.controller_directory + "/operations.jsonl"
+            if stopping:
+                changes = {
+                    "wrong_exit": {"ExecMainStatus": "1"},
+                    "last_stop_wrong_exit": {"ExecMainStatus": "1"},
+                    "signal_kill": {"ExecMainCode": "2", "ExecMainStatus": "9"},
+                    "wrong_result": {"Result": "timeout"},
+                    "foreign_pid": {"ExecMainPID": "7777"},
+                    "foreign_invocation": {"InvocationID": "f" * 32},
+                    "foreign_start": {"ExecMainStartTimestampMonotonic": "1"},
+                    "pending_job": {"Job": "41 /org/freedesktop/systemd1/job/41"},
+                    "restart_count": {"NRestarts": "1"},
+                    "restarting": {"ActiveState": "activating", "SubState": "auto-restart"},
+                    "stale_stop": {"InactiveEnterTimestampMonotonic": "1"},
+                    "foreign_cgroup": {"ControlGroup": "/system.slice/foreign.service"},
+                }
+                kernel.unit.update(changes.get(case, {}))
+                if case == "remaining_process":
+                    kernel.os.files[
+                        "/sys/fs/cgroup" + kernel.unit["ControlGroup"] + "/cgroup.procs"
+                    ] = b"7777\n"
+                elif case == "lost_stop_ack":
+                    kernel.forced_returncodes = {argv: 1}
+                elif case == "marker_inode":
+                    marker = next(
+                        path for path in kernel.os.files if "/99-ygg-dev-owner-" in path
+                    )
+                    kernel.os.meta[marker].st_ino += 1
+                elif case == "config_change":
+                    kernel.os.files[kernel.normal_binding().config] += b"# foreign config\n"
+                elif case == "source_change":
+                    path = kernel.normal_binding().package + "/" + target.LAUNCHER
+                    kernel.os.add(
+                        path, kernel.os.files[path] + b"# foreign source\n", mode=0o664
+                    )
+                elif case == "history_advance":
+                    kernel.os.files[history] = b"\n"
+            if resetting:
+                if case in {"lost_reset_ack", "last_reset_lost_ack"}:
+                    kernel.forced_returncodes = {argv: 1}
+                elif case == "reset_still_failed":
+                    kernel.unit.update(
+                        ActiveState="failed", SubState="failed", Result="exit-code"
+                    )
+                elif case == "reset_foreign_invocation":
+                    kernel.unit["InvocationID"] = "f" * 32
+                elif case == "reset_history_advance":
+                    kernel.os.files[history] = b"\n"
+            return raw
+
+        kernel.response = manager
+
+    with self.assertRaises(Exception) as caught:
+        self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
+            whole_worker=True, platform_setup=setup
+        )
+    self.assertIn(type(caught.exception).__name__, {"Unknown", "Refusal"})
+    kernel = self.lifecycle_kernel
+    reached_reset = case.startswith("reset_") or case in {
+        "lost_reset_ack",
+        "last_reset_lost_ack",
+    }
+    expected_resets = (
+        0 if case == "unexpected_failed" else failed_stop - 1 + int(reached_reset)
+    )
+    self.assertEqual(expected_resets, state["resets"])
+    self.assertEqual(0 if case == "unexpected_failed" else failed_stop, state["stops"])
+    if case != "unexpected_failed":
+        self.assertEqual(
+            state["starts_before"],
+            sum(p.argv == target.systemd("start") for p in kernel.processes),
+        )
+        path = self.root / "native-incident.json"
+        self.assertEqual(
+            state["incident_before"], path.read_bytes() if path.exists() else None
+        )
+        if case not in {"config_change"}:
+            self.assertEqual(
+                state["config_before"], kernel.os.files[kernel.normal_binding().config]
             )
-    self.fresh()
+        record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
+        self.assertFalse(record["disarmed"])
+        if reached_reset:
+            self.assertTrue(record["owned_stops"][-1]["normalization_intent"])
+            self.assertFalse(record["owned_stops"][-1]["normalization_confirmed"])
+    if "history_advance" in case:
+        self.assertEqual(
+            b"\n", kernel.os.files[kernel.scope.controller_directory + "/operations.jsonl"]
+        )
+    self.assertEqual(2 if failed_stop == 3 else 0, len(self.h.deliveries))
+    self.assertFalse(kernel.os.fds)
+
+
+def _assert_whole_caller_normalized_gc_is_finite(self, mode):
+    def setup(kernel):
+        response = kernel.response
+
+        def manager(argv, payload):
+            raw = response(argv, payload)
+            if mode == "cleared" and argv == target.systemd("reset-failed"):
+                kernel.unit.update(
+                    InvocationID="",
+                    ExecMainPID="0",
+                    ExecMainCode="0",
+                    ExecMainStatus="0",
+                    ExecMainStartTimestampMonotonic="0",
+                    InactiveEnterTimestampMonotonic="0",
+                    ControlGroup="",
+                )
+            return raw
+
+        kernel.response = manager
+
+    self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
+        whole_worker=True, platform_setup=setup
+    )
+
+
+def test_reload_cannot_clear_owned_stop_failed_state(self):
     kernel, assembly = _native(self)
     before = dict(kernel.unit)
     assembly.caller.run(target.systemd("stop"), effect=True)
@@ -6041,56 +6035,56 @@ def test_whole_caller_normalized_gc_is_finite_and_reload_cannot_clear_failed_sta
     self.assertFalse(any(p.argv == target.systemd("reset-failed") for p in kernel.processes))
 
 
-def test_whole_caller_retains_stop_proof_for_delayed_gc_at_quiescent_boundaries(self):
-    # Reviewer's exact first7 schedule, then one coupled start/profile/cleanup
-    # boundary per later stop. This is a finite producer schedule, not retries.
-    schedules = (("active", 1, 7), ("active", 2, 15), ("inactive", 3, 17), ("absent", 3, 25))
-    for index, (original_service, stop_number, show_number) in enumerate(schedules):
-        with self.subTest(original_service=original_service, stop=stop_number, show=show_number):
-            if index:
-                self.fresh()
-            state = {"resets": 0, "shows": 0, "gc_fired": False}
+# Reviewer's exact first7 schedule, then one coupled start/profile/cleanup
+# boundary per later stop. This is a finite producer schedule, not retries.
+_DELAYED_GC_SCHEDULES = (("active", 1, 7), ("active", 2, 15), ("inactive", 3, 17), ("absent", 3, 25))
 
-            def setup(kernel):
-                response = kernel.response
 
-                def manager(argv, payload):
-                    if argv == target.systemd("reset-failed"):
-                        state["resets"] += 1
-                    if (
-                        argv == target.systemd("show")
-                        and state["resets"] == stop_number
-                        and kernel.unit["ActiveState"] == "inactive"
-                    ):
-                        record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
-                        if record["owned_stops"][-1]["normalization_confirmed"]:
-                            state["shows"] += 1
-                            if state["shows"] == show_number:
-                                state["gc_fired"] = True
-                                kernel.unit.update(
-                                    InvocationID="",
-                                    ExecMainPID="0",
-                                    ExecMainCode="0",
-                                    ExecMainStatus="0",
-                                    ExecMainStartTimestampMonotonic="0",
-                                    InactiveEnterTimestampMonotonic="0",
-                                    ControlGroup="",
-                                )
-                    return response(argv, payload)
+def _assert_whole_caller_retains_stop_proof_for_delayed_gc(
+    self, original_service, stop_number, show_number
+):
+    state = {"resets": 0, "shows": 0, "gc_fired": False}
 
-                kernel.response = manager
+    def setup(kernel):
+        response = kernel.response
 
-            kernel = self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
-                whole_worker=True, original_service=original_service, platform_setup=setup
-            )
-            self.assertTrue(state["gc_fired"])
-            self.assertEqual(3, state["resets"])
-            self.assertEqual(
-                "active" if original_service == "active" else "inactive", kernel.unit["ActiveState"]
-            )
-            record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
-            self.assertTrue(record["disarmed"])
-            self.assertTrue(all(row["normalization_confirmed"] for row in record["owned_stops"]))
+        def manager(argv, payload):
+            if argv == target.systemd("reset-failed"):
+                state["resets"] += 1
+            if (
+                argv == target.systemd("show")
+                and state["resets"] == stop_number
+                and kernel.unit["ActiveState"] == "inactive"
+            ):
+                record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
+                if record["owned_stops"][-1]["normalization_confirmed"]:
+                    state["shows"] += 1
+                    if state["shows"] == show_number:
+                        state["gc_fired"] = True
+                        kernel.unit.update(
+                            InvocationID="",
+                            ExecMainPID="0",
+                            ExecMainCode="0",
+                            ExecMainStatus="0",
+                            ExecMainStartTimestampMonotonic="0",
+                            InactiveEnterTimestampMonotonic="0",
+                            ControlGroup="",
+                        )
+            return response(argv, payload)
+
+        kernel.response = manager
+
+    kernel = self.test_actual_local_caller_executes_serialized_dataclass_envelope_with_absolute_tools_and_home(
+        whole_worker=True, original_service=original_service, platform_setup=setup
+    )
+    self.assertTrue(state["gc_fired"])
+    self.assertEqual(3, state["resets"])
+    self.assertEqual(
+        "active" if original_service == "active" else "inactive", kernel.unit["ActiveState"]
+    )
+    record = json.loads(kernel.os.files[kernel.scope.root + "/watchdog.json"])
+    self.assertTrue(record["disarmed"])
+    self.assertTrue(all(row["normalization_confirmed"] for row in record["owned_stops"]))
 
 
 def test_whole_caller_retained_stop_proof_refuses_resurrection_foreign_or_lost_later_read(self):
@@ -6318,18 +6312,40 @@ def test_whole_caller_known_profile_restoration_absent_second_reload_accepts_one
     _assert_whole_caller_known_profile_restoration_case(self, "absent", 2)
 
 
-NativeBindingTests.test_whole_caller_normalizes_three_owned_143_stops_and_restores_original_service = test_whole_caller_normalizes_three_owned_143_stops_and_restores_original_service
-del test_whole_caller_normalizes_three_owned_143_stops_and_restores_original_service
-NativeBindingTests.test_whole_caller_owned_stop_refuses_ambiguity_without_reset_retry_or_rewind = (
-    test_whole_caller_owned_stop_refuses_ambiguity_without_reset_retry_or_rewind
+NativeBindingTests.test_reload_cannot_clear_owned_stop_failed_state = (
+    test_reload_cannot_clear_owned_stop_failed_state
 )
-del test_whole_caller_owned_stop_refuses_ambiguity_without_reset_retry_or_rewind
-NativeBindingTests.test_whole_caller_normalized_gc_is_finite_and_reload_cannot_clear_failed_state = test_whole_caller_normalized_gc_is_finite_and_reload_cannot_clear_failed_state
-del test_whole_caller_normalized_gc_is_finite_and_reload_cannot_clear_failed_state
-NativeBindingTests.test_whole_caller_retains_stop_proof_for_delayed_gc_at_quiescent_boundaries = (
-    test_whole_caller_retains_stop_proof_for_delayed_gc_at_quiescent_boundaries
+del test_reload_cannot_clear_owned_stop_failed_state
+
+
+def _add_whole_caller_cases(name, check, cases):
+    # CI limits each test to 120 seconds, so every complete call is its own test.
+    for case in cases:
+        method = "_".join((name, *map(str, case)))
+        assert not hasattr(NativeBindingTests, method)
+        setattr(NativeBindingTests, method, lambda self, case=case: check(self, *case))
+
+
+_add_whole_caller_cases(
+    "test_whole_caller_normalizes_three_owned_143_stops_and_restores_original_service",
+    _assert_whole_caller_normalizes_three_owned_143_stops,
+    (("active",), ("inactive",), ("absent",)),
 )
-del test_whole_caller_retains_stop_proof_for_delayed_gc_at_quiescent_boundaries
+_add_whole_caller_cases(
+    "test_whole_caller_owned_stop_refuses_ambiguity_without_reset_retry_or_rewind",
+    _assert_whole_caller_owned_stop_refuses_ambiguity,
+    ((case,) for case in _OWNED_STOP_AMBIGUITIES),
+)
+_add_whole_caller_cases(
+    "test_whole_caller_normalized_gc_is_finite",
+    _assert_whole_caller_normalized_gc_is_finite,
+    (("retained",), ("cleared",)),
+)
+_add_whole_caller_cases(
+    "test_whole_caller_retains_stop_proof_for_delayed_gc_at_quiescent_boundaries",
+    _assert_whole_caller_retains_stop_proof_for_delayed_gc,
+    _DELAYED_GC_SCHEDULES,
+)
 NativeBindingTests.test_whole_caller_retained_stop_proof_refuses_resurrection_foreign_or_lost_later_read = test_whole_caller_retained_stop_proof_refuses_resurrection_foreign_or_lost_later_read
 del test_whole_caller_retained_stop_proof_refuses_resurrection_foreign_or_lost_later_read
 NativeBindingTests.test_whole_caller_every_stop_sample_and_profile_transition_refuses_stale_or_foreign_state = test_whole_caller_every_stop_sample_and_profile_transition_refuses_stale_or_foreign_state

@@ -780,7 +780,8 @@ job history and validates that job's exact proof. Rerunning all jobs therefore s
 image proof; rerunning only another failed job can reuse the already-passed image job without
 an unnecessary rebuild or commit. A missing newer image proof cannot fall back to an older one.
 Existing first-attempt proof artifacts remain compatible when the job history confirms that
-first attempt produced the image.
+first attempt produced the image. A new candidate also needs the most recent `Product PG acceptance`
+job of the same run to have passed, in the image job's attempt or a later one (#6806).
 
 The existing private macOS host controller runs `scripts/postmerge_dev_test.py --latest` every
 60 seconds. It independently revalidates the latest build and its artifact, then calls the native
@@ -788,9 +789,10 @@ existing-secrets-only boundary for `dev`, qualifies that exact dev operation wit
 then promotes to `test` only on a pass, with the same SHA and image-index digest. No new human approval, Actions environment or self-hosted PR runner is required. Deployment
 retains the existing host-controller and VM channel locks, supervised worker, request journal,
 health/readiness/version, fleet and browser UI gates. Before `committed`, the native worker enters
-`verifying` and runs `app.ops.pg_acceptance` with the retained acceptance selection transferred
-from the GitHub PG job. Required selector absence, skip/xfail, assertion failure, unavailable
-dependency, per-test 120-second timeout or the finite 90-minute native aggregate deadline prevents acceptance.
+`verifying` and runs the small channel selection of `app.ops.pg_acceptance`. The product selection runs
+earlier, in the build run itself (see "Changing the PG acceptance profile"). For both, required selector
+absence, skip/xfail, assertion failure, unavailable dependency, the per-test 120-second timeout or the
+finite aggregate deadline (8 minutes for the channel check) prevents acceptance.
 The aggregate budget is owned by the shared profile and included in its selection hash; there is
 no per-host override. A trusted Docker attach timeout emits only the fixed
 `profile_deadline_exceeded` native journal signal before owned cleanup, without raw command,
@@ -799,65 +801,26 @@ output or credentials. Incomplete output still refuses acceptance. The observed 
 inference, not a captured historical exception. Actual equivalent DEV/TEST acceptance is verified by the dated #5675 receipt above.
 Observed selected/pass counts are evidence, not a permanent test-count gate.
 
-Automatic DEV/TEST image-cache reclamation is temporarily paused. A retained operation request can
-reference an image that has no current container, pin, or admitted-target reference, and some
-host-only attempts have no complete native inventory. The optional cleanup emits a fixed warning and
-continues the unchanged deployment and image-pull gates without removing images. Manual and PROD
-paths remain outside this cleanup. This preserves retained attempts, but images can accumulate and
-consume disk space: continue the existing capacity monitoring and use only separately qualified
-operator cleanup. Restore bounded automatic reclamation only after a complete, stable proof covers
-retained host and native attempts, including legacy UNKNOWN operations and source-installation
-attempts whose image was cached before native admission. Do not infer an empty protection set from
-missing native evidence. The mandatory restoration and capacity-proof contract is tracked in #6521.
+#### Image cleanup after a DEV or TEST deploy
 
-#### Planned complete DEV/TEST image retention and capacity admission
+When the deploy command of an automatic DEV or TEST deployment has succeeded,
+`LinuxEffects._reclaim_image_cache` deletes every `ghcr.io/rasmustho/pkm-app` image that no container
+uses, running or stopped (#6736). The owner decided on 2026-12-08 never to keep old images: they filled
+the shared storage pool and paused PROD. This replaces the earlier retention and capacity plan
+(#6521, #6524, #6525, #6526).
 
-**Target contract, not installed behavior.** The change in
-[#6520](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6520) pauses automatic removal
-only after its source is installed. Preserve that pause until the producer, inventory and
-capacity changes below are delivered and the separate DEV and TEST adoption proof passes.
-This plan does not establish installed source, a successful deployment, the outcome of an old
-operation, or permission to remove any current image.
+- A failed, manual or PROD deployment deletes nothing. No other repository's images are touched.
+- Deletion is never forced, so Docker itself refuses an image that is in use or that also has another name.
+- Cleanup never fails the deployment. If the images or containers cannot be listed, or the running image is not
+  among them, nothing is deleted. The result is one line in the journal, `yggdrasil-bws-deploy`.
+- An image that a rollback, a repeated operation or a source installation needs again is pulled from the
+  registry by its digest. Pull it immediately before a source installation: an automatic
+  deployment in between removes it, and the installer then refuses.
 
-The present deployment path has several distinct authorities:
+The rule takes effect on a channel when a source containing it is installed there. Pool alerts and
+capacity policy: `docs/runbooks/RUNBOOK_TARS_PLATFORM.md :: Storage`.
 
-- The host's `HostSecretOperation` journal records operation, kind, target and lifecycle stage,
-  but an older deployment entry does not itself bind a complete image plan or digest.
-  `deploy_from_host` holds the existing host controller lock while sending the plan; loss of
-  the reply is not evidence that the native receiver did nothing.
-- The native `DeployJournal` retains per-operation requests and, where admitted, UNKNOWN
-  tombstones containing a validated plan and fingerprint. Source installation uses its separate
-  source-installation owner and receipt namespace. The source transaction's `_verify_candidate`
-  **inspects** an already cached image; it does not perform the preceding cache pull.
-- `scripts/deploy_channel.sh::pull_channel_images` performs the ordinary Compose pull after
-  candidate and previous-pin handling. Native activation also sees all Docker containers and
-  the existing current, previous and migration pins. The current optional reclamation census
-  does not prove the complete retained-operation set.
-- An operator-controlled source-recovery carrier has also pulled an immutable public image
-  directly before its Source RPC ([source-attempt evidence](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6170#issuecomment-6490153505)).
-  That observed carrier is session-owned, not a checked-in
-  deployment producer. Its history cannot be reconstructed from absence of a native receipt.
-  Replace that route with a supported repository-owned producer before relying on complete
-  accounting; do not promote a transient carrier into a second source of authority.
-
-The supported source pre-pull must fsync an immutable, value-free binding of operation ID, channel,
-revision, official repository, index digest and qualified Docker store into the existing durable
-operation authority **before** the pull. An ordinary host deploy or source-persistence request
-must bind the same operation and exact image identity before cache-affecting dispatch; its host
-record may leave the store unscoped when the native receiver has not yet qualified it. In that
-case every store the operation could have reached must protect that digest until authenticated
-evidence narrows the scope. Reapply this protection when a possible store is later discovered,
-remounted or cloned; do not limit it to daemons active at the original dispatch. A missing possible
-store, or an unresolved mapping from the digest to image IDs and aliases, prevents reclamation
-wherever protection cannot be proved. Capacity
-admission must separately qualify the actual effect store and all potentially affected resources
-before dispatch; an unscoped host record does not establish capacity admission. The admitted
-native request and source-installation owner/receipt must match the image identity. A changed binding,
-including two digests for the same source SHA, is not the same request. A source pull that
-fails, loses transport or has no native receipt retains its binding and its uncertainty; it is
-never automatically replayed. The migration must identify the actual supported callers and
-account for the previously used operator-controlled path, rather than assuming all earlier
-pulls entered a native journal.
+#### Source image evidence
 
 The repository-owned source producer retains an image intent before publishing its source owner,
 an image binding before pull, and a pull-completion companion only after a verified response.
@@ -867,105 +830,11 @@ describes the source installation only: it does not prove that the Docker pull h
 permit its possible capacity budget to be removed from admission accounting. An already cached
 (non-pull) installation publishes no image intent; when its owner has no receipt, no image
 companion at all and no channel owner, recovery closes it before backup as
-`source_transaction_unrecorded`. Any image companion without an intent stays unresolved. Inventory must preserve orphan intents and all retained companions
-even after the source owner becomes terminal. A missing or malformed companion cannot establish
-a negative outcome. The new pull is closed by default until the capacity guard is delivered;
-an already cached verified candidate remains usable. Do not retire the existing operational
-pre-pull route or claim live adoption until producer, protection and guard are installed and
-separately verified on each channel. Manual DEV/TEST host deploys require an immutable image
+`source_transaction_unrecorded`. Any image companion without an intent stays unresolved. A missing or malformed
+companion cannot establish a negative outcome. The producer's own pull is closed
+(`capacity_guard_unavailable`): the capacity guard it waited for was dropped with #6736. The operator
+pre-pull therefore remains the supported route, and an already cached verified candidate is usable. Manual DEV/TEST host deploys require an immutable image
 digest from the verified build before cache-affecting dispatch.
-
-For old host-only or pre-admission UNKNOWN operations without a bound digest, authenticate and
-retain the original operation-bound request or other existing owner evidence if it exists. Record
-any resulting compatibility evidence through the existing authority without rewriting historical
-outcomes. If the original digest cannot be proved, its possible image set is unbounded: automatic
-deletion remains disabled on the affected store, or on every possible store if its store binding
-is also unknown. A list of images currently present is not proof that a missing unknown
-digest cannot be pulled later. This restriction is separate from a replay fence, which can prevent
-replay without determining the old outcome.
-
-The future reclaimer must identify each actual Docker daemon and data-root store, then construct
-a complete protection snapshot for all channels and writers that really share that store. DEV
-and TEST have been observed on separate guests with separate local Docker daemons; do not infer
-a shared Docker store from their potentially shared underlying Proxmox thin pool. For each
-store, include all retained host/native operation bindings and source attempts, native requests
-and tombstones, source owners and receipts, admitted candidate, current/previous and
-pending-migration pins, rollback references and every running, stopped or created container.
-It must authenticate provenance, prove inventory completeness, retain same-SHA/different-digest
-identities and bind the snapshot to the daemon and lock generation. Existing shared source
-reservations exclude a source installer taking the exclusive reservation, but shared reservations
-alone do **not** exclude another ordinary caller. The implementation must coordinate every
-participating writer in a fixed lock order or use an equivalent fenced snapshot through each
-removal. A pre-pull-to-Source handoff may release a lock only after the intent is durable and
-visible to the reclaimer; it must not deadlock by recursively taking the installer's lock.
-
-Missing, malformed, partial, unauthenticated, changing or cross-channel-inconsistent evidence,
-an unaccounted producer, a changed store or an unknown lock state yields a finite skipped result
-and no removal. Once the complete snapshot is proved, the positive path may remove no more than
-eight exact, unused official image IDs in one pass, each by non-force `--no-prune`, with a fresh
-protection and image-identity check under the same fence. A tag alone, a different-repository
-alias or a stale inventory is insufficient. No volume, application, database, vault, pin or
-retained receipt is a cleanup target. The normal deployment must continue when optional cleanup
-is safely skipped; a real pull or deployment error remains a failure.
-
-The future capacity guard must admit each governed DEV/TEST cache-affecting pull before it starts:
-source pre-pull, deployment, source-persistence, source diagnostic and operator restoration.
-Qualify the actual Docker and containerd stores and staging locations, affected root and tmpfs
-filesystems, and the shared pool's data and metadata. Configure byte and inode floors separately
-for each channel, together with a conservative per-pull budget based on measured image and
-unpacking demand plus margin. Qualify these values against actual candidates and hosts; DEV's
-observed 30-GiB operating margin is not an implicit TEST default.
-
-Coordinate participating pull writers through the existing operation authorities and a common
-per-guest admission fence with a documented lock order. A guest-local fence does not exclude the
-other guest. For the shared pool, each admission must account for the configured budgets of all
-pulls that could overlap, including unresolved pulls, in addition to a pool margin. The two-guest
-case may conservatively count one full configured budget for each guest at every admission, if all
-participating paths are limited to one pull per guest and both guests can obtain fresh authenticated
-pool data and metadata measurements for the same qualified pool. Configure and enforce a finite
-maximum measurement age. This avoids a separate capacity registry; another mechanism
-must demonstrate equivalent coordination. If the relevant store, writer coverage, measurements,
-policy or budget cannot be qualified, refuse the new effect before dispatch with a finite,
-actionable reason. Bootstrap and configuration producers must supply the policy before this guard
-is enabled.
-
-Measure and alert on low guest bytes/inodes, low pool data/metadata headroom and unavailable or
-stale measurements even when no new pull is requested. Stop admitting new pulls when the policy cannot be met; retain existing
-operation evidence and provide a documented way to add capacity or perform a qualified exact-image
-recovery. After a lost pull response, its possible capacity use must remain accounted for until
-authenticated quiescence is established: closing a client or retiring a source-only owner does
-not prove dockerd stopped. The one-pull-per-guest limit must survive client, supervisor
-and host restarts: retain and check existing durable operation evidence, and admit no subsequent
-pull on that guest until authenticated quiescence proves the earlier work no longer writes. Verify a crash with a
-continuing Docker pull, a new request and restart. Provide a bounded, documented operator recovery
-that can establish this quiescence without replay, for example a qualified daemon restart and cache
-consistency check when those also prove any containerd/snapshotter work ended. Quiescence can end
-the capacity charge but does not establish whether the image pull succeeded or changed the cache;
-retain UNKNOWN effect status and digest protection until independently resolved. Cached, already
-verified source images must remain usable.
-
-This is a coordinated admission and early-warning policy, not a hard storage reservation or quota.
-Measured image demand is an estimate, and unmanaged writers, unexpected unpacking growth, a changed
-store or pool, and already-running effects can cross a margin between observations. State these
-limits in diagnostics and live acceptance; do not claim that the policy prevents every disk-full
-condition. It changes neither the complete retained-image protection requirement nor the pause on
-unsafe reclamation. This target is not yet installed or adopted.
-
-The ordered implementation and acceptance work is:
-
-1. [#6523](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6523) — bind and retain exact
-   source-preparation and host deployment identities before pull or dispatch, including legacy
-   compatibility and the cutover of the external pre-pull producer.
-2. [#6524](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6524) — use a complete,
-   cross-channel retained-operation snapshot to restore bounded exact-ID reclamation after
-   #6523 and the temporary #6520 fix are delivered.
-3. [#6525](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6525) — implement qualified
-   capacity admission, concurrent-writer budgeting and alerts after #6523 provides the supported
-   producer. Every supported pull path must adopt the resulting guard.
-4. [#6526](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6526) — qualify the exact
-   candidate and digest, demonstrate positive and refusal cases on DEV and TEST, verify protected
-   images and service health, and record operation-bound adoption evidence before retiring the
-   pause. Current-head unit tests or a health response alone are not this acceptance.
 
 `app.ops.pg_acceptance_runner` creates an operation/channel-owned pgvector container with a
 network-none namespace and tmpfs database storage. The test container shares only that namespace;
@@ -975,6 +844,62 @@ and a scratch vault. Exact-SHA Git resources supply tests, UAT seed and required
 application Python files stay baked in the admitted image and are checked against exact Git blobs.
 The existing app-image producer supplies Git and pytest-timeout. Image revision, admitted digest,
 container image ID and resource tree must agree before a pass is accepted.
+
+The PostgreSQL proof has three parts, and each runs in one place (#6806, #6813):
+
+| Selection | Runs in | Decides |
+|---|---|---|
+| Product, `postmerge-pg.v2`, 52 selectors in two shards | Actions, job `Product PG acceptance` of `App Image Build`, inside the exact pushed image digest | Whether the controller admits the build at all |
+| Channel, `channel-pg.v1`, 3 of those selectors in one shard | The `verifying` stage of every automatic DEV and TEST deployment | Whether that deployment is committed |
+| Builder System, 13 selectors in four shards | `.github/workflows/postmerge-builderops-pg.yml` | Nothing in a channel; a red run opens an alert Issue |
+
+The channel selection migrates an empty database to the newest schema, checks that a missing schema is
+refused, and reads and writes the store, the vector index and the outbox. It proves that this image works
+with PostgreSQL on this host. The deployment itself has by then migrated and health-checked the channel's
+real database. A red product job opens one rolling alert Issue, "bug: Product PG acceptance is red on
+main". After a failure outside the tests, rerun only the failed job. Heavy qualification stays on DEV: its
+host part takes minutes since #6815, so moving it would not shorten the chain.
+
+All three selections run the same way:
+
+- One collection fixes the node set. Each shard is an owned child process that gets explicit nodes, its
+  own database `app_test_<n>` on the disposable server, and its own scratch vault.
+- The run passes only when the shards together passed exactly the collected nodes, each once. A missing,
+  repeated, renamed, skipped or unfinished node refuses the run, and so does a shard without a result.
+- The other shard still finishes after a failure, so one run reports every failing test.
+- The tests container runs with Docker's init process, because the parent ends owned process groups and
+  something must reap their orphans. The runner checks this before start.
+- See `docs/development/TEST_STRATEGY_HOT_PATH.md :: Builder System PG acceptance` for the third selection.
+
+#### Changing the PG acceptance profile
+
+**Product selection (`SELECTORS`).** Change it in a normal PR. The build runs the selection of its own
+commit, and no installed source is bound to it. The one exception: while a host still runs a v1 or v2
+supervisor, that supervisor asks the image for the old product selection by hash. A changed selection is
+then refused and that channel turns red. So wait until DEV, TEST and the controller run `channel-pg.v1`.
+
+**Channel selection (`CHANNEL_SELECTORS`, `CHANNEL_PROFILE`).** It is a contract between the Mac
+controller, the DEV and TEST supervisor sources, and the candidate image. The image changes on every
+merge. The other three change only with an installation, so all of them must agree on a new value.
+
+The image still serves an installed v1 supervisor (65 selectors, one process) and an installed v2
+supervisor (the product selection), and Actions still reads their receipts. A merge alone therefore changes
+nothing on DEV or TEST. The order for moving an installation to a new channel profile is:
+
+1. Merge, and let the running candidate finish through TEST. Then pause the controller. Before you
+   install, read the controller checkpoint: it must be terminal, and not a DEV pass that still has to go to
+   TEST. The new tooling cannot resume an older stage that is `started` or `pending`.
+2. In that pause, install the DEV and TEST supervisor sources and the controller tooling from one reviewed
+   SHA. Switch all three before resuming: supervisor and controller refuse each other's older profile.
+3. Resume. The next candidate runs the new profile on both channels. An older DEV pass cannot admit TEST,
+   so do not pause between the DEV and TEST stages. A finished older TEST stage stays valid. From the first
+   new operation the change is roll-forward only: older source cannot read the new request or receipt in the
+   journal, so repair a problem with a newer source, not by reinstalling the older one.
+4. When no installation runs v1, remove `pg_acceptance._serve_v1_supervisor`, `V1_SELECTORS` and the v1
+   entry in `postmerge_dev_test._require_recorded_pass`. The pinned retained profiles stay.
+
+If a host has an acceptance memory policy, `pg_tests` can be requalified downwards after the installation,
+because one small process replaces two. PROD plans carry no profile and are not affected.
 
 The native PG, web, and journaling resource producers export the same immutable public resource
 closure, including `docker-compose.yaml`, `docker-compose.scalar-rollback.yml`,
@@ -988,8 +913,8 @@ proof uses the byte-exact fixture at
 `6da6e2342ef362319e7810abd1c9370cb2ebe89d`, 179307 bytes, and SHA256
 `05f1c222efca81a39a36e30c4099c3c0120524344aa978585612a5c970ea238a`; it does not invoke Git,
 history, or network access. This closes required inputs only: the all-pass selector inventory,
-120-second per-test watchdog and complete all-pass envelope remain unchanged. The shared native PG
-attach limit is a provisional finite 5400-second (90-minute) calibration, bound in the existing
+120-second per-test watchdog and complete all-pass envelope remain unchanged. The PG attach limit is
+480 seconds for the channel selection and 5400 seconds for the product selection, bound in each
 selection hash; setup and cleanup remain separately bounded and any measured DEV/TEST capacity
 evidence must distinguish this calibration from observed complete-channel acceptance.
 
@@ -1002,13 +927,14 @@ candidate does not veto a later candidate. Actual both-channel equivalent covera
 cleanup are verified on #5675; that evidence establishes the GitHub PG coverage handoff. Permanent
 controller activation is recorded separately and does not alter production promotion authority.
 
-Retained automatic terminal history from the preceding 3600-second profile is a closed,
-read-only compatibility case. Native journal, fresh-prepare fallback, archive/supersession, and
+Retained automatic terminal history from the two `postmerge-pg.v1` profiles (3600 and 5400 seconds) and
+from `postmerge-pg.v2` is a closed, read-only compatibility case. Each is a literal entry in `pg_acceptance.RETAINED_PROFILES`
+that no selector change can move. Native journal, fresh-prepare fallback, archive/supersession, and
 source-preflight readers may qualify only the exact original request/receipt pair, preserving its
 canonical payload, profile hash, fingerprint, and bytes; a complete committed envelope is
 historical evidence only, while failed or aborted history supplies no acceptance. Incoming plans,
 new workers and receipts, current success/reuse, and transport joins remain strict to the current
-5400-second profile. Missing, nonterminal, unknown, foreign, replayed, or tampered history is
+profile. Missing, nonterminal, unknown, foreign, replayed, or tampered history is
 refused, with no old pending replay or general legacy-policy registry.
 
 Automatic requests bind `image_digest`, `automatic=true` and the fixed verification profile into
@@ -1151,7 +1077,7 @@ the `Deploy suite verdict` job of the single push run for the candidate's exact 
 refuses at once (`deploy_suite_failed`). A missing, pending or unreadable run is polled for at most
 `DEPLOY_SUITE_WAIT_SECONDS` and then refused. Only after the suite passes does the host profile run.
 TEST therefore needs both results green, and either refusal holds the candidate without replay.
-The PG acceptance profile and its `SELECTION_HASH` are unchanged by this split (#6806, #6813).
+The PG acceptance profile is separate from this split; it has its own Builder System split (#6813).
 Activation needs both the DEV deploy root and the Mac controller tooling at a SHA that contains the
 split, because the controller accepts only the host receipt for `PROFILE_VERSION`.
 
@@ -1208,6 +1134,16 @@ does not fit, adjust its qualified budget or add capacity; do not reinterpret a 
 No full-profile peak or live adoption is established by this repository change. Standalone host shell
 tests, unrelated containers, daemon/kernel overhead and uncontrolled writers remain outside these
 limits, and a sample or individual cgroup limit is not an absolute reservation against global OOM.
+
+The same disposable containers (PG database, PG tests and heavy) are always created with
+`--cpu-shares 8192`, so they get CPU before idle product services when the guest is saturated
+(#6810). The service containers keep the default weight and are never paused, stopped or
+reconfigured. The weight only orders contending work: it is neither a cap nor a reservation, and an
+idle gate leaves all CPU to the services. Each runner reads the applied value back through Docker
+before start and refuses the run on a mismatch. Docker converts shares to cgroup-v2 `cpu.weight`:
+runc 1.3.4 gives 532 against the default 100, while older runc maps small values such as 2048 below
+the default. The installed supervisor creates these containers, so the weight takes effect on a
+channel only after a source installation that contains it.
 
 The controller dispatches `.github/workflows/post-merge-heavy-tests.yml` once with the bounded
 verdict, using the existing Actions read/write, Contents read, Metadata read client only. A durable
@@ -1569,6 +1505,37 @@ adoption. It does not cover standalone rerun containers, separate Karakeep or
 scalar-rollback-only services, application-owned files, or accumulated images.
 The PROD configuration and Docker daemon defaults are unchanged.
 
+### Compose files follow the deployed version
+
+A supervised DEV or TEST deployment starts each version with that version's own Compose files
+(#7153, owner decision 2026-12-31). The channel pin and the installed Compose files name the same
+commit. Before this, a new image started with the Compose files of an older source installation.
+
+| What | Changes when |
+| --- | --- |
+| The files in `CHANNEL_COMPOSE_FILES` in `scripts/deploy_channel.sh`: the base file, the overlays, and the repository files that they read by relative path | On every DEV or TEST deployment, from the Git objects of the deployed commit |
+| Host tooling: `scripts/deploy_channel.sh`, the other scripts and the supervisor's own source | Only with an approved source installation |
+| Host settings and state: the channel pin's own settings, `runtime.env`, secrets, vaults and volumes | Never through a deployment's Compose files |
+
+The script installs the files in stage `pin_write`, before it writes the pin and while every service
+still runs. Then it checks them: `docker compose config --quiet` must accept them, and they must not
+blank a value that `runtime.env` supplies. If a check fails, the deployment ends with class
+`compose_files_refused`. If the script ends for any reason before the new pin is written, it puts back
+the files of the version that the pin still names. No service has stopped at that point.
+
+A later failure that restores the previous pin also restores that version's Compose files before it
+starts the services again. A failure that keeps the new pin, for example after a migration, keeps the
+new files. If the previous pin itself cannot be restored, the script puts the new version's files back.
+
+A file that the deployed commit does not have is removed from the root. If a version needs a
+repository file that is not in the list, install the updated `scripts/deploy_channel.sh` first;
+`tests/architecture/test_channel_compose_files.py` fails until the list names the file.
+
+PROD keeps its installed Compose files, and so does every deployment that the supervisor did not
+start. The behavior begins on a host with the first source installation that contains it. Until then,
+and as long as any DEV or TEST installation lacks it, the check in
+`docs/development/TEST_STRATEGY_HOT_PATH.md :: Pinned Compose entrypoints` stays necessary.
+
 ### Explicit native principal cutover (DEV/TEST)
 
 The native BWS host entrypoint accepts `--principal-cutover` for an explicitly initiated
@@ -1668,7 +1635,7 @@ exact clean candidate checkout and an already cached, revision-matched image.
 The installed generation must already protect startup and stop-hook cleanup
 across all three channels (#7032). The installer checks the deployed startup and
 cleanup handlers. It recognizes the paired launcher and admission module from
-#7032 or #7059, or the approved candidate's launcher behavior and admission
+#7032, #7059 or #7087, or the approved candidate's launcher behavior and admission
 module bytes. An unmatched bootstrap requires independent qualification.
 The caller checks the
 [production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
@@ -2191,11 +2158,21 @@ selected checkout and source/control roots, plus required in-root anchors, retai
 `0700`/`0755` checks. Sticky/shared or writable ancestors, symlinks, foreign owners, and a `0750`
 selected root still refuse; no-follow identity and file-mode checks are unchanged.
 
-The full-source transaction permits one specific retirement (#7033). The files present
-only in the old application Python inventory must match all 17 Python files removed by #6862.
-The installer checks their exact paths and SHA-256 digests from Git parent
-`7efe12f4ea4dc79b10e1183cc243b58271141293`, single-link regular file identities, root ownership and
-mode `0644`. Partial sets, extra removals, candidate conflicts and any change to these originals
+The full-source transaction permits three specific retirements. The files present only in the old
+application Python inventory must be exactly one or more of these complete sets:
+
+- all 17 Python files removed by #6862 (#7033), pinned from Git parent
+  `7efe12f4ea4dc79b10e1183cc243b58271141293`
+- the three files `app/builderops/delivery_plan_compiler.py`, `delivery_reducer.py` and
+  `delivery_runner.py` removed by #7122 (#7149), pinned from Git parent
+  `2318505dfc1d7c5e365e357715af60bcf91a1616`
+- the four files `app/api/_shim_helpers.py`, `app/index/main.py`, `app/search/cosine.py` and
+  `app/tracing.py` removed by #7150 (#7160), pinned from Git parent
+  `b20e38093efc1e38121593b0a6685ebb71763cda`
+
+There is no general rule. A later PR that deletes a Python file under `app` or `scripts` blocks the
+next source installation until its files are pinned here with owner approval. The installer checks
+exact paths and SHA-256 digests, single-link regular file identities, root ownership and mode `0644`. Partial sets, extra removals, candidate conflicts and any change to these originals
 refuse installation. A normal upgrade with no removals follows the existing path. The generic file
 installer, control root, other file types and directories receive no removal permission.
 
@@ -3105,8 +3082,8 @@ datagram containing only `MESSAGE`, fixed `PRIORITY`, and fixed `SYSLOG_IDENTIFI
 one allowlisted code, else `command_failed` (#6823): `source_projection` has its own reasons, and
 every other stage accepts the step names of `prepare_instance_state_deployment` (for example
 `writer_inventory` when the host-wide writer census is not empty, or `fence_plan`, `writer_stop`,
-`deployment_prove`) and `remote_mcp_capture_failed`, `remote_mcp_retire_failed` and
-`remote_mcp_restore_failed`. A missing, duplicated or unknown marker is `command_failed`. The journal
+`deployment_prove`), `compose_files_refused`, and `remote_mcp_capture_failed`,
+`remote_mcp_retire_failed` and `remote_mcp_restore_failed`. A missing, duplicated or unknown marker is `command_failed`. The journal
 derives its trusted unit metadata; callers supply no trusted fields, raw output, arguments,
 environment, endpoints, paths, or secret values. Socket absence, refusal, or saturation remains
 best-effort diagnostic loss and never changes the original refusal, pending operation, lock, or
@@ -3321,6 +3298,18 @@ release tree of the running image for the renderer:
 7. Check: the discovery documents answer through Funnel; `/mcp` without a token answers 401;
    `/`, an arbitrary path and `/oauth/authorize` are not reachable through Funnel.
 
+**SSO mode (off by default, ADR-0072 section 7).** After steps 1–5, make the channel's own SSO provider
+the authorization server:
+`<remote> run --rm remote-admin app.remote_mcp.oauth use-sso --config /app/remote-mcp/oauth/oauth.json --issuer <issuer> --jwks-url <jwks-url> --audience <connector-client-id> --owner-subject <owner-subject>`,
+then `<remote> restart remote-mcp remote-consent`. In Claude, use the client id and secret from SSO, not
+from `handover`. Of the step 6 mappings only `/mcp` and `/.well-known/oauth-protected-resource` are
+needed; the consent listener stays up but serves nothing. To return, run
+`<remote> run --rm remote-admin app.remote_mcp.oauth use-embedded --config /app/remote-mcp/oauth/oauth.json`,
+restart the same two services and restore the step 6 mappings. Do this before rolling back to an image
+from before SSO mode; that image refuses the config. Turning SSO mode on for a channel needs the
+owner's go-ahead. Rules and what to do after a leak: `docs/SECURITY.md`, "Owner sign-in to remote MCP
+with SSO tokens".
+
 **Kill and rollback.** In order of authority. The grant revoke needs only the image and the
 grant directory, so it works even if the rendered file is gone:
 `docker run --rm --network none --log-driver none --cap-drop ALL --read-only -u <api-uid:gid> -v <state-dir>/grant:/app/remote-mcp/grant <api-image> python -m app.remote_mcp.grant revoke --path /app/remote-mcp/grant/remote-grant.json`
@@ -3424,10 +3413,11 @@ because its auth producers are the same processes MVR-01B already fences:
 2. `scripts/instance_state_writer_inventory.py prove-quiescent` probes production truth twice
    and `deployment-prove` binds the proof to the channel lease. On Linux, a census whose
    listed PID disappears or whose identity does not stabilize is discarded and retried from a
-   fresh `/proc` PID list at most three times. An incomplete census never becomes an empty
-   snapshot; persistent permission or malformed identity failures, live or unclassified writers,
-   and controller changes still refuse without proof. The proof still requires two complete, stable
-   snapshots with the real controller identity.
+   fresh `/proc` PID list: at most 20 attempts, 0.25 seconds apart, so a burst of processes
+   exiting after the writer stop delays the proof instead of refusing the deploy. An incomplete
+   census never becomes an empty snapshot; persistent permission or malformed identity failures,
+   live or unclassified writers, and controller changes still refuse without proof. The proof
+   still requires two complete, stable snapshots with the real controller identity.
 3. `principal-cutover` performs the floor and role stages in one runtime process. It requires
    the lease in `proved` phase for this channel and nonce, consumes the quiescence proof plus
    the drained legacy-owner inventory, enumerates `docker-compose.yaml` (failing closed on any

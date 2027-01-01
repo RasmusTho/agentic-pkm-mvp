@@ -201,9 +201,9 @@ approved effect through the existing `issue-to-code`, `publish-pr`, and
 `verification-and-closure` owners and their fresh gates.
 
 The command is intentionally Codex-only and serial. It is the simplest executable bridge from the
-existing context-pack planner, not a second durable orchestrator. DDO-04's provider-neutral
-`WorkerRuntimePort` must replace or absorb it before provider-neutral lifecycle control, reattachment,
-retry, or crash recovery is claimed.
+existing context-pack planner, not a second durable orchestrator. The retired DDO-04 worker adapter
+provided no live recovery path. Any claim of provider-neutral lifecycle control, reattachment,
+retry or crash recovery requires evidence from the running worker itself.
 
 ```yaml
 subagent_handoff_receipt:

@@ -168,7 +168,7 @@ procedure is owned by
 These are repository bindings, not live installation or KMA-06 acceptance evidence.
 
 The MARR-only `typesafe.api-key` repository binding resolves the exact
-`dev/typesafe.api-key` identity from the existing non-prod BWS project through the `non-prod-reader`
+`shared/typesafe.api-key` identity from the existing non-prod BWS project through the `non-prod-reader`
 identity. The supported normal admin writer reads pre-state and writes this project through
 Demerzel's designated controller under the accepted #5667 model; the same-user residual above
 remains explicit. The non-prod and prod reader project scope is an accepted

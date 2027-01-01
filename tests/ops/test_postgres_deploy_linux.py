@@ -800,3 +800,107 @@ def test_native_listener_comment_only_requires_literal_for_cutover(tmp_path, cha
     _validate_deploy_channel_settings(config, principal_cutover=False)
     with pytest.raises(PostgresDeployError):
         _validate_deploy_channel_settings(config, principal_cutover=True)
+
+
+def _image_cleanup_harness(tmp_path, monkeypatch, *, channel="dev", automatic=True):
+    """Drive the real activation with a fake Docker that holds images 1-4.
+
+    1 runs the new version, 2 belongs to a stopped container, 3 is unused and
+    4 is unused but Docker refuses to delete it.
+    """
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.postgres_deploy import DeployJournal
+
+    (tmp_path / "config/deploy").mkdir(parents=True)
+    journal = DeployJournal(tmp_path / "journal", channel)
+    operation_id = str(uuid4())
+    for stage in ("prepared", "preflighted", "materialized", "activating"):
+        journal.write(operation_id, stage)
+    source = tmp_path / "secret-handles"
+    source.mkdir()
+    effects = LinuxEffects(SimpleNamespace(channel=channel, root=tmp_path, journal=journal, source_directory=source))
+    effects.source = SimpleNamespace(verify=lambda: None)
+    effects.environment = lambda: {"HOST_SECRET_PROVIDER": "bws"}
+    effects.active_consumers = tuple(DATABASE_CONSUMERS)
+    effects.consumer_values = {
+        name: {} for name in ("heimdal-api-ingress", "heimdal-capture-watch", "heimdal-raw-migrate")
+    }
+    plan = DeployPlan(channel, "a" * 40, tuple(DATABASE_CONSUMERS.values()), tuple(DATABASE_CONSUMERS),
+                      image_digest="sha256:" + "9" * 64, automatic=automatic)
+    images = {number: f"sha256:{number:064x}" for number in (1, 2, 3, 4)}
+    state = {"images": set(images.values()), "used": [images[1], images[1], images[2]], "fails": ""}
+    calls: list[list[str]] = []
+    messages: list[bytes] = []
+
+    def command(argv, **_options):
+        calls.append(argv)
+        step = argv[0] if argv[0] == "bash" else " ".join(argv[1:3])
+        if step == state["fails"]:
+            raise PostgresDeployError()
+        if step == "image ls":
+            assert "reference=ghcr.io/rasmustho/pkm-app" in argv
+            return "\n".join(state["images"])
+        if step == "ps --all":
+            return "\n".join(f"container-{number}" for number in range(len(state["used"])))
+        if step == "container inspect":
+            return "\n".join(state["used"])
+        if step == "image rm":
+            assert "--force" not in argv and "-f" not in argv
+            if argv[-1] == images[4]:
+                raise PostgresDeployError()
+            state["images"].remove(argv[-1])
+        return ""
+
+    monkeypatch.setattr(linux, "_command", command)
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", messages.append)
+
+    def deploy():
+        with effects.channel_lock():
+            effects.activate(plan)
+
+    return deploy, images, state, calls, messages
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_successful_deploy_removes_only_unused_images(tmp_path, monkeypatch, channel):
+    deploy, images, state, calls, messages = _image_cleanup_harness(tmp_path, monkeypatch, channel=channel)
+    deploy()
+    assert state["images"] == {images[1], images[2], images[4]}
+    assert calls[0][0] == "bash", "cleanup must come after the deploy"
+    assert len(messages) == 1 and b"unused app images removed: removed=1 refused=1" in messages[0]
+
+
+def test_failed_deploy_removes_no_image(tmp_path, monkeypatch):
+    deploy, images, state, calls, _messages = _image_cleanup_harness(tmp_path, monkeypatch)
+    state["fails"] = "bash"
+    with pytest.raises(PostgresDeployError):
+        deploy()
+    assert state["images"] == set(images.values()) and len(calls) == 1
+
+
+@pytest.mark.parametrize("fails", ["image ls", "ps --all", "container inspect"])
+def test_image_cleanup_failure_never_fails_the_deploy(tmp_path, monkeypatch, fails):
+    deploy, images, state, _calls, messages = _image_cleanup_harness(tmp_path, monkeypatch)
+    state["fails"] = fails
+    deploy()
+    assert state["images"] == set(images.values())
+    assert b"cleanup skipped: reason=image_inventory_unavailable" in messages[0]
+
+
+def test_image_cleanup_needs_proof_of_the_running_image(tmp_path, monkeypatch):
+    deploy, images, state, _calls, messages = _image_cleanup_harness(tmp_path, monkeypatch)
+    state["used"] = ["sha256:" + "f" * 64]
+    deploy()
+    assert state["images"] == set(images.values())
+    assert b"reason=running_image_unproven" in messages[0]
+
+
+@pytest.mark.parametrize("channel,automatic", [("dev", False), ("test", False), ("prod", False)])
+def test_manual_and_prod_deploys_keep_their_images(tmp_path, monkeypatch, channel, automatic):
+    deploy, images, state, calls, messages = _image_cleanup_harness(
+        tmp_path, monkeypatch, channel=channel, automatic=automatic)
+    deploy()
+    assert state["images"] == set(images.values()) and len(calls) == 1 and messages == []

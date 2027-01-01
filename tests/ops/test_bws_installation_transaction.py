@@ -4563,17 +4563,44 @@ def test_idle_supervisor_profile_loads_every_lazy_journal_module(channel):
     assert result.stdout.strip() == "[]"
 
 
-def _retirement_manifest_case(monkeypatch, tmp_path, channel, fault=None):
+_RETIREMENTS = [
+    ("_RETIRED_6862",), ("_RETIRED_7122",), ("_RETIRED_7150",),
+    ("_RETIRED_7122", "_RETIRED_7150"), ("_RETIRED_6862", "_RETIRED_7122", "_RETIRED_7150"),
+]
+
+
+def _retirement_manifest_case(monkeypatch, tmp_path, channel, fault=None, sets=("_RETIRED_6862",)):
     control = importlib.import_module("app.ops.bws_control_installation")
     # Pin the path/digest pairs generated from 7efe12f4e (the parent of #6862).
     assert len(control._RETIRED_6862) == 17
     assert hashlib.sha256(repr(sorted(control._RETIRED_6862.items())).encode()).hexdigest() == (
         "7a6d94392ffac7c0fefa064713648f8f3cdccf9fbf669145fc26d254265d51c8"
     )
+    # Read from 2318505df (the parent of #7122).
+    assert control._RETIRED_7122 == {
+        "app/builderops/delivery_plan_compiler.py":
+            "5ff72b0f98432dc1a89b598156445465e05ff0856a9706a34c80b5e4038bba74",
+        "app/builderops/delivery_reducer.py":
+            "e063afec4c7d269c30ee2b8df061622a70e49a904c8b9fb06c75cf6b0920ee71",
+        "app/builderops/delivery_runner.py":
+            "625329d3dcf501df056fbb27e7c44ddcfcbd36b38cb50cc3457dcc01276bbc7c",
+    }
+    # Read from b20e38093 (the parent of #7150).
+    assert control._RETIRED_7150 == {
+        "app/api/_shim_helpers.py": "279f0922899cecc45e1e930449bb324e1b355ee203eae23ac5b85e5d7b8750f8",
+        "app/index/main.py": "5c1a71b741afb5d92b19cac314090a8cf1b50aa46984a3e135a21e385b2d2e61",
+        "app/search/cosine.py": "9b52153217f4e916044f48dc39fd3dfa563b3298ce775bfe3317783f8602d00f",
+        "app/tracing.py": "eb9bb6d69dc83adf0cba1e59b57c328c6042a670038cfef0276a52b95e6f60af",
+    }
     fixture = _empty_control_manifest_case(monkeypatch, tmp_path, channel=channel)
-    originals = {p: f"# synthetic {i}\n".encode() for i, p in enumerate(control._RETIRED_6862)}
-    monkeypatch.setattr(control, "_RETIRED_6862", {p: transaction._sha(v) for p, v in originals.items()})
-    first = next(iter(originals))
+    originals = {}
+    for group in sets:
+        added = {p: f"# synthetic {group} {i}\n".encode() for i, p in enumerate(getattr(control, group))}
+        monkeypatch.setattr(control, group, {p: transaction._sha(v) for p, v in added.items()})
+        originals.update(added)
+    # The last file belongs to the newest set, so a fault there also covers a
+    # complete first set next to a broken second one.
+    first = list(originals)[-1]
     for name, data in originals.items():
         if fault == "partial" and name == first:
             continue
@@ -4593,8 +4620,9 @@ def _retirement_manifest_case(monkeypatch, tmp_path, channel, fault=None):
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
 @pytest.mark.parametrize("fault", [None, "partial", "extra", "mode", "bytes", "control", "candidate"])
-def test_source_manifest_limits_retirement_to_6862(monkeypatch, tmp_path, channel, fault):
-    fixture, originals = _retirement_manifest_case(monkeypatch, tmp_path, channel, fault)
+@pytest.mark.parametrize("sets", _RETIREMENTS)
+def test_source_manifest_limits_retirement_to_pinned_sets(monkeypatch, tmp_path, channel, fault, sets):
+    fixture, originals = _retirement_manifest_case(monkeypatch, tmp_path, channel, fault, sets)
     if fault:
         with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
             fixture.invoke()
@@ -4612,9 +4640,10 @@ def test_source_manifest_limits_retirement_to_6862(monkeypatch, tmp_path, channe
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
 @pytest.mark.parametrize("stop_error", [False, True])
-def test_retirement_follows_verified_supervisor_stop(monkeypatch, secure_tmp_path, channel, stop_error):
+@pytest.mark.parametrize("sets", _RETIREMENTS)
+def test_retirement_follows_verified_supervisor_stop(monkeypatch, secure_tmp_path, channel, stop_error, sets):
     control = importlib.import_module("app.ops.bws_control_installation")
-    fixture, originals = _retirement_manifest_case(monkeypatch, secure_tmp_path, channel)
+    fixture, originals = _retirement_manifest_case(monkeypatch, secure_tmp_path, channel, sets=sets)
     fixture.config.journal = object()
     request, ports, admission, service, events, _, _ = _transaction_fixture(
         channel=channel, config_override=fixture.config, stop_old_error=stop_error,
@@ -4675,7 +4704,8 @@ def test_retirement_follows_verified_supervisor_stop(monkeypatch, secure_tmp_pat
         assert events.count("checked_disk_profile") >= 2
 
 
-def test_retirement_refuses_directory_at_original_path(tmp_path):
+@pytest.mark.parametrize("path", ["app/capture/writer.py", "app/builderops/delivery_runner.py", "app/tracing.py"])
+def test_retirement_refuses_directory_at_original_path(tmp_path, path):
     # A non-Python child would otherwise hide the collision from the Python inventory.
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], env=transaction._git_environment())
@@ -4687,7 +4717,7 @@ def test_retirement_refuses_directory_at_original_path(tmp_path):
     git("add", "app", "scripts")
     tree = git("write-tree").decode().strip()
     assert set(transaction._git_source_files(tmp_path, tree)) == {"app/__init__.py", "scripts/__init__.py"}
-    occupied = tmp_path / "app/capture/writer.py"
+    occupied = tmp_path / path
     occupied.mkdir(parents=True)
     (occupied / "data.txt").write_bytes(b"synthetic")
     git("add", "app")

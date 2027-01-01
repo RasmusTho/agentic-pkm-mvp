@@ -288,6 +288,16 @@ class LocalOperatorPrincipalRecord:
             revision=self.revision,
         )
 
+    def principal_for_admitted_agent(self) -> PrincipalContext:
+        """The delegated role, acting for an agent admitted through SSO (ADR-0072)."""
+
+        return PrincipalContext(
+            principal_id=self.local_operator_role_id,
+            principal_kind="delegated_operator_role",
+            subject="agent_sso_token",
+            revision=self.revision,
+        )
+
     def additional_principal(self, role_id: str, subject: AuthSubject) -> PrincipalContext:
         for role in self.additional_roles:
             if role.role_id == role_id:

@@ -21,7 +21,7 @@ import yaml
 
 from app.ops.postgres_deploy import DeployJournal, DeployPlan, PostgresDeployError
 from app.ops.heavy_acceptance import PROFILE_VERSION as HEAVY_PROFILE
-from app.ops.pg_acceptance import MINIMUM_SELECTED, identity
+from app.ops.pg_acceptance import C2_PROFILE, MINIMUM_SELECTED, V1_PROFILE, V2_PROFILE, identity
 from scripts import postmerge_dev_test as driver
 from scripts import postmerge_channel_bug as channel_bug
 
@@ -115,12 +115,12 @@ def test_rerun_artifact_is_bound_to_the_actual_successful_image_job(monkeypatch)
     old, old_raw = _artifact(proof)
     current, current_raw = _artifact({**proof, 'run_id': 123, 'run_attempt': 2})
     current.update(id=789, name=f'app-image-tts-engine-proof-{SHA}-attempt-2')
-    jobs = [{'name': driver.BUILD_JOB, 'run_id': 123, 'run_attempt': attempt,
-             'status': 'completed', 'conclusion': 'success'} for attempt in (1, 2)]
+    jobs = [{'name': name, 'run_id': 123, 'run_attempt': attempt, 'status': 'completed', 'conclusion': 'success'}
+            for attempt in (1, 2) for name in (driver.BUILD_JOB, driver.PRODUCT_PG_JOB)]
     responses = {
         f'repos/{driver.REPOSITORY}/actions/runs/123': json.dumps(run).encode(),
         f'repos/{driver.REPOSITORY}/actions/runs/123/jobs?filter=all&per_page=100':
-            json.dumps({'total_count': 2, 'jobs': jobs}).encode(),
+            json.dumps({'total_count': 4, 'jobs': jobs}).encode(),
         f'repos/{driver.REPOSITORY}/actions/runs/123/artifacts?per_page=100':
             json.dumps({'total_count': 2, 'artifacts': [old, current]}).encode(),
         f'repos/{driver.REPOSITORY}/actions/artifacts/789/zip': current_raw,
@@ -138,8 +138,64 @@ def test_rerun_artifact_is_bound_to_the_actual_successful_image_job(monkeypatch)
     # Rerunning only a different failed job reuses the authenticated successful
     # image job's first-attempt proof, without requiring another image build.
     responses[f'repos/{driver.REPOSITORY}/actions/runs/123/jobs?filter=all&per_page=100'] = json.dumps(
-        {'total_count': 1, 'jobs': jobs[:1]}).encode()
+        {'total_count': 2, 'jobs': jobs[:2]}).encode()
     assert driver.load_candidate(123) == driver.Candidate(SHA, DIGEST, 123, 2, 456)
+
+
+def _job(name, attempt, conclusion='success'):
+    return {'name': name, 'run_id': 123, 'run_attempt': attempt, 'conclusion': conclusion,
+            'status': 'in_progress' if conclusion is None else 'completed'}
+
+
+@pytest.mark.parametrize('pg_jobs,accepted', [
+    ([_job(driver.PRODUCT_PG_JOB, 2)], True),
+    # Only the failed job was rerun, against the digest that the first attempt pushed.
+    ([_job(driver.PRODUCT_PG_JOB, 2, 'failure'), _job(driver.PRODUCT_PG_JOB, 3)], True),
+    ([], False),
+    ([_job(driver.PRODUCT_PG_JOB, 2, 'failure')], False),
+    ([_job(driver.PRODUCT_PG_JOB, 2, 'skipped')], False),
+    ([_job(driver.PRODUCT_PG_JOB, 2, 'cancelled')], False),
+    ([_job(driver.PRODUCT_PG_JOB, 2, None)], False),
+    ([_job(driver.PRODUCT_PG_JOB, 1), _job(driver.PRODUCT_PG_JOB, 2, 'failure')], False),
+    ([_job(driver.PRODUCT_PG_JOB, 1)], False),  # it proved the image of an earlier attempt
+    ([_job(driver.PRODUCT_PG_JOB, 2), _job(driver.PRODUCT_PG_JOB, 2)], False),
+    ([{**_job(driver.PRODUCT_PG_JOB, 2), 'run_id': 999}], False),
+])
+def test_new_candidate_requires_the_product_pg_job(tmp_path, monkeypatch, pg_jobs, accepted):
+    run, proof = _build()
+    run['run_attempt'] = 3
+    metadata, raw = _artifact({**proof, 'run_id': 123, 'run_attempt': 2})
+    metadata['name'] = f'app-image-tts-engine-proof-{SHA}-attempt-2'
+    jobs = [_job(driver.BUILD_JOB, 1), _job(driver.BUILD_JOB, 2), *pg_jobs]
+    prefix = f'repos/{driver.REPOSITORY}/actions/'
+    responses = {
+        prefix + 'runs/123': json.dumps(run).encode(),
+        prefix + 'runs/123/attempts/3': json.dumps(run).encode(),
+        prefix + 'runs/123/jobs?filter=all&per_page=100': json.dumps(
+            {'total_count': len(jobs), 'jobs': jobs}).encode(),
+        prefix + 'runs/123/artifacts?per_page=100': json.dumps({'total_count': 1, 'artifacts': [metadata]}).encode(),
+        prefix + 'artifacts/456/zip': raw,
+    }
+    monkeypatch.setattr(driver, '_github', lambda path: responses[path])
+    candidate, deployed = driver.Candidate(SHA, DIGEST, 123, 3, 456), []
+
+    def deploy(channel, received):
+        deployed.append((channel, received))
+        return _native_receipt(channel, received)
+
+    def tick():
+        # The default loader, as the installed controller runs it.
+        return driver.poll(tmp_path / 'state', build=lambda: 123, current_main=lambda: SHA, deploy=deploy)
+
+    (tmp_path / 'state').mkdir(mode=0o700)
+    if accepted:
+        assert tick() == 0 and deployed == [('dev', candidate)]
+    else:
+        with pytest.raises(driver.CandidateRefused, match='product_pg_not_passed'):
+            tick()
+        assert deployed == []
+    # An admitted candidate stays readable; builds from before #6806 have no such job.
+    assert driver.load_candidate(123, run_attempt=3) == candidate
 
 
 @pytest.mark.parametrize('field,value', [('run_id', 999), ('run_attempt', 1), ('run_attempt', True)])
@@ -1396,6 +1452,60 @@ def test_green_candidate_closes_channel_bug(tmp_path, channel_github, channel):
 
 
 
+def _retained_receipt(channel, candidate, known):
+    receipt = _native_receipt(channel, candidate)
+    receipt['pg_acceptance'].update(profile_version=known.version, selection_hash=known.selection_hash,
+                                    selected=known.minimum_selected, passed=known.minimum_selected)
+    return receipt
+
+
+@pytest.mark.parametrize('channel', ['dev', 'test'])
+@pytest.mark.parametrize('known,accepted', [(V1_PROFILE, True), (V2_PROFILE, True), (C2_PROFILE, False)])
+def test_actions_reads_the_receipts_of_an_installed_older_supervisor(channel, known, accepted):
+    # Actions runs main at once; the installed controller and supervisors stay on v1 or v2.
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+    receipt = _retained_receipt(channel, candidate, known)
+    pg = receipt['pg_acceptance']
+    check = lambda value: driver._require_recorded_pass(  # noqa: E731
+        value, candidate.sha, candidate.digest, channel, candidate.operation_id(channel))
+    if not accepted:
+        with pytest.raises(Exception):
+            check(pg)
+        return
+    check(pg)
+    below = known.minimum_selected - 1
+    for change in ({'selected': below, 'passed': below}, {'passed': below}, {'source_sha': 'c' * 40},
+                   {'image_digest': 'sha256:' + 'c' * 64}, {'selection_hash': '0' * 64},
+                   {'profile_version': 'channel-pg.v1'}):
+        with pytest.raises(Exception):
+            check({**pg, **change})
+
+
+def test_replaced_tooling_keeps_a_finished_v1_test_stage_green_but_never_promotes_v1_dev(tmp_path):
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+
+    def tick(channel):
+        directory = tmp_path / channel
+        directory.mkdir()
+        path = directory / 'postmerge-dev-test.json'
+        assert _poll_channel(directory, candidate) == 0
+        stored = json.loads(path.read_text())
+        assert (stored['phase'], stored['channel']) == ('passed', 'test')
+        stored.update(channel=channel, outcome={**stored['outcome'],
+                      **_retained_receipt(channel, candidate, V1_PROFILE)})
+        path.write_text(json.dumps(stored))
+        calls, alerts = [], []
+        driver.poll(directory, build=lambda: candidate.run_id, load=lambda _: candidate,
+                    current_main=lambda: SHA, alert=alerts.append, deploy=lambda *args: calls.append(args))
+        stored = json.loads(path.read_text())
+        return stored['phase'], stored['outcome'].get('reason'), calls, [a['verdict'] for a in alerts]
+
+    phase, reason, calls, verdicts = tick('test')
+    assert (phase, reason, calls) == ('passed', None, []) and 'failed' not in verdicts
+    phase, reason, calls, _verdicts = tick('dev')
+    assert (phase, reason, calls) == ('failed', 'pg_profile_missing_or_mismatched', [])
+
+
 def test_heavy_verdict_reaches_trusted_channel_consumer_without_premature_green(tmp_path, channel_github):
     github = channel_github
     good = github.add(driver.Candidate('1' * 40, DIGEST, 122, 1, 455))
@@ -1802,7 +1912,7 @@ def test_channel_bug_real_loader_reuses_earlier_image_attempt(tmp_path, channel_
     responses = {
         prefix + '/actions/runs/123': json.dumps(run).encode(),
         prefix + '/actions/runs/123/jobs?filter=all&per_page=100':
-            json.dumps({'total_count': 1, 'jobs': [image_job]}).encode(),
+            json.dumps({'total_count': 2, 'jobs': [image_job, {**image_job, 'name': driver.PRODUCT_PG_JOB}]}).encode(),
         prefix + '/actions/runs/123/artifacts?per_page=100':
             json.dumps({'total_count': 1, 'artifacts': [metadata]}).encode(),
         prefix + '/actions/artifacts/456/zip': archive,
@@ -2417,7 +2527,7 @@ def test_kill_switch_manual_entrypoint_honors_pause_and_read_only_admission(tmp_
     monkeypatch.setattr(driver, 'load_candidate', lambda *_: pytest.fail('paused manual deployment'))
     assert driver.main(['--source-run', '123', '--state-directory', str(tmp_path)]) == 0
     candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
-    monkeypatch.setattr(driver, 'load_candidate', lambda _: candidate)
+    monkeypatch.setattr(driver, 'load_candidate', lambda _, **__: candidate)
     assert driver.main(['--source-run', '123', '--admit-only']) == 0
     assert json.loads(capsys.readouterr().out.splitlines()[-1]) == asdict(candidate)
 
@@ -2540,7 +2650,7 @@ def test_startup_diagnostic_discovers_ancestor_pause_before_fresh_verdict(
     run = subprocess.run
     monkeypatch.setattr(liveness.subprocess, 'run', lambda command, **_: writes.append(command))
     candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
-    monkeypatch.setattr(driver, 'load_candidate', lambda _: candidate)
+    monkeypatch.setattr(driver, 'load_candidate', lambda _, **__: candidate)
     def admit(kind, payload, at):
         writes.clear()
         liveness.record_signal(kind, json.dumps(payload), repo=driver.REPOSITORY,
@@ -2715,7 +2825,7 @@ def test_startup_frontier_survives_clock_lag_and_fresh_verdicts(
     startup = admit('heartbeat', failure_payload, floor + timedelta(seconds=1))
     normal = admit('heartbeat', normal_payload, floor + timedelta(seconds=3))
     candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
-    monkeypatch.setattr(driver, 'load_candidate', lambda _: candidate)
+    monkeypatch.setattr(driver, 'load_candidate', lambda _, **__: candidate)
     build = {**_build()[0], 'created_at': (floor - timedelta(hours=2)).isoformat(),
              'completed_at': (floor - timedelta(hours=1)).isoformat()}
     verdicts = []

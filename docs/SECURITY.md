@@ -64,7 +64,9 @@ Shipped mapping — `app/instance/local_operator_principal.py`, `app/auth.py`:
   the raw key never reaches durable state, a log, a receipt, or a cache key), and
   `remote_mcp_grant` (ADR-0070: established only by the separate remote MCP ingress after it
   verified the host grant; bound only by the governed `principal-add-subject` command, never by
-  bootstrap or cutover). A proxy,
+  bootstrap or cutover). A fifth subject, `agent_sso_token` (ADR-0072), is established only after
+  the runtime verified an agent's token and found the agent on the host-owned list for that same
+  request. It acts for the same role but is never stored in the role record. A proxy,
   forwarding, or client header can claim none of them; `resolve_auth_subject` and
   `require_loopback_or_api_key` share one decision path so the admitting subject and the
   admission decision cannot diverge.
@@ -171,7 +173,101 @@ Current implementation:
   loopback or is listed in the opt-in `COMPANION_TRUSTED_PROXY_HOSTS` allowlist, so a configured
   same-host docker-bridge gateway can preserve loopback-local operation without letting arbitrary
   callers spoof loopback.
+- agent sign-in with SSO access tokens (ADR-0072) is implemented in `app/api/agent_sso.py` and is off
+  unless `MIMER_AGENT_SSO_CONFIG_PATH` names a host-owned file; see the next section
 - rate limiting is implemented via `slowapi` where routers apply explicit limit decorators
+
+### Agent sign-in with SSO tokens (ADR-0072)
+
+The sign-in service says *who* an agent is. The runtime decides what the agent may do.
+
+- **Off by default.** Without `MIMER_AGENT_SSO_CONFIG_PATH`, an `Authorization` header is ignored and
+  loopback and API-key behaviour is unchanged. No channel sets the variable yet; enabling it in a
+  channel is a separate rollout.
+- **Configuration.** One JSON file, owned by the runtime user with mode 0600:
+  `schema` (`mimer_agent_sso.v1`), `channel` (`dev`, `test` or `prod`; must match the running channel),
+  `issuer`, `audience`, `jwks_url` (both URLs `https`), and `agents`, a list of
+  `{subject, name, scopes}`. `subject` is the stable subject from the provider, never a name or
+  e-mail. `name` is the runtime's own label for logs and receipts. Real values stay on the host, not in
+  this repository.
+- **A presented token is always judged.** An invalid token gets 401, a valid token for an unlisted
+  agent or an ungranted route gets 403, and a token that cannot be checked gets 503. None of them
+  falls back to loopback or the API key in the same request.
+- **Checks.** Asymmetric signature (RS256, ES256, ES384, ES512; RSA keys of at least 2048 bits), exact
+  issuer, exactly this channel's audience, expiry, and a lifetime of at most 10 minutes. The accepted
+  clock difference is 60 seconds.
+- **Outage.** Signing keys are cached and refreshed every 5 minutes. If the sign-in service is down,
+  cached keys keep working for at most one hour; after that agent tokens get 503. Keys are downloaded
+  in a thread of their own, one download at a time, so requests without a token never wait for the
+  service, even if a download hangs, and the owner cannot be locked out.
+- **Revocation.** The agent list is read on every request. Removing an agent from the file refuses its
+  next request, also when the sign-in service is down.
+- **Scopes.** `SCOPE_ROUTES` in `app/api/agent_sso.py` is the complete list of routes that an agent
+  can reach (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 4). Local administration refuses an
+  agent, whatever address it calls from.
+- **Attribution.** Admissions are logged with the agent name. Refusals are logged with a reason, and
+  with the agent name once the agent is identified. Token material is never logged. A capture's `capture.inbox.appended` event names the agent.
+- **What this does not do.** Routes that need no authentication today still need none. A token
+  identifies and restricts the agent that presents it; it does not stop a caller that presents none
+  (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 9, F2).
+
+### Owner sign-in to remote MCP with SSO tokens (ADR-0072)
+
+The remote MCP server can use one SSO provider as its authorization server instead of its embedded one
+(ADR-0070). The token checks, key cache and outage behaviour are the ones above, from the shared
+`app/middleware/sso_tokens.py`.
+
+- **Off by default, one mode at a time.** The embedded server is used unless the server's OAuth config
+  has an `sso` setting. No channel has it. The setting is read at startup, so a change needs a restart
+  of `remote-mcp` and `remote-consent`.
+- **Setting.** `python -m app.remote_mcp.oauth use-sso` writes `issuer`, `jwks_url` (both `https`),
+  `audience` and `owner_subject`, and `use-embedded` removes them. `audience` is the connector's own
+  client ID in SSO; the provider is used for nothing else, and each channel has its own. An incomplete
+  setting stops startup and never falls back. An image from before this mode refuses the changed
+  config, so an image rollback needs `use-embedded` first. Both commands also repair an incomplete
+  setting; every other field must still be valid. `provision` refuses to replace an existing config
+  that is damaged or has the setting.
+- **Provider requirements.** Access tokens live at most 10 minutes. Refresh is between Claude and SSO.
+- **Who gets in.** Only `owner_subject`. Any other correctly signed identity gets 403, an invalid token
+  gets 401 with a pointer to SSO, and a token that cannot be checked gets 503.
+- **What is served.** The protected resource document names SSO. The embedded token, metadata and
+  consent routes answer 404.
+- **Revocation.** The runtime grant is read on every request and is still the authoritative stop.
+  **An SSO session does not end when a grant is replaced**, unlike embedded tokens. After a suspected
+  leak: revoke the grant, end the owner's session and tokens for the connector in SSO, wait 11 minutes
+  so that issued tokens expire (10 minutes plus the clock tolerance), and only then issue a new grant.
+- **Outage.** When SSO is down, the connector is refused once its token or the cached keys expire. Local
+  access does not depend on it.
+- **Return.** `use-embedded` and a restart restore the embedded server with its client and token records.
+  The connector in Claude must be set up again for the server it then points to.
+
+### Agent sign-in to BuilderOps with SSO tokens (ADR-0072)
+
+The BuilderOps control plane can admit agents with SSO tokens beside its credential manifest. The token
+checks, key cache and outage behaviour are the ones above, from the shared
+`app/middleware/sso_tokens.py`.
+
+- **Off by default.** SSO is on only when `BUILDEROPS_AGENT_SSO_CONFIG_FILE` names a host-owned file. No
+  deployment sets it yet. Turning it on also needs the file mounted read-only in the API container; that
+  is part of the rollout.
+- **Configuration.** One JSON file: `schema` (`builderops_agent_sso.v1`), `issuer`, `audience`,
+  `jwks_url`, and `agents`, a list of `{subject, id, principal, scopes, repositories}`. Optional
+  `all_repositories` and `principal_kind` (`agent` or `service`) follow the manifest's rules. The provider
+  must be used for BuilderOps only.
+- **File access.** The list holds no secrets, but it grants access. Only the host administrator may be
+  able to write to it; the service does not check the file mode.
+- **Agents only.** The whole list is refused if an entry is a person, uses a person's principal, reuses a
+  manifest credential's `id` (also a revoked one), or asks for `owner_outcomes:confirm`, `issue_delivery:approve` or
+  `inquiries:approve`.
+- **Answers.** 401 for an invalid token, 403 for an unlisted agent or a missing scope or repository, and
+  503 when the list is unusable or the token cannot be checked. A refused token is not tried any other way.
+- **Emergency access.** Manifest credentials are checked first and never depend on SSO or its list. Keep at
+  least one working operator credential there, with a principal that no agent uses, because the rate limit
+  is per principal.
+- **Revocation.** Remove the agent from the list. Its next request is refused, also when SSO is down.
+- **Rollback.** Unset the variable and restart the API. The manifest is unchanged by SSO.
+- **Durable content.** While SSO is on, text that contains a signed token is refused like any other
+  credential.
 
 Current configuration surface:
 - `API_KEY`
@@ -227,7 +323,7 @@ Delegated background-runtime role (MVR-06A, #3863, shipped):
 
 BuilderOps independent control-plane contract (#3790):
 - BuilderOps does not inherit Product `API_KEY`, loopback bypass, or Companion proxy trust. Its
-  independent service requires a bearer credential on health, status, metrics, record, and lease
+  independent service requires a bearer credential (or, when enabled, an admitted agent's SSO token) on health, status, metrics, record, and lease
   routes even when the caller is on the tailnet or loopback.
 - The server-side credential manifest carries scope, revocation/rotation metadata, a non-secret
   SHA-256 verifier, bounded token length, and references only. Token length permits verifier-only

@@ -14,6 +14,8 @@ capability_rationale: "PostgreSQL authority, concurrency, idempotency, receipt l
 
 # Admit Opaque Temporal-Intention Lifecycle Evidence
 
+> Closed as not planned with [the parent plan](README.md) (#4375). The original task and verification steps below are historical.
+
 ## Purpose
 
 Implement the first and only currently specified runtime slice: registry-backed, content-free
