@@ -211,6 +211,34 @@ The sign-in service says *who* an agent is. The runtime decides what the agent m
   identifies and restricts the agent that presents it; it does not stop a caller that presents none
   (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 9, F2).
 
+### Owner sign-in to remote MCP with SSO tokens (ADR-0072)
+
+The remote MCP server can use one SSO provider as its authorization server instead of its embedded one
+(ADR-0070). The token checks, key cache and outage behaviour are the ones above, from the shared
+`app/middleware/sso_tokens.py`.
+
+- **Off by default, one mode at a time.** The embedded server is used unless the server's OAuth config
+  has an `sso` setting. No channel has it. The setting is read at startup, so a change needs a restart
+  of `remote-mcp` and `remote-consent`.
+- **Setting.** `python -m app.remote_mcp.oauth use-sso` writes `issuer`, `jwks_url` (both `https`),
+  `audience` and `owner_subject`, and `use-embedded` removes them. `audience` is the connector's own
+  client ID in SSO; the provider is used for nothing else, and each channel has its own. An incomplete
+  setting stops startup and never falls back. An image from before this mode refuses the changed
+  config, so an image rollback needs `use-embedded` first.
+- **Provider requirements.** Access tokens live at most 10 minutes. Refresh is between Claude and SSO.
+- **Who gets in.** Only `owner_subject`. Any other correctly signed identity gets 403, an invalid token
+  gets 401 with a pointer to SSO, and a token that cannot be checked gets 503.
+- **What is served.** The protected resource document names SSO. The embedded token, metadata and
+  consent routes answer 404.
+- **Revocation.** The runtime grant is read on every request and is still the authoritative stop.
+  **An SSO session does not end when a grant is replaced**, unlike embedded tokens. After a suspected
+  leak: revoke the grant, end the owner's session and tokens for the connector in SSO, wait 11 minutes
+  so that issued tokens expire (10 minutes plus the clock tolerance), and only then issue a new grant.
+- **Outage.** When SSO is down, the connector is refused once its token or the cached keys expire. Local
+  access does not depend on it.
+- **Return.** `use-embedded` and a restart restore the embedded server with its client and token records.
+  The connector in Claude must be set up again for the server it then points to.
+
 ### Agent sign-in to BuilderOps with SSO tokens (ADR-0072)
 
 The BuilderOps control plane can admit agents with SSO tokens beside its credential manifest. The token

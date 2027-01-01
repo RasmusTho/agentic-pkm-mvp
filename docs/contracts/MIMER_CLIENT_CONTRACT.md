@@ -96,6 +96,9 @@ connector. It does not change the stdio sidecar above.
   - **Entrypoint:** `app/remote_mcp/entrypoint.py`. It puts a bearer gate in front of a stateless
     Streamable HTTP endpoint that uses the SDK's DNS-rebinding protection. It reaches the runtime only
     through the ingress Unix socket and refuses any TCP API address.
+  - **SSO mode (ADR-0072 §7, #7158):** `app/remote_mcp/sso.py`, off by default. One SSO provider replaces
+    the embedded OAuth server, and only the owner's token for this connector is admitted. The grant,
+    ingress, tools and vault binding are unchanged (`docs/SECURITY.md`).
   - **Owner tooling:** owner CLIs issue and revoke the grant and provision the client, writing secrets
     to owner-only files.
   - **Role record binding (#6684, #6691):** the remote subject is bound with

@@ -23,6 +23,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 
@@ -31,7 +32,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from app.remote_mcp.oauth import REDIRECT_URI, AuthorizationServer, OAuthError
+from app.remote_mcp.oauth import REDIRECT_URI, AuthorizationServer, OAuthConfig, OAuthError
 
 logger = logging.getLogger("mimer.remote_oauth")
 
@@ -157,34 +158,36 @@ def public_app(server: AuthorizationServer) -> Starlette:
     return Starlette(routes=public_routes(server))
 
 
+def _metadata_endpoint(
+    name: str, document: Callable[[], dict[str, object]]
+) -> Callable[[Request], Awaitable[Response]]:
+    """One discovery document with its own budget, so noise on one cannot starve another."""
+
+    rate = SlidingWindow(PUBLIC_RATE_PER_MINUTE, 60)
+
+    async def endpoint(_request: Request) -> Response:
+        if rate.hit():
+            _log(name, "rate_limited", security=True)
+            return _too_many()
+        return JSONResponse(document())
+
+    return _traced(endpoint)
+
+
+def protected_resource_routes(document: Callable[[], dict[str, object]]) -> list[Route]:
+    """The discovery document that names the authorization server; served in both modes."""
+
+    endpoint = _metadata_endpoint("protected_resource", document)
+    path = "/.well-known/oauth-protected-resource"
+    return [Route(path, endpoint), Route(f"{path}/{{rest:path}}", endpoint)]
+
+
 def public_routes(server: AuthorizationServer) -> list[Route]:
     """Discovery metadata and the token endpoint (the MCP path is added by the entrypoint)."""
 
-    # One budget per endpoint, so noise on one discovery document cannot starve the other.
-    rate = {
-        name: SlidingWindow(PUBLIC_RATE_PER_MINUTE, 60)
-        for name in ("protected_resource", "authorization_server")
-    }
     unauthenticated = SlidingWindow(PUBLIC_RATE_PER_MINUTE, 60)
     authenticated = SlidingWindow(TOKEN_RATE_PER_MINUTE, 60)
     grant_failures = SlidingWindow(FAILED_TOKEN_ATTEMPTS_CAP, FAILED_TOKEN_WINDOW_SECONDS)
-
-    def limited(
-        name: str, handler: Callable[[Request], Awaitable[Response]]
-    ) -> Callable[[Request], Awaitable[Response]]:
-        async def endpoint(request: Request) -> Response:
-            if rate[name].hit():
-                _log(name, "rate_limited", security=True)
-                return _too_many()
-            return await handler(request)
-
-        return endpoint
-
-    async def protected_resource(_request: Request) -> Response:
-        return JSONResponse(server.protected_resource_metadata())
-
-    async def authorization_server(_request: Request) -> Response:
-        return JSONResponse(server.authorization_server_metadata())
 
     async def token(request: Request) -> Response:
         # Unauthenticated noise from the public internet must never lock out the client:
@@ -218,17 +221,10 @@ def public_routes(server: AuthorizationServer) -> list[Route]:
         return JSONResponse(issued, headers=_NO_STORE)
 
     return [
-        Route(
-            "/.well-known/oauth-protected-resource",
-            _traced(limited("protected_resource", protected_resource)),
-        ),
-        Route(
-            "/.well-known/oauth-protected-resource/{rest:path}",
-            _traced(limited("protected_resource", protected_resource)),
-        ),
+        *protected_resource_routes(server.protected_resource_metadata),
         Route(
             "/.well-known/oauth-authorization-server",
-            _traced(limited("authorization_server", authorization_server)),
+            _metadata_endpoint("authorization_server", server.authorization_server_metadata),
         ),
         Route("/oauth/token", _traced(token), methods=["POST"]),
     ]
@@ -366,12 +362,24 @@ def tailnet_app(server: AuthorizationServer) -> Starlette:
     )
 
 
+def surface_app(surface: str, config: OAuthConfig, config_path: Path | None = None) -> Starlette:
+    """The app of one listener. In SSO mode it serves nothing: SSO owns sign-in and consent.
+
+    The listener itself stays up, so the service keeps its health check and a return to the
+    embedded server needs only the setting and a restart.
+    """
+
+    if config.sso is not None:
+        return Starlette()
+    server = AuthorizationServer(config, config_path=config_path)
+    return public_app(server) if surface == "public" else tailnet_app(server)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one listener: ``--surface public|tailnet --port N | --uds PATH`` (never non-loopback)."""
 
     import argparse
     import os
-    from pathlib import Path
 
     import uvicorn
 
@@ -386,8 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.config is None:
         parser.error(f"--config or {CONFIG_PATH_ENV} is required")
-    server = AuthorizationServer(load_config(args.config), config_path=args.config)
-    app = public_app(server) if args.surface == "public" else tailnet_app(server)
+    app = surface_app(args.surface, load_config(args.config), args.config)
     if args.uds is not None:
         os.umask(0o077)
         uvicorn.run(app, uds=str(args.uds), access_log=False, log_level="warning")
@@ -400,4 +407,12 @@ if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
 
 
-__all__ = ["SlidingWindow", "owner_identity", "public_app", "public_routes", "tailnet_app"]
+__all__ = [
+    "SlidingWindow",
+    "owner_identity",
+    "protected_resource_routes",
+    "public_app",
+    "public_routes",
+    "surface_app",
+    "tailnet_app",
+]
