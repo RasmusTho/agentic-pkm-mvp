@@ -615,7 +615,9 @@ def test_existing_consumer_environment_grants_are_unchanged() -> None:
         (channel, consumer, secret)
         for channel in ("dev", "test", "prod")
         for consumer, secrets in {
-            "karakeep-service-web": {"karakeep.session-token", "karakeep.search-token"},
+            "karakeep-service-web": {
+                "karakeep.session-token", "karakeep.search-token", "karakeep.oauth-client-secret",
+            },
             "karakeep-service-search": {"karakeep.search-token"},
             "heimdal-karakeep-fetch": {"karakeep.api-key"},
             "karakeep-account-setup": {"karakeep.account-pass"},
@@ -630,6 +632,23 @@ def test_existing_consumer_environment_grants_are_unchanged() -> None:
     }
     assert "POSTGRES_PASSWORD" not in contract.child_bindings
     assert "DATABASE_PASSWORD" not in contract.child_bindings
+
+
+def test_karakeep_sso_secret_is_optional_and_web_only() -> None:
+    contract = load_host_secret_contract()
+    secret = "karakeep.oauth-client-secret"
+    for channel, project in (("dev", "non-prod"), ("test", "non-prod"), ("prod", "prod")):
+        assert contract.consumers_declared_for(channel=channel, secret=secret) == {"karakeep-service-web"}
+        assert contract.is_optional_for_consumer(
+            channel=channel, consumer="karakeep-service-web", secret=secret
+        )
+        assert contract.bws_identity(
+            channel=channel, consumer="karakeep-service-web", secret=secret
+        ) == (project, f"shared/{secret}")
+        for required in ("karakeep.session-token", "karakeep.search-token"):
+            assert not contract.is_optional_for_consumer(
+                channel=channel, consumer="karakeep-service-web", secret=required
+            )
 
 
 def test_postgres_password_contract_is_file_only_and_consumer_set_is_closed() -> None:

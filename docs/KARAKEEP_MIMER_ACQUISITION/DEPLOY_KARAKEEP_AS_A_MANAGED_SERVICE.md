@@ -46,7 +46,8 @@ Qualification remains an operational action outside Git. Preserve the existing c
 `qualification.json` and its accepted host-custody model described by the current #5667 receipt;
 do not attest executable confinement. On each target, install root-owned mode-0600
 `/etc/yggdrasil/karakeep/<channel>.json`, with exactly `channel`, `server_url`, `qualification_ref`,
-and `qualified_at`. The reference must be a redacted #3367 operations comment and the UTC ISO time
+and `qualified_at`, plus the optional `sso` object described under
+[Sign in with SSO](#sign-in-with-sso-optional-off-by-default). The reference must be a redacted #3367 operations comment and the UTC ISO time
 must be current (within 24 hours for a new installation/restart request). Record host/engine and
 control-checkout identities, SSH/sudo and reader readiness, port ownership, private forwarding
 qualification, selected credential status, and the scope of the authorization without endpoint or
@@ -57,12 +58,14 @@ manifest at the selected revision, project containers/volumes and exclusive loop
 for each simultaneous browser tunnel. Docker and Compose commands receive no reader credential.
 
 The finite BWS bindings in `config/secrets/host_secret_contract.json` are channel identities under
-the `non-prod` project for DEV and TEST and the `prod` project for PROD. Each channel has these grants.
+the `non-prod` project for DEV and TEST and the `prod` project for PROD. The SSO client secret is the
+exception: it is one shared identity, mirrored in both projects. Each channel has these grants.
 
 | Identity | Consumer | Delivery / purpose |
 | --- | --- | --- |
 | `karakeep.session-token` | `karakeep-service-web` | `/run` web handle as `NEXTAUTH_SECRET` |
 | `karakeep.search-token` | `karakeep-service-web`, `karakeep-service-search` | Separate `/run` handles as `MEILI_MASTER_KEY` |
+| `karakeep.oauth-client-secret` (optional) | `karakeep-service-web` | `/run` web handle as `OAUTH_CLIENT_SECRET`, only when `sso` is configured |
 | `karakeep.api-key` | `heimdal-karakeep-fetch` | Issuer-created `KARAKEEP_API_TOKEN`; never a service credential |
 | `karakeep.account-pass` | `karakeep-account-setup` | Password for subsequent authorized account setup/recovery only |
 
@@ -190,6 +193,8 @@ value-free tombstone; it cannot occupy the admission slot or become another acto
   owner-controlled backup destination. Verify a nonempty archive with `tar tzf` before accepting
   it; protect source data backups separately from BWS custody. Resume through the reviewed lifecycle
   and verify health plus retained bookmarks. This slice adds no archive/restore command.
+- **Sign in with SSO:** see [the section below](#sign-in-with-sso-optional-off-by-default) for setup,
+  account linking, an SSO outage and rollback.
 - **Withdraw PROD activation.** After reconciling any pending operation, take the channel lock
   under authorized maintenance, disable the `yggdrasil-karakeep-prod.service` boot unit and stop
   both services in `karakeep-prod`. Verify the loopback listener is gone. Preserve both volumes,
@@ -200,6 +205,63 @@ value-free tombstone; it cannot occupy the admission slot or become another acto
   stop/quiesce the exact channel, restore both verified volume archives, and rehydrate service
   credentials through the governed lifecycle. Never use `down -v` or create replacement credentials
   to mask a failed startup. Verify the exact image, healthy services and expected bookmarks.
+
+#### Sign in with SSO (optional, off by default)
+
+[ADR-0072](../adr/ADR-0072-glamdring-sso-for-agent-and-owner-sign-in.md) decides that the family signs in
+to Karakeep through the shared sign-in service. Without an `sso` object in the host settings, both
+container files are the same as before, even if the client secret is already stored. Turning SSO on in
+a channel needs the owner's approval for that channel.
+
+**Before turning it on,** check in the sign-in service that:
+
+- each e-mail address belongs to exactly one person, and people cannot change their own address.
+  Karakeep links a sign-in to the local account with the same address and trusts the sign-in service
+  to have verified it. Anyone who can choose their own address could open another person's account.
+- the channel has its own provider and client ID. Never reuse a client ID between DEV, TEST and PROD.
+- the redirect address is exactly `<server_url>/api/auth/callback/custom`.
+- only the people who should use Karakeep may use the application.
+
+**Turn it on:**
+
+1. Store the client secret with `scripts/secrets import <channel> karakeep.oauth-client-secret --stdin`.
+   The identity is shared, so all three providers use the same client secret value. Importing a new
+   value affects every channel at its next deploy or boot.
+2. Add `sso` to `/etc/yggdrasil/karakeep/<channel>.json`, with exactly these fields:
+
+   ```json
+   {
+     "discovery_url": "https://<sign-in host>/<provider path>/.well-known/openid-configuration",
+     "client_id": "<client ID for this channel>",
+     "provider_name": "<text on the sign-in button>"
+   }
+   ```
+
+3. Renew `qualified_at` and `qualification_ref`, then run the normal `scripts/karakeep-deploy` command.
+   An incomplete `sso` object, a discovery address without HTTPS or a missing client secret is refused
+   before any container changes.
+4. Sign in once with SSO and once with the local password. Check that both open the same account with its
+   existing bookmarks.
+
+The web container then gets the OAuth settings, `OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING=true` and
+`DISABLE_SIGNUPS=true`. The search container gets none of them.
+
+**Accounts.** An existing local account is linked at the first SSO sign-in if the addresses match
+exactly. SSO never creates an account, because sign-ups are off. To add a person, a
+Karakeep administrator creates the account with the same address in the admin page; this works while
+sign-ups are off.
+
+**If the sign-in service is down,** use the local password. Local sign-in stays on: the deployment never
+sets `DISABLE_PASSWORD_AUTH`, and the host settings have no field for it. Keep every local password.
+
+**Turn it off:** remove the `sso` object, renew the qualification and deploy again. Both container files
+return to their earlier content. Accounts, bookmarks and volumes are kept, and the stored client secret
+may stay.
+
+**Ending one person's access.** Removing a person in the sign-in service, or turning SSO off, stops new
+SSO sign-ins only. An open Karakeep session is a signed cookie that lasts until it expires, and the local
+password still works. To end access at once, remove the person's route to the loopback service. Do not
+delete the Karakeep account for this purpose: that also deletes the person's bookmarks.
 
 ## Acceptance Criteria
 

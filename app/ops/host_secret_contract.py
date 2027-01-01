@@ -66,6 +66,8 @@ BWS_IDENTITIES = {
     "karakeep.search-token": "channel",
     "karakeep.api-key": "channel",
     "karakeep.account-pass": "channel",
+    # Each channel has its own SSO provider and client ID; the secret is shared (#7075).
+    "karakeep.oauth-client-secret": "shared",
     # One Google client across channel projects. The local store key must
     # continue to decrypt the tokens persisted on its own volume.
     "youtube.oauth-client-id": "shared",
@@ -141,8 +143,11 @@ _ENVIRONMENT_GRANTS = {
     "heimdal-external-alerts": {"discord.webhook"},
 }
 _KEYCHAIN_ONLY_SECRETS: frozenset[str] = frozenset()
+KARAKEEP_SSO_SECRET = "karakeep.oauth-client-secret"
 KARAKEEP_GRANTS = {
-    "karakeep-service-web": {"karakeep.session-token", "karakeep.search-token"},
+    "karakeep-service-web": {
+        "karakeep.session-token", "karakeep.search-token", KARAKEEP_SSO_SECRET,
+    },
     "karakeep-service-search": {"karakeep.search-token"},
     "heimdal-karakeep-fetch": {"karakeep.api-key"},
     "karakeep-account-setup": {"karakeep.account-pass"},
