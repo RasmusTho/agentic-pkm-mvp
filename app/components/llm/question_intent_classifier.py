@@ -123,7 +123,10 @@ class QuestionIntentClassifierCognition:
 
         Never raises on a degraded backend or invalid output: anything that does
         not validate yields the explicit ``UNKNOWN`` classification
-        (``classified=False``) instead of a silent registration.
+        (``classified=False``) instead of a silent registration. That includes a
+        model client that cannot be built (no model access, refused route, failed
+        preflight), which ``constrained_completion`` raises untranslated because
+        the watcher's evidence matching retries on it (#7190).
         """
         try:
             payload = constrained_completion(
@@ -134,16 +137,21 @@ class QuestionIntentClassifierCognition:
                 trace_id=trace_id,
                 complete=self._completion,
             )
-        except ConstrainedCompletionError as exc:
+        except Exception as exc:
+            reason = (
+                exc.reason
+                if isinstance(exc, ConstrainedCompletionError)
+                else f"model client unavailable: {type(exc).__name__}: {exc}"
+            )
             # Fail-loud observability: without this line a provider outage is
             # indistinguishable from "the owner captured nothing worth registering".
             logger.warning(
                 "capture-intent classification degraded to UNKNOWN (schema_ref=%s trace_id=%s): %s",
                 QUESTION_INTENT_SCHEMA_REF,
                 trace_id or "-",
-                exc.reason,
+                reason,
             )
-            return _unknown(trace_id, reason=exc.reason)
+            return _unknown(trace_id, reason=reason)
         return _from_validated(payload, capture_text=capture_text, trace_id=trace_id)
 
 

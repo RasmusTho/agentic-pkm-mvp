@@ -204,6 +204,7 @@ def test_managed_timeout_admits_bounded_slow_runtime(
     delay_seconds: float,
     capture_status: int,
     capture_timeout_seconds: str | None = None,
+    capture_path: str = "/api/companion/capture",
 ) -> None:
     """Real sockets admit slow reads/intake, retain finite deadlines and receipts."""
     from companion_ui.workspace.capture_modal import (
@@ -259,7 +260,7 @@ def test_managed_timeout_admits_bounded_slow_runtime(
 
         def do_POST(self) -> None:
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path == "/api/companion/capture":
+            if self.path == capture_path:
                 capture_calls.append(payload)
                 self.respond(
                     capture_status,
@@ -296,7 +297,7 @@ def test_managed_timeout_admits_bounded_slow_runtime(
         origin = f"http://127.0.0.1:{gateway.server_port}"
         workspace = httpx.get(origin, params={"note_path": "Some/Note.md"}, timeout=10.0)
         capture = httpx.post(
-            origin + "/api/companion/capture",
+            origin + capture_path,
             json={"text": "one slow capture"},
             timeout=10.0,
         )
@@ -1395,8 +1396,20 @@ class TestBodyEditPanelRendering:
         assert 'id="body-edit-codemirror"' not in html
 
 
+@pytest.mark.parametrize(
+    "capture_path",
+    [
+        "/api/companion/capture",
+        # The browser posts to these two (scoped_session.py), never to the path above (#7190).
+        "/api/companion/capture/compatibility",
+        "/api/companion/capture/scoped",
+    ],
+)
 @pytest.mark.parametrize("capture_timeout", ["0.8", "0.25"])
-def test_capture_uses_dedicated_transport_budget(monkeypatch, capture_timeout) -> None:
+def test_capture_uses_dedicated_transport_budget(
+    monkeypatch, capture_timeout, capture_path
+) -> None:
     test_managed_timeout_admits_bounded_slow_runtime(
-        monkeypatch, "0.25", 0.4, 200, capture_timeout_seconds=capture_timeout
+        monkeypatch, "0.25", 0.4, 200, capture_timeout_seconds=capture_timeout,
+        capture_path=capture_path,
     )
