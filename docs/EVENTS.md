@@ -332,7 +332,9 @@ claim about other event families.
 - **Always-admitted metadata**: `trace_id`, `event_id` (the `run()` loop copies the envelope
   `event_id` into the payload before dispatch, and retries carry it), and the worker retry fields
   `_worker_retry_count` (integer ≥ 1), `_worker_retry_reason` (non-empty string), and
-  `_worker_retry_enqueued_at` (non-empty UTC ISO-8601 string).
+  `_worker_retry_enqueued_at` (non-empty UTC ISO-8601 string). A closed schema outside these seven
+  (for example `debrief.trigger.created` or `instance.default_vault.changed`) need not declare
+  `event_id`: dispatch validates the payload as it was stored, without the copy `run()` added (#7200).
 - **Version selection at write**: `app/outbox/durable.py::write_outbox_event` validates a new payload
   against the topic's current version (`current_schema_ref`: `<topic>.v2` for the seven, `<topic>.v1`
   otherwise) before the DB insert and stamps `meta.payload_schema` with that ref. A violation raises
