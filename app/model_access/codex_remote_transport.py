@@ -84,6 +84,7 @@ _PREFLIGHT_ERROR_CODES = frozenset(
         "ollama_completion_unavailable",
         "ollama_response_invalid",
         "ollama_response_too_large",
+        "ollama_prompt_too_long",
         "catalog_unavailable",
         "catalog_stale",
         "catalog_invalid",

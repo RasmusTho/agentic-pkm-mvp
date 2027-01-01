@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from app.llm.ollama_window import candidate_windows, is_window_refusal
 from app.llm.trace import log_llm_call
 from app.settings.env_defaults import env_float
 
@@ -99,6 +100,7 @@ def _ollama_chat(
             {"role": "user", "content": user},
         ],
         "options": {"temperature": temperature},
+        "truncate": False,
     }
     if max_tokens is not None:
         body["options"]["num_predict"] = int(max_tokens)
@@ -116,35 +118,47 @@ def _ollama_chat(
     prefix = _normalize_ollama_path(parsed.path)
     path = f"{prefix}/api/chat" if prefix else "/api/chat"
 
-    conn_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    for window in candidate_windows(body["messages"], max_tokens):
+        body["options"]["num_ctx"] = window
+        status, raw = _ollama_post(parsed.scheme, host, port, path, body, timeout)
+        if not is_window_refusal(status, raw):
+            break
+    else:
+        raise RuntimeError("ollama prompt does not fit the largest context window")
+    if status != 200:
+        raise RuntimeError(f"ollama http {status}")
+    text = ""
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if "message" in obj and "content" in obj["message"]:
+                text += obj["message"]["content"]
+        except Exception:
+            text += line
+    return text.strip()
+
+
+def _ollama_post(
+    scheme: str, host: str, port: int, path: str, body: dict[str, Any], timeout: float
+) -> tuple[int, bytes]:
+    conn_class = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     conn = conn_class(host, port, timeout=timeout)
     try:
         try:
             conn.request("POST", path, body=json.dumps(body), headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
-            if resp.status != 200:
-                raise RuntimeError(f"ollama http {resp.status}")
             buf = []
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
                     break
                 buf.append(chunk)
+            return resp.status, b"".join(buf)
         except (TimeoutError, socket.timeout) as exc:
             raise LLMBackendTimeout(provider="ollama", timeout_seconds=timeout) from exc
-        raw = b"".join(buf).decode("utf-8", errors="replace")
-        text = ""
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-                if "message" in obj and "content" in obj["message"]:
-                    text += obj["message"]["content"]
-            except Exception:
-                text += line
-        return text.strip()
     finally:
         try:
             conn.close()
