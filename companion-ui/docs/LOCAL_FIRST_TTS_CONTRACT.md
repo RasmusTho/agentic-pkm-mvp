@@ -180,6 +180,10 @@ to 2 cores, with other work at the same time).
 | Longest text, English, 3965 characters | 238 s | - | - | - | 247 s |
 | Longest text, mixed, 3983 characters, busy machine | 263 s | - | - | - | 356 s |
 
+These are not upper limits. The live acceptance scenario on TEST, with the real text and the same
+speech code, took 23.0 s, 24.1 s and 46.0 s in three runs the same day. The cause of the slow run is
+not known.
+
 Most of the remaining time is the English model itself, one second or more for each second of speech.
 Synthesizing sentences in parallel gave no gain on 2 cores. With both models loaded, the process
 used about 360 MB, compared with about 200 MB before.
