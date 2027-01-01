@@ -9280,6 +9280,8 @@ def _render_orientation_vault_entry(
     chrome (kicker/labels/match counts) is on the cold_start door until the
     "Find a note" verb's `vaultBrowser.focus()` reveals it (the existing script
     removes `hidden` and sets `data-browse-focused="true"`). Presentation-only.
+    A request that searches, filters or pages the vault is already that pull, so
+    its result is shown.
     """
     if vault_browser is None and not error:
         return ""
@@ -9316,11 +9318,17 @@ def _render_orientation_vault_entry(
         state=str(payload.get("state") or "ready"),
         degraded_reason=payload.get("degraded_reason"),
     )
-    _collapsed_attrs = (
-        ' hidden data-browse-focused="false" data-vault-entry-collapsed="true"'
-        if collapsed
-        else ""
+    _browse_requested = bool(
+        payload.get("query")
+        or any(dict(payload.get("active_filters") or {}).values())
+        or payload.get("page_requested")
     )
+    if _browse_requested:
+        _collapsed_attrs = ' data-browse-requested="true"'
+    elif collapsed:
+        _collapsed_attrs = ' hidden data-browse-focused="false" data-vault-entry-collapsed="true"'
+    else:
+        _collapsed_attrs = ""
     return f"""
         <section class="orientation-section orientation-vault-entry"
           id="workspace-orientation-vault-entry"
@@ -10505,6 +10513,9 @@ def _orientation_vault_browser_script() -> str:
     window.vaultBrowser = window.vaultBrowser || {};
     window.vaultBrowser.focus = focusOrientationVaultBrowser;
     window.vaultBrowser.open = window.vaultBrowser.open || focusOrientationVaultBrowser;
+    // A search, filter or page link reloads the page; bring its result into view.
+    var entry = document.getElementById('workspace-orientation-vault-entry');
+    if (entry && entry.dataset.browseRequested === 'true') focusOrientationVaultBrowser();
   })();
 
   function vbToggleFilter(el) {
@@ -16650,6 +16661,10 @@ def handle_get(
                 "/api/companion/vault-browser",
                 params=browser_params,
             )
+            # Only the Previous/Next links carry a limit. The link back to the
+            # first page has no cursor, so the limit is what marks it as paging.
+            if cursor or "limit" in params:
+                orientation_vault_browser = {**orientation_vault_browser, "page_requested": True}
         except (WorkspaceClientError, AssertionError) as exc:
             orientation_vault_browser_error = str(exc)
         # No vault selected: the orientation (and vault-browser) boundary returns
