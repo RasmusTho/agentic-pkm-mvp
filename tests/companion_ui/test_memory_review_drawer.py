@@ -839,7 +839,8 @@ global.fetch = function() {
 
 def _render_outcome(code: int, payload: dict[str, Any]) -> tuple[str, str]:
     """Click a review action in the served script: (visible text, all text)."""
-    script = re.sub(r"</?script>", "", memory_review_drawer_script())
+    script = memory_review_drawer_script().partition("<script>")[2].rpartition("</script>")[0]
+    assert script
     program = (
         f"var RESPONSE = {json.dumps({'code': code, 'payload': payload})};\n{_DOM_HARNESS}{script}\n"
         "queue.on.click({target: button});\n"
