@@ -321,6 +321,48 @@ def test_shell_card_saves_unsaved_meetings_and_keeps_typed_details() -> None:
     assert details.index("if (!saved) { return; }") < details.index("shownMeeting = null;")
 
 
+def test_status_shows_audio_that_is_not_saved_or_transcribed(
+    host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.heimdal import media_ingress
+    from app.media import transcribe
+
+    _root, _binding_id, controller, device = host
+
+    def health() -> tuple[int, int, bool]:
+        controller.wait_idle()
+        capture = meeting_capture_routes.read_meeting_capture()["capture"]
+        assert capture["state"] == "recording" and device.is_open
+        return (
+            capture["waiting_segments"],
+            capture["lost_segments"],
+            capture["transcription_failing"],
+        )
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unavailable")
+
+    # The session binds its ASR engine at start, so the switch is in place before that.
+    real_asr = transcribe.run_asr
+    asr = {"run": real_asr}
+    monkeypatch.setattr(transcribe, "run_asr", lambda *a, **k: asr["run"](*a, **k))
+    _start()
+    with monkeypatch.context() as outage:
+        outage.setattr(media_ingress, "admit_media_bytes", unavailable)
+        assert controller.pump(max_chunks=1) == 1
+        assert health() == (1, 0, False)
+    asr["run"] = unavailable
+    assert controller.pump(max_chunks=1) == 1
+    assert health() == (0, 0, True)
+    asr["run"] = real_asr
+    assert controller.pump(max_chunks=1) == 1
+    assert health() == (0, 0, False)
+
+    script = meeting_capture_controls_script()
+    for field in ("waiting_segments", "lost_segments", "transcription_failing"):
+        assert f"if (capture.{field})" in script
+
+
 def test_chat_shows_capture_state(host) -> None:
     _root, _binding_id, _controller, _device = host
     assert canvas_routes.read_meeting_capture(CHAT_SESSION)["capture"]["state"] == "idle"

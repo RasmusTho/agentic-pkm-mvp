@@ -143,7 +143,15 @@ def meeting_capture_controls_script() -> str:
         text += ' · Transcript saved.';
       }}
       if (capture.error) {{ text += ' · ' + capture.error; }}
-      if (capture.processing_error) {{ text += ' · Some audio could not be transcribed.'; }}
+      if (capture.waiting_segments) {{
+        text += ' · Audio is not being saved right now (' + capture.waiting_segments + ' waiting). The hub keeps trying.';
+      }}
+      if (capture.lost_segments) {{ text += ' · Audio lost: ' + capture.lost_segments + ' part(s).'; }}
+      if (capture.transcription_failing) {{
+        text += ' · The audio is saved, but transcription is failing.';
+      }} else if (capture.processing_error && !capture.lost_segments) {{
+        text += ' · Some audio could not be transcribed.';
+      }}
       return text;
     }}
     function renderUnsaved(meetings) {{
@@ -193,7 +201,8 @@ def meeting_capture_controls_script() -> str:
       }} else {{
         sidecar.hidden = true;
       }}
-      setState(describe(capture), capture.error ? 'danger' : '');
+      var trouble = capture.error || capture.waiting_segments || capture.lost_segments || capture.transcription_failing;
+      setState(describe(capture), trouble ? 'danger' : '');
     }}
     function refusal(response) {{
       return response.json().catch(function() {{ return {{}}; }}).then(function(body) {{
