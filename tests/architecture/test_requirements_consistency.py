@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -169,6 +170,45 @@ def test_shared_pins_do_not_diverge() -> None:
             )
 
     assert not divergences, "Shared requirement majors diverged:\n" + "\n".join(divergences)
+
+
+def test_security_floors_hold_in_every_manifest() -> None:
+    """Published advisories are fixed at these versions (#7164)."""
+    floors = {
+        "anyio": "4.14.2",
+        # 2026.10.18 removed every emSign root; 2026.10.19 restored the unaffected ones.
+        "certifi": "2026.10.19",
+        "cryptography": "50.0.0",
+        "langgraph-sdk": "0.4.4",
+        "starlette": "1.3.1",
+        "urllib3": "2.8.0",
+    }
+    runtime = _parse_requirements(ROOT_REQUIREMENTS)
+    assert not floors.keys() - runtime.keys()
+
+    for manifest in (
+        ROOT_REQUIREMENTS,
+        APP_REQUIREMENTS,
+        REPO_ROOT / "requirements-builderops.txt",
+        REPO_ROOT / "requirements-bws-deploy.txt",
+    ):
+        entries = _parse_requirements(manifest)
+        # orjson has no fixed release. langsmith and langgraph-sdk use meteorjson instead.
+        assert "orjson" not in entries, _relative(manifest)
+        for name in floors.keys() & entries.keys():
+            (pin,) = entries[name].requirement.specifier
+            assert pin.operator == "==", f"{_relative(manifest)}: {name}"
+            assert Version(pin.version) >= Version(floors[name]), f"{_relative(manifest)}: {name}"
+
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    declared = {
+        canonicalize_name(requirement.name): requirement
+        for requirement in map(Requirement, project["dependencies"])
+    }
+    assert "orjson" not in declared
+    for name in floors.keys() & declared.keys():
+        lowest = [spec.version for spec in declared[name].specifier if spec.operator in {">=", "=="}]
+        assert lowest and Version(lowest[0]) >= Version(floors[name]), f"pyproject.toml: {name}"
 
 
 def test_pyproject_and_requirements_are_consistent() -> None:
