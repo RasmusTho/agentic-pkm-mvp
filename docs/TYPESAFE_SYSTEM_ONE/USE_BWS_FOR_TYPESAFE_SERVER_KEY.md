@@ -45,8 +45,8 @@ Keep the rotated TypeSafe provider key in Bitwarden and let only the existing MA
   - Verify: `tests/model_access/test_typesafe_judgment_executor.py::test_bws_lookup_failure_fails_before_provider_call`
   - Verify: `tests/builderops/ckm/test_semantic_typesafe.py::test_bws_lookup_failure_fails_before_provider_dispatch`
 - [ ] The governed value-free admin path can check or import `shared/typesafe.api-key` in both projects (#7076); it retains its controller lock, durable history, and no-value output contract, while non-dev channels and undeclared consumers cannot address the binding.
-  - Verify: `tests/ops/test_secret_admin.py::test_typesafe_import_targets_non_prod_and_rejects_other_channels`
-  - Verify: `tests/ops/test_secret_admin.py::test_typesafe_admin_check_uses_only_marr_project_and_exact_consumer_grant`
+  - Verify: `tests/ops/test_secret_admin.py::test_typesafe_import_writes_both_projects_and_rejects_other_channels`
+  - Verify: `tests/ops/test_secret_admin.py::test_typesafe_admin_check_reads_both_copies_for_the_exact_consumer_grant`
 - [ ] Product and Builder fake-provider profile swaps and the shared typed contract remain unchanged; exact provider/model release provenance is observable without key material, and SDK/package version remains adapter-only.
   - Verify: `tests/model_access/test_typesafe_judgment_executor.py::test_supported_model_profile_swap_keeps_request_contract`
   - Verify: `tests/builderops/ckm/test_semantic_typesafe.py::test_supported_model_profile_swap_preserves_candidate_contract`
