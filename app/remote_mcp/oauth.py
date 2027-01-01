@@ -190,7 +190,10 @@ class OAuthConfig:
 def load_config(path: Path, *, ignore_sso: bool = False) -> OAuthConfig:
     """Read and validate a config. ``ignore_sso`` is only for the commands that replace the mode."""
 
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    return _parse_config(json.loads(path.read_text(encoding="utf-8")), ignore_sso=ignore_sso)
+
+
+def _parse_config(raw: object, *, ignore_sso: bool = False) -> OAuthConfig:
     if not isinstance(raw, dict) or raw.get("schema") not in (CONFIG_SCHEMA, SSO_CONFIG_SCHEMA):
         raise ValueError("not a remote OAuth config")
     if ignore_sso:
@@ -898,8 +901,8 @@ def provision(
         store_path=store_path,
         grant_path=grant_path,
     )
+    _parse_config(config.as_payload())  # refuse a bad argument before anything is replaced
     write_config(path, config)
-    load_config(path)  # validate what was written
     return config, secret
 
 
@@ -997,7 +1000,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             revoked = OAuthStore(load_config(args.config).store_path).revoke_all()
             print(json.dumps({"revoked": revoked}))
-    except (ValueError, KeyError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     return 0

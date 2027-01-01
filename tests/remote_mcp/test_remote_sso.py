@@ -98,12 +98,12 @@ class Host:
         ]
         assert self.cli("use-sso", *flags) == expected
 
-    def provision_again(self, handover: Path) -> int:
+    def provision_again(self, handover: Path, origin: str = f"{PUBLIC}:8443") -> int:
         flags = {
             "--handover-out": handover,
             "--issuer": PUBLIC,
             "--resource": RESOURCE,
-            "--authorization-origin": f"{PUBLIC}:8443",
+            "--authorization-origin": origin,
             "--owner-login": OWNER_PAGE["Tailscale-User-Login"],
             "--store-path": self.store,
             "--grant-path": self.grant,
@@ -338,6 +338,25 @@ def test_provision_refuses_a_config_it_cannot_read(host, tmp_path, capsys, damag
     assert host.provision_again(handover) == 2
     assert "refused:" in capsys.readouterr().err
     assert host.config.read_text() == damaged and not handover.exists()
+
+
+@pytest.mark.parametrize("origin", ["http://mimer.example.ts.net:8443", PUBLIC])
+def test_mistyped_provision_changes_nothing_and_can_be_corrected(host, tmp_path, origin):
+    current = host.config.read_text()
+    assert host.provision_again(tmp_path / "handover", origin) == 2
+    assert host.config.read_text() == current
+    host.config.unlink()
+    assert host.provision_again(tmp_path / "handover", origin) == 2
+    assert not host.config.exists()
+    assert host.provision_again(tmp_path / "handover") == 0
+
+
+def test_mode_commands_refuse_a_non_text_path(host):
+    host.edit(lambda raw: raw.update(store_path=5))
+    broken = host.config.read_text()
+    host.use_sso(expected=2)
+    assert host.cli("use-embedded") == 2
+    assert host.config.read_text() == broken
 
 
 def test_provision_still_replaces_a_valid_embedded_config(host, tmp_path):
