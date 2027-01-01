@@ -14,7 +14,7 @@ from typing import Any
 
 from app.ops.native_web_acceptance import EFFECT_LIMITS, NativeWebRefusal, verify_resources
 from app.ops.native_web_daily import DailyBriefingState
-from app.ops.native_web_fixture import bootstrap_fixture, fixture_readback, prepare_daily_sources, prepare_instance
+from app.ops.native_web_fixture import INSTANCE_STATE, bootstrap_fixture, fixture_readback, prepare_daily_sources, prepare_instance
 from app.ops.native_web_runtime import CAPTURE_ROUTES, AcknowledgedFixtureState, DailySourceFault, _asset_readback
 
 
@@ -27,7 +27,7 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
     from app.api.routes import companion
     fixture = bootstrap_fixture(vault, manifest['resource_generation'],
                                 review_queue=companion._MEMORY_CANDIDATE_REVIEW_QUEUE)
-    os.environ.update(prepare_instance(vault, Path('/scratch/instance'), channel=manifest['channel']))
+    os.environ.update(prepare_instance(vault, INSTANCE_STATE, channel=manifest['channel']))
     fixture['daily'] = prepare_daily_sources(fixture, manifest['resource_tree'])
     from app.main import app
     baseline = fixture_readback(vault, fixture)

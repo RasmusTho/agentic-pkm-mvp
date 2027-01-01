@@ -44,6 +44,7 @@ def test_accept_candidate_meets_the_products_evidence_rule(seeded) -> None:
 def test_registered_vault_gives_a_served_page_write_permission(seeded, tmp_path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
     import app.api.app as api
+    from app.ops.native_web_fixture import instance_environment
     from tests.companion_ui.native_web_instance import register_instance
     vault, seed, _ = seeded
 
@@ -58,7 +59,10 @@ def test_registered_vault_gives_a_served_page_write_permission(seeded, tmp_path,
 
     before = inventory()
     assert not proof()  # An unregistered vault is exactly the fault this prevents.
-    for name, value in register_instance(vault, tmp_path / 'instance', channel='test').items():
+    registered = register_instance(vault, tmp_path / 'instance', channel='test')
+    # The worker is another process and must be able to find the same registration.
+    assert registered == instance_environment(tmp_path / 'instance')
+    for name, value in registered.items():
         monkeypatch.setenv(name, value)
     assert proof()
     assert inventory() == before

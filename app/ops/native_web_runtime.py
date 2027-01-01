@@ -23,7 +23,7 @@ from app.ops.native_web_acceptance import (
     API_URL, CALDAV_URL, CONTEXT_PATH, DAILY_SOURCE_SUBEFFECTS, EFFECT_LIMITS, NativeWebRefusal, PILOT_ORDER, REPORT_DIRECTORY,
     RequiredWebResults, UI_URL, WRAPPERS, hash_json, require_reports,
 )
-from app.ops.native_web_fixture import SCOPE_ID
+from app.ops.native_web_fixture import INSTANCE_STATE, SCOPE_ID, instance_environment
 from app.ops.native_web_reports import pilot_manifest, report_binding
 from app.ops.native_web_daily import DailyBriefingState
 
@@ -399,6 +399,16 @@ def _service(command: list[str], environment: dict[str, str]) -> Iterator[subpro
             process.wait(timeout=5)
 
 
+@contextmanager
+def _worker(api: subprocess.Popen[bytes], environment: dict[str, str]) -> Iterator[subprocess.Popen[bytes]]:
+    # Operator health requires the Product's own worker, as on a channel. It
+    # must start after the API child has registered the disposable vault.
+    _wait_service(API_URL + '/__native_web_identity', api)
+    with _service([sys.executable, '-m', 'app.cli.outbox_worker'],
+                  {**environment, **instance_environment(INSTANCE_STATE)}) as process:
+        yield process
+
+
 def _wait_service(url: str, process: subprocess.Popen[bytes]) -> None:
     deadline = time.monotonic() + SERVICE_DEADLINE
     while time.monotonic() < deadline:
@@ -412,8 +422,9 @@ def _wait_service(url: str, process: subprocess.Popen[bytes]) -> None:
     raise NativeWebRefusal('actual_product_service_unavailable')
 
 
-def _observations(manifest: dict[str, Any], api: subprocess.Popen[bytes], ui: subprocess.Popen[bytes]) -> dict[str, Any]:
-    if api.poll() is not None or ui.poll() is not None:
+def _observations(manifest: dict[str, Any], api: subprocess.Popen[bytes], ui: subprocess.Popen[bytes],
+                  worker: subprocess.Popen[bytes]) -> dict[str, Any]:
+    if any(process.poll() is not None for process in (api, ui, worker)):
         raise NativeWebRefusal('actual_product_service_stopped')
     identity = _get_json(API_URL + '/__native_web_identity')['identity']
     if identity['api_pid'] != api.pid:
@@ -453,8 +464,7 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
         sys.executable, '-m', 'app.api.native_web_qualification', '--api-process', '--manifest', '/native-web-manifest.json',
     ], environment) as api, _service([
         sys.executable, '-m', 'companion_ui.workspace.serve_dev_page',
-    ], {**environment, **UI_TIMEOUTS, 'HOST': '127.0.0.1', 'PORT': '8090', 'COMPANION_API_BASE_URL': API_URL}) as ui:
-        _wait_service(API_URL + '/__native_web_identity', api)
+    ], {**environment, **UI_TIMEOUTS, 'HOST': '127.0.0.1', 'PORT': '8090', 'COMPANION_API_BASE_URL': API_URL}) as ui, _worker(api, environment) as worker:
         _wait_service(UI_URL + '/healthz', ui)
         daily_sources = _get_json(API_URL + '/__native_web_identity')['identity']['fixture']['daily']
         calendar.update({key: daily_sources[key] for key in ('calendar_uid', 'calendar_etag', 'calendar_ics')})
@@ -470,7 +480,7 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
                 browser.close()
         except Exception:
             raise NativeWebRefusal('actual_browser_launch_unavailable') from None
-        start = _observations(manifest, api, ui)
+        start = _observations(manifest, api, ui, worker)
         binding = report_binding(manifest, start)
         context = {'schema': 'native-web-context.v1', 'report_binding': binding, 'native_identity': {
             key: manifest[key] for key in ('source_sha', 'image_digest', 'channel', 'operation_id',
@@ -508,7 +518,7 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
                 os.rename(caller_junit, output / 'junit.xml')
         reports = {pilot: json.loads(Path(path).read_text()) for pilot, path in context['reports'].items()}
         require_reports(reports, binding)
-        end = _observations(manifest, api, ui)
+        end = _observations(manifest, api, ui, worker)
         if start != end or calendar['report_count'] == 0 or Path('/scratch/calendar-unavailable').exists():
             raise NativeWebRefusal('service_assets_or_fixture_drift')
         final_probe = _get_json(API_URL + '/__native_web_identity')

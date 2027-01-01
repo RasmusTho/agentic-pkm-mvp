@@ -134,9 +134,21 @@ def _daily_helper() -> Any:
     return _test_resource('live_daily_briefing', 'daily_source')
 
 
+INSTANCE_STATE = Path('/scratch/instance')
+
+
+def instance_environment(state: Path) -> dict[str, str]:
+    """Where the registered instance lives, for the processes that did not register it."""
+    return {'INSTANCE_VAULT_REGISTRY_PATH': str(state / 'instance-state/agentic-pkm/vault-registry.md'),
+            'INSTANCE_OWNERSHIP_ROOT': str(state / 'host-global')}
+
+
 def prepare_instance(vault_root: Path, state: Path, *, channel: str) -> dict[str, str]:
     """Register the fresh vault, so served pages receive real write permission."""
-    return _test_resource('native_web_instance', 'instance').register_instance(vault_root, state, channel=channel)
+    registered = _test_resource('native_web_instance', 'instance').register_instance(vault_root, state, channel=channel)
+    if registered != instance_environment(state):
+        raise RuntimeError('registered_instance_location_changed')
+    return registered
 
 
 def prepare_daily_sources(fixture: dict[str, Any], resource_version: str) -> dict[str, Any]:

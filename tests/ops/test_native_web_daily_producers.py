@@ -46,7 +46,8 @@ def actual_api(tmp_path, monkeypatch):
     monkeypatch.setattr(app, 'user_middleware', list(app.user_middleware))
     monkeypatch.setattr(app, 'middleware_stack', None)
     original_path = composition.Path
-    scratch = {'/scratch/vault': vault, '/scratch/instance': tmp_path / 'instance'}
+    scratch = {'/scratch/vault': vault}
+    monkeypatch.setattr(composition, 'INSTANCE_STATE', tmp_path / 'instance')
     monkeypatch.setattr(composition, 'Path', lambda value: scratch.get(str(value)) or original_path(value))
     for name in ('INSTANCE_VAULT_REGISTRY_PATH', 'INSTANCE_OWNERSHIP_ROOT'):
         monkeypatch.setenv(name, '')  # Recorded, so what the composition exports is undone.

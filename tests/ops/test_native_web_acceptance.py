@@ -661,6 +661,31 @@ def test_qualification_starts_the_ui_and_pilots_with_their_deployed_inputs(monke
         assert gate in (root / wrapper.split('::')[0]).read_text()
 
 
+def test_the_products_worker_runs_on_the_registered_vault_and_must_stay_alive(monkeypatch):
+    from contextlib import contextmanager
+    from app.ops import native_web_runtime as runtime
+    from app.ops.native_web_fixture import INSTANCE_STATE, instance_environment
+
+    events = []
+    alive, stopped = SimpleNamespace(pid=7, poll=lambda: None), SimpleNamespace(poll=lambda: 1)
+
+    @contextmanager
+    def service(command, environment):
+        events.append((command[1:], environment))
+        yield alive
+
+    monkeypatch.setattr(runtime, '_wait_service', lambda url, process: events.append((url, process)))
+    monkeypatch.setattr(runtime, '_service', service)
+    with runtime._worker(alive, {'DATABASE_URL': 'disposable'}) as worker:
+        assert worker is alive
+    # The API child registers the vault, so the worker waits for it first.
+    assert events == [(web.API_URL + '/__native_web_identity', alive),
+                      (['-m', 'app.cli.outbox_worker'], {'DATABASE_URL': 'disposable', **instance_environment(INSTANCE_STATE)})]
+    monkeypatch.setattr(runtime, '_get_json', lambda _url: pytest.fail('read back after a service stopped'))
+    with pytest.raises(web.NativeWebRefusal, match='actual_product_service_stopped'):
+        runtime._observations({}, alive, alive, stopped)
+
+
 def test_qualification_starts_only_fixed_api_composition(monkeypatch):
     from contextlib import contextmanager
     from app.ops import native_web_runtime as runtime
