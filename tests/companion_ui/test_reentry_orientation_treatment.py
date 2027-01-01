@@ -38,7 +38,7 @@ from typing import Any
 
 import pytest
 
-from companion_ui.workspace.serve_dev_page import render_index_html
+from companion_ui.workspace.serve_dev_page import handle_get, render_index_html
 
 from tests.companion_ui._visible_text import visible_text as _visible_text
 
@@ -923,25 +923,44 @@ def test_cold_start_omits_refresh_and_map_bar() -> None:
 
 
 @pytest.mark.parametrize(
-    "request_state",
+    ("query_string", "answer"),
     [
-        {"query": "booking number"},
-        {"active_filters": {"kind": ["note"]}},
-        {"pagination": {"previous_cursor": "first", "page_size": 50, "returned_notes": 1}},
+        ("q=booking+number", {"query": "booking number"}),
+        ("kind=note", {"active_filters": {"kind": ["note"]}}),
+        ("cursor=Notes%2Fa.md&limit=250", {"pagination": {"has_previous": True}}),
+        ("limit=250", {"pagination": {"has_next": True}}),
     ],
-    ids=["search", "filter", "page"],
+    ids=["search", "filter", "next_page", "back_to_first_page"],
 )
-def test_cold_start_shows_the_result_of_a_vault_request(request_state) -> None:
+def test_cold_start_shows_the_result_of_a_vault_request(query_string, answer) -> None:
     """Searching reloads the page. The result must not be hidden behind the door again."""
+
+    class Client:
+        def get(self, path, *, params=None):
+            if path == "/api/companion/vault-browser":
+                return _vault_browser_payload() | answer
+            if path == "/api/health":
+                return {}
+            return _orientation_payload(leave_status="absent")
+
+    def panel(query: str) -> str:
+        html = handle_get(query_string=query, client=Client(), api_base_url="http://127.0.0.1:1")
+        assert 'data-entry-state="cold_start"' in html
+        return html.split('id="workspace-orientation-vault-entry"', 1)[1].split(">", 1)[0]
+
+    shown = panel(query_string)
+    assert "hidden" not in shown
+    assert 'data-browse-requested="true"' in shown
+    assert "data-vault-entry-collapsed" not in shown
+
+
+def test_cold_start_keeps_the_vault_behind_the_door_without_a_request() -> None:
     html = _render(
         orientation=_orientation_payload(leave_status="absent"),
-        orientation_vault_browser=_vault_browser_payload() | request_state,
+        orientation_vault_browser=_vault_browser_payload() | {"pagination": {"has_next": True}},
     )
-    assert 'data-entry-state="cold_start"' in html
     panel = html.split('id="workspace-orientation-vault-entry"', 1)[1].split(">", 1)[0]
-    assert "hidden" not in panel
-    assert 'data-browse-requested="true"' in panel
-    assert "data-vault-entry-collapsed" not in panel
+    assert "data-vault-entry-collapsed" in panel
 
 
 def test_cold_start_omits_vault_browser_panel() -> None:

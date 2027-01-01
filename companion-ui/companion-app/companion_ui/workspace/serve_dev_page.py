@@ -9321,7 +9321,7 @@ def _render_orientation_vault_entry(
     _browse_requested = bool(
         payload.get("query")
         or any(dict(payload.get("active_filters") or {}).values())
-        or dict(payload.get("pagination") or {}).get("previous_cursor")
+        or payload.get("page_requested")
     )
     if _browse_requested:
         _collapsed_attrs = ' data-browse-requested="true"'
@@ -16661,6 +16661,10 @@ def handle_get(
                 "/api/companion/vault-browser",
                 params=browser_params,
             )
+            # Only the Previous/Next links carry a limit. The link back to the
+            # first page has no cursor, so the limit is what marks it as paging.
+            if cursor or "limit" in params:
+                orientation_vault_browser = {**orientation_vault_browser, "page_requested": True}
         except (WorkspaceClientError, AssertionError) as exc:
             orientation_vault_browser_error = str(exc)
         # No vault selected: the orientation (and vault-browser) boundary returns
