@@ -257,6 +257,9 @@ _DEFAULT_API_TIMEOUT_SECONDS = 2.0
 # Health-probe GETs are unaffected: they keep their own short, explicit
 # timeout (see the 10.0s httpx.get calls below) independent of this value.
 _DEFAULT_ASK_TIMEOUT_SECONDS = 120.0
+# Local speech for the longest allowed text (4000 characters) takes minutes on
+# two cores; see LOCAL_FIRST_TTS_CONTRACT.md :: Synthesis Time (#7192).
+_TTS_SYNTHESIS_TIMEOUT_SECONDS = 600.0
 _TRUTHY_ENV = {"1", "true", "yes", "on"}
 _DEVUI_GET_PROXY_PATHS = frozenset(
     {
@@ -16765,6 +16768,7 @@ def make_handler(
         _static_assets = _merged_static_assets
         _ask_timeout_seconds = ask_timeout_seconds
         _capture_timeout_seconds = capture_timeout_seconds
+        _tts_timeout_seconds = _TTS_SYNTHESIS_TIMEOUT_SECONDS
         _devui_enabled = _resolved_devui_enabled
 
         def _send_json(self, status_code: int, payload: object, *, confirmation_header: str | None = None) -> None:
@@ -17729,6 +17733,7 @@ def make_handler(
             "/api/companion/capture": "_capture_timeout_seconds",
             "/api/companion/capture/compatibility": "_capture_timeout_seconds",
             "/api/companion/capture/scoped": "_capture_timeout_seconds",
+            "/api/companion/tts/synthesize": "_tts_timeout_seconds",
         }
 
         def _post_timeout_override(self, path: str) -> Optional[float]:

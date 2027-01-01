@@ -1452,6 +1452,9 @@ explicitly set `30.0` seconds for workspace reads. Capture has its own optional
 seconds, separately from read and ASK timing. An unset selector retains the general
 client budget; configured values are finite and bounded to 0.25–180 seconds. ASK uses
 its separate `COMPANION_ASK_TIMEOUT_SECONDS` budget (default `120.0` seconds).
+Local speech synthesis has a fixed limit of 600 seconds in every profile, because the
+longest allowed text takes minutes; see
+`companion-ui/docs/LOCAL_FIRST_TTS_CONTRACT.md :: Synthesis Time`.
 Production keeps the base environment setting until an operator authorizes a
 configuration change through the deployment gate; its distinct production
 entrypoint retains its existing client default and does not consume this selector.

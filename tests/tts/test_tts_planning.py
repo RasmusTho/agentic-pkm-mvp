@@ -77,6 +77,7 @@ def test_plan_reports_missing_local_command_without_cloud_fallback(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("app.tts.providers._piper_python_available", lambda: False)
     config = _config(tmp_path)
     config = TTSConfig(
         **{

@@ -5,8 +5,8 @@ Owner: Companion UI / runtime integration
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: code + local runtime setup
-Last reviewed: 2026-06-17
-Last verified against: `app/tts/**`, `tests/tts/test_tts_planning.py`, `tests/tts/test_tts_synthesis_mixed.py`, `tests/tts/test_tts_cache.py`, `tests/api/test_companion_tts_api.py`, `tests/companion_ui/test_tts_readback.py`
+Last reviewed: 2027-01-01
+Last verified against: `app/tts/**`, `tests/tts/test_tts_planning.py`, `tests/tts/test_tts_synthesis_mixed.py`, `tests/tts/test_tts_model_reuse.py`, `tests/tts/test_tts_cache.py`, `tests/api/test_companion_tts_api.py`, `tests/companion_ui/test_tts_readback.py`, `tests/companion_ui/test_tts_synthesis_timeout.py`
 
 # Local-First TTS Contract
 
@@ -32,12 +32,13 @@ plan persistence, audio URL construction, or provider availability reporting.
 
 The synthesize endpoint first checks the audio cache. If cached audio exists, it returns the cached
 audio URL without invoking a provider. If audio is not cached, it invokes a local provider only when
-`TTS_ENABLED=true`, `TTS_LOCAL_ONLY=true`, local model files exist, and the provider command is
-available.
+`TTS_ENABLED=true`, `TTS_LOCAL_ONLY=true`, local model files exist, and the provider package or
+command is available.
 
 For mixed-language notes the synthesize endpoint routes per sentence segment: each `segments[]`
 entry is synthesized with its own language's resolved voice and the per-segment WAVs are
-concatenated into one audio artifact (see Provider Selection). Single-language notes are unchanged —
+concatenated into one audio artifact (see Provider Selection). A sentence that occurs more than once
+in the same text is synthesized once and joined every time it occurs. Single-language notes are unchanged —
 one voice, one provider call, and the same cache key as before.
 
 The audio route serves only cache-key-addressed WAV files from `TTS_CACHE_DIR`. It does not expose
@@ -145,15 +146,47 @@ above, accepted in the 2026-06-17 operator dogfood, #1702). The runtime selects 
 independent of whether the model files are present locally; a missing model only flips provider
 availability to false, so CI does not require model files.
 
-Provider commands are local executables only:
+Providers run locally only:
 
-- Piper: `TTS_PIPER_COMMAND` or `piper` on `PATH`.
+- Piper: `TTS_PIPER_COMMAND` when it is set; otherwise the installed `piper` Python package, in the
+  API process; otherwise `piper` on `PATH`.
 - Kokoro: `TTS_KOKORO_COMMAND` or `kokoro` on `PATH`; when no command exists, the optional
   local `kokoro_onnx` Python package can synthesize from `kokoro-v1.0.int8.onnx` and
   `voices-v1.0.bin`.
 
-If a command is missing, the API reports the provider as unavailable instead of falling back to
-browser/system TTS or a cloud API.
+If both the package and the command are missing, the API reports the provider as unavailable instead
+of falling back to browser/system TTS or a cloud API.
+
+A provider that runs as a Python package keeps its voice model loaded in the API process from the
+first synthesis, and loads it again when a model file changes. A command loads the model every time
+it starts, so it is slower for short sentences.
+
+## Synthesis Time
+
+The UI server waits up to 600 seconds for `POST /api/companion/tts/synthesize`, in every profile.
+This is longer than the slowest measured run with the longest allowed text
+(`TTS_MAX_CHARS_PER_REQUEST=4000`), so a slow API that still works is not cut off. Other routes
+keep their own limits.
+
+Measured on 2027-01-01 in throwaway containers from the app image, with the models above, an empty
+cache and no model loaded at the start. "Before" is without model reuse, the Swedish voice in the
+API process and sentence reuse. The ranges cover two runs on TEST (2 cores) and four on DEV (limited
+to 2 cores, with other work at the same time).
+
+| Text | Audio | TEST before | TEST after | DEV before | DEV after |
+| --- | --- | --- | --- | --- | --- |
+| Mixed briefing, 317 characters, no repeated sentence | 19 s | 25.3-26.2 s | 19.8-21.2 s | 22.5-33.0 s | 13.7-21.0 s |
+| Acceptance briefing, rebuilt from its fixture, 501 characters | 28 s | 33.9-36.4 s | 19.9-20.5 s | 29.4-46.5 s | 15.5-20.0 s |
+| Longest text, English, 3965 characters | 238 s | - | - | - | 247 s |
+| Longest text, mixed, 3983 characters, busy machine | 263 s | - | - | - | 356 s |
+
+These are not upper limits. The live acceptance scenario on TEST, with the real text and the same
+speech code, took 23.0 s, 24.1 s and 46.0 s in three runs the same day. The cause of the slow run is
+not known.
+
+Most of the remaining time is the English model itself, one second or more for each second of speech.
+Synthesizing sentences in parallel gave no gain on 2 cores. With both models loaded, the process
+used about 360 MB, compared with about 200 MB before.
 
 ## Cache and Logs
 
