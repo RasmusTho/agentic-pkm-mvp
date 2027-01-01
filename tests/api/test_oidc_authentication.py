@@ -164,6 +164,18 @@ def _now(offset: int) -> int:
     return int(time.time()) + offset
 
 
+@pytest.mark.parametrize("algorithm", [["RS256"], {"name": "RS256"}, 256, None, "missing"])
+def test_token_with_a_non_text_algorithm_is_refused(client, algorithm) -> None:
+    head, body, signature = _token().split(".")
+    header = json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4)))
+    header["alg"] = algorithm
+    if algorithm == "missing":
+        del header["alg"]
+    head = base64.urlsafe_b64encode(json.dumps(header).encode()).decode().rstrip("=")
+    response = client.get("/search", headers=_bearer(f"{head}.{body}.{signature}"))
+    assert response.status_code == 401, response.text
+
+
 def test_token_validation_matrix(client) -> None:
     """A valid token is its own agent; every other token is refused, with no fallback."""
 

@@ -225,8 +225,10 @@ class TokenVerifier:
             header = jwt.get_unverified_header(token)
         except (jwt.PyJWTError, ValueError) as exc:
             raise invalid("token_malformed") from exc
-        key_id = header.get("kid")
-        if header.get("alg") not in ALGORITHMS or not isinstance(key_id, str) or not key_id:
+        key_id, algorithm = header.get("kid"), header.get("alg")
+        if not isinstance(algorithm, str) or algorithm not in ALGORITHMS:
+            raise invalid("token_header_unacceptable")
+        if not isinstance(key_id, str) or not key_id:
             raise invalid("token_header_unacceptable")
         key = await self._signing_keys(jwks_url).get(key_id)
         try:

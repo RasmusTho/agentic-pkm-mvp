@@ -187,10 +187,17 @@ class OAuthConfig:
         return payload
 
 
-def load_config(path: Path) -> OAuthConfig:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+def load_config(path: Path, *, ignore_sso: bool = False) -> OAuthConfig:
+    """Read and validate a config. ``ignore_sso`` is only for the commands that replace the mode."""
+
+    return _parse_config(json.loads(path.read_text(encoding="utf-8")), ignore_sso=ignore_sso)
+
+
+def _parse_config(raw: object, *, ignore_sso: bool = False) -> OAuthConfig:
     if not isinstance(raw, dict) or raw.get("schema") not in (CONFIG_SCHEMA, SSO_CONFIG_SCHEMA):
         raise ValueError("not a remote OAuth config")
+    if ignore_sso:
+        raw = {key: value for key, value in raw.items() if key != "sso"} | {"schema": CONFIG_SCHEMA}
     if ("sso" in raw) != (raw["schema"] == SSO_CONFIG_SCHEMA):
         # A half-made change of mode is refused, never guessed.
         raise ValueError(f"the SSO setting and schema {SSO_CONFIG_SCHEMA} belong together")
@@ -894,8 +901,8 @@ def provision(
         store_path=store_path,
         grant_path=grant_path,
     )
+    _parse_config(config.as_payload())  # refuse a bad argument before anything is replaced
     write_config(path, config)
-    load_config(path)  # validate what was written
     return config, secret
 
 
@@ -912,14 +919,20 @@ def _hand_over_secret(path: Path, client_id: str, secret: str) -> None:
         handle.write("\n")
 
 
-def _has_sso_setting(path: Path) -> bool:
-    """Whether an existing config carries an SSO setting that a rewrite would drop."""
+def _require_replaceable(path: Path) -> None:
+    """Refuse to provision over an existing config that is, or may have been, in SSO mode."""
 
+    if not os.path.lexists(path):
+        return
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(raw, dict) and "sso" in raw
+        current = load_config(path)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(
+            "the existing config is not valid; restore it, or repair its SSO setting with use-sso"
+            " or use-embedded"
+        ) from exc
+    if current.sso is not None:
+        raise ValueError("the SSO setting is on; run use-embedded first")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -956,8 +969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command in {"provision", "rotate-secret"} and args.handover_out.exists():
             raise ValueError("--handover-out must not exist")
         if args.command == "provision":
-            if _has_sso_setting(args.config):
-                raise ValueError("the SSO setting is on; run use-embedded first")
+            _require_replaceable(args.config)
             config, secret = provision(
                 args.config,
                 issuer=args.issuer,
@@ -983,12 +995,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "use-sso":
                 names = [field.name for field in fields(SsoSettings)]
                 sso = SsoSettings.parse({name: getattr(args, name) for name in names})
-            write_config(args.config, replace(load_config(args.config), sso=sso))
+            write_config(args.config, replace(load_config(args.config, ignore_sso=True), sso=sso))
             print(json.dumps({"authorization_server": "sso" if sso else "embedded"}))
         else:
             revoked = OAuthStore(load_config(args.config).store_path).revoke_all()
             print(json.dumps({"revoked": revoked}))
-    except (ValueError, KeyError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     return 0
