@@ -4220,13 +4220,16 @@ def test_bws_supervisor_launcher_uses_declared_runtime_dependencies():
         'annotated-types==0.7.0',
         'typing-inspection==0.4.2',
         'python-dotenv==1.2.2',
-        'cryptography==49.0.0',
+        'cryptography==50.0.2',
         'cffi==2.0.0',
         'pycparser==3.0',
         'jsonschema==4.23.0',
         'referencing==0.37.0',
         'httpx==0.27.2',
         'requests==2.33.0',
+        'anyio==4.14.2',
+        'certifi==2026.11.20',
+        'urllib3==2.8.1',
     ]
     assert launcher.splitlines()[0] == f'#!{runtime_python}'
     assert 'ExecStart=/usr/local/libexec/yggdrasil-bws-deploy serve %i' in unit
