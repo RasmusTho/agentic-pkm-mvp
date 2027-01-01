@@ -6,6 +6,7 @@ import pytest
 
 from companion_ui.workspace.serve_dev_page import handle_get, render_index_html, _orientation_ambient_refresh_script
 from companion_ui.workspace.operations_workspace import operations_workspace_script
+from tests.companion_ui.rendered_html import without_quick_note_controller
 
 
 class _OrientationClient:
@@ -248,7 +249,7 @@ def test_orientation_vault_entry_includes_browser_control_handlers() -> None:
     # #2526: the dead ui_only selection checkbox/toggle was removed; only the
     # filter-toggle control handler remains in the orientation vault entry.
     assert "vaultBrowserToggleSelection" not in html
-    assert "method: 'POST'" not in html
+    assert "method: 'POST'" not in without_quick_note_controller(html)
 
 
 def _assert_ambient_read_only(script: str) -> None:

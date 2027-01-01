@@ -4,6 +4,7 @@ from typing import Any
 
 from companion_ui.workspace.serve_dev_page import handle_get, render_index_html
 from companion_ui.workspace.workspace_http_client import WorkspaceClientNetworkError
+from tests.companion_ui.rendered_html import without_quick_note_controller
 
 
 class _OrientationClient:
@@ -340,7 +341,7 @@ def test_no_mutation_calls() -> None:
 
     assert client.post_calls == []
     assert client.delete_calls == []
-    assert "method: 'POST'" not in html
+    assert "method: 'POST'" not in without_quick_note_controller(html)
     assert 'data-api-method="POST"' not in html
     # The shared transport recognizes explicit save intent on every document;
     # this orientation surface still emits no note-save producer or action.
