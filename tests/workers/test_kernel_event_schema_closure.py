@@ -17,12 +17,14 @@ from typing import Any
 import pytest
 
 from app.events.models import new_event
+from app.events.topic_schema_registry import current_schema_ref
 from app.events.types import INGEST_VAULT_CHANGED, PANEL_SCAN_REQUESTED
 from app.outbox import durable as durable_outbox
 from app.services import outbox as outbox_service
 from app.services.outbox import write_outbox_event
 from app.cli.outbox_worker import production_outbox_handlers
 from app.workers import outbox_worker
+from app.workers.outbox_worker import WorkerHandlers
 
 pytestmark = pytest.mark.not_pg
 
@@ -141,7 +143,9 @@ def _tick() -> None:
     assert result.state == "processed", result
 
 
-def _daemon_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+def _daemon_tick(
+    monkeypatch: pytest.MonkeyPatch, handlers: WorkerHandlers | None = None
+) -> None:
     """One tick of the production ``run()`` loop (which copies event_id into the payload)."""
     monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
     monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **_: None)
@@ -150,7 +154,7 @@ def _daemon_tick(monkeypatch: pytest.MonkeyPatch) -> None:
         heartbeat_interval=9999,
         log_heartbeat_interval=None,
         stop_after_ticks=1,
-        handlers=production_outbox_handlers(),
+        handlers=handlers or production_outbox_handlers(),
     )
 
 
@@ -277,3 +281,125 @@ def test_legacy_versions_and_v0_keep_dispatch_semantics(
     else:
         assert len(dead) == 1 and len(seen) == 1
         assert "panel.scan.requested.v1" in table.stored(dead[0])["payload"]["error"]
+
+
+#: One valid payload per registered topic whose closed schema does not declare ``event_id``.
+_CLOSED_WITHOUT_EVENT_ID: dict[str, dict[str, Any]] = {
+    "debrief.trigger.created": {
+        "episode_id": "episode:1",
+        "debrief_id": "debrief-" + "0" * 64,
+        "scope": "work",
+        "bound_artifact_count": 2,
+    },
+    "instance.background_intent.changed": {
+        "event_version": 1,
+        "intent_revision": 2,
+        "registry_revision": 3,
+        "mode": "explicit",
+        "vault_binding_ids": ["binding-1"],
+        "reason": "governed_add",
+    },
+    "instance.default_vault.changed": {
+        "event_version": 1,
+        "registry_revision": 3,
+        "vault_binding_id": "binding-1",
+    },
+    "youtube.sync.completed": {
+        "binding_id": "binding-1",
+        "collection_kind": "subscription_feed",
+        "collection_ref": "UC" + "a" * 22,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "discovered": 1,
+        "enqueued": 1,
+        "deduped": 0,
+        "filtered_out": 0,
+        "not_modified": False,
+        "duration_ms": 5,
+        "quota_units_spent": 0,
+    },
+    "youtube.sync.degraded": {
+        "binding_id": "binding-1",
+        "collection_kind": "subscription_feed",
+        "collection_ref": "UC" + "a" * 22,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "reason_code": "network_error",
+        "detail": "timed out",
+        "duration_ms": 5,
+    },
+}
+
+
+def _dead_letters(table: _OutboxTable) -> list[dict[str, Any]]:
+    return [
+        table.stored(row)["payload"]
+        for row in table.rows
+        if row["topic"] == outbox_worker.OUTBOX_EVENT_DEAD_LETTERED
+    ]
+
+
+def test_every_closed_schema_without_event_id_has_a_sample() -> None:
+    """A new closed schema must be tried through the ``run()`` loop too (#7200)."""
+    found = set()
+    for path in (Path(__file__).resolve().parents[2] / "schemas" / "events").glob("*.schema.json"):
+        topic = path.name.removesuffix(".schema.json").rsplit(".v", 1)[0]
+        if path.name != f"{current_schema_ref(topic)}.schema.json":
+            continue
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        if schema.get("additionalProperties") is False and "event_id" not in schema["properties"]:
+            found.add(topic)
+    assert found == set(_CLOSED_WITHOUT_EVENT_ID)
+
+
+@pytest.mark.parametrize("topic", sorted(_CLOSED_WITHOUT_EVENT_ID))
+def test_daemon_accepts_valid_events_whose_closed_schema_has_no_event_id(
+    table: _OutboxTable, monkeypatch: pytest.MonkeyPatch, topic: str
+) -> None:
+    handled: list[dict[str, Any]] = []
+    handlers = WorkerHandlers(synthesize_debrief=lambda payload, **_: handled.append(dict(payload)))
+    write_outbox_event(
+        new_event(event_type=topic, payload=_CLOSED_WITHOUT_EVENT_ID[topic]), idempotency_key="src"
+    )
+    (source,) = table.rows
+
+    _daemon_tick(monkeypatch, handlers)
+
+    assert source["delivered_at"] == "acked"
+    assert _dead_letters(table) == []
+    assert len(handled) == (1 if topic == "debrief.trigger.created" else 0)
+
+
+def test_daemon_delivers_a_debrief_trigger_to_its_handler(
+    table: _OutboxTable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    topic = "debrief.trigger.created"
+    payload = _CLOSED_WITHOUT_EVENT_ID[topic]
+    write_outbox_event(new_event(event_type=topic, payload=payload), idempotency_key="src")
+    handled: list[dict[str, Any]] = []
+
+    _daemon_tick(
+        monkeypatch,
+        WorkerHandlers(synthesize_debrief=lambda item, **_: handled.append(dict(item))),
+    )
+
+    event_id = table.stored(table.rows[0])["event_id"]
+    assert handled == [{**payload, "event_id": event_id}]
+
+
+@pytest.mark.parametrize("field", ["surprise", "event_id"])
+def test_daemon_still_refuses_a_stored_undeclared_field(
+    table: _OutboxTable, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Only the field the worker added is ignored; one a producer stored is a violation."""
+    topic = "instance.default_vault.changed"
+    table.seed(
+        "row-undeclared",
+        topic,
+        {**_CLOSED_WITHOUT_EVENT_ID[topic], field: "stored"},
+        {"payload_schema": f"{topic}.v1"},
+    )
+
+    _daemon_tick(monkeypatch)
+
+    (dead_letter,) = _dead_letters(table)
+    assert dead_letter["reason"] == "schema_violation" and field in dead_letter["error"]
+    assert dead_letter["original_event_id"]
