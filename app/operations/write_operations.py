@@ -44,6 +44,7 @@ from app.panel.confirmation import (
 from app.planner.provider import build_vault_append_steps
 from app.planner.schema import PlanMetadata
 from app.services.outbox import append_jsonl_outbox_event
+from app.services.review_list import QUEUE_REVIEW_ACTION_ID
 
 
 from app.services.artifact_identity import resolve_note_artifact_identity
@@ -396,6 +397,14 @@ def _apply_proposal(
     ):
         return _refuse(
             OperationStatus.NOT_SUPPORTED, "profile writer is outside this operation binding"
+        )
+    if any(
+        action.mapping is not None and action.mapping.id == QUEUE_REVIEW_ACTION_ID
+        for action in proposal.intent_event.payload.actions
+    ):
+        # The list write happens before this operation could account for it.
+        return _refuse(
+            OperationStatus.NOT_SUPPORTED, "Review list writer is outside this operation binding"
         )
     snapshot = _source_snapshot(request, config, path)
     if isinstance(snapshot, OwnerExecutionResult):

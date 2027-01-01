@@ -124,6 +124,12 @@ def _parse_receipts(lines: list[str]) -> tuple[int | None, int | None, list[str]
     return start, end, receipts
 
 
+def recorded_only_receipt(label: str, timestamp: str | None = None) -> str:
+    """Receipt line for an action that was noted but that nothing carries out."""
+    detail = "recorded only, nothing was done"
+    return f"\u2139\ufe0f {label} ({detail}{f', {timestamp}' if timestamp else ''})"
+
+
 def write_receipts(
     markdown: str,
     new_receipts: list[str],
@@ -227,6 +233,7 @@ __all__ = [
     "annotate_action_ids",
     "new_option_id",
     "parse_action_line",
+    "recorded_only_receipt",
     "remove_actions_from_markdown",
     "stable_action_id",
     "strip_ai_status_block",

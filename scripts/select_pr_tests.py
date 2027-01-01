@@ -1458,6 +1458,18 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ),
     ),
     (
+        # The Review list writer is called from the Panel runtime and the Companion
+        # API, so its regressions are spread over both suites (#7191).
+        "review_list",
+        ("app/services/review_list.py",),
+        (
+            "tests/commitments",
+            "tests/agents/panel_agent/test_unhandled_action_receipt.py",
+            "tests/api/test_queue_review_effect.py",
+            "tests/companion_ui/test_review_list_done.py",
+        ),
+    ),
+    (
         # Quality Wave is the non-blocking acceptance surface for seeded and
         # cold-rebuild scenarios. A direct edit to one of its tests must run
         # the suite rather than fail closed as an unowned path before pytest

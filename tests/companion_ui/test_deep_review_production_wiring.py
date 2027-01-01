@@ -110,10 +110,10 @@ def test_governed_proposal_projection_and_apply_use_existing_guarded_path(
     applied = api.post("/api/panel/confirm", json=body)
     assert applied.status_code == 200
     ack = applied.json()
-    # This normal queue-review producer found no action. Its actual durable
-    # decision is recorded; an event alone cannot establish execution.
-    assert ack["status"] == "logged", ack
-    assert ack["outcome"] == ack["receipt"]["outcome"] == "logged"
+    # The approved note is on the Review list (#7191). That effect, not the event,
+    # is what makes this an executed action.
+    assert ack["status"] == "executed", ack
+    assert ack["outcome"] == ack["receipt"]["outcome"] == "success"
     assert ack["receipt"]["receipt_id"]
     assert api.post("/api/panel/confirm", json=body).json() == ack
     assert confirmation.ConfirmIdempotencyStore(tmp_path / "panel.sqlite3").get(body["idempotency_key"]).model_dump(mode="json") == ack
@@ -131,9 +131,8 @@ def test_governed_proposal_projection_and_apply_use_existing_guarded_path(
     fields = page.render_fields()
     assert fields["panel_last_response"] == ack
     rendered = render_index_html(api_base_url="http://127.0.0.1:18002", note_path="note.md", fields=fields)
-    assert 'data-testid="workspace-panel-receipt"' in rendered
-    assert 'data-testid="workspace-panel-receipt-card"' not in rendered
-    assert 'data-receipt-state="applied"' not in rendered
+    assert 'data-testid="workspace-panel-receipt-card"' in rendered
+    assert 'data-testid="commitment-done"' in rendered
     assert f'data-receipt-id="{ack["receipt"]["receipt_id"]}"' in rendered
     class Elements(HTMLParser):
         def __init__(self) -> None:

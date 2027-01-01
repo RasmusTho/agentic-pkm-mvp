@@ -74,12 +74,12 @@ REGISTERED_MIRRORS: dict[tuple[str, int], str] = {
         "note refresh; the mutating vault-sync path (T-sync) already emitted "
         "ingest.object.* for this note earlier in the same tick."
     ),
-    ("app/agents/panel_agent/runtime.py", 127): (
+    ("app/agents/panel_agent/runtime.py", 158): (
         "_persist_log: appends an in-payload panel_logs entry (observability, not new "
         "domain content); the panel action itself emits panel.action.logged/blocked "
         "via _write_db_outbox_events in the same runtime module."
     ),
-    ("app/agents/panel/writeback.py", 213): (
+    ("app/agents/panel/writeback.py", 219): (
         "upsert_executed_ids: records already-executed panel action ids for "
         "idempotency bookkeeping (S.proposals-adjacent); the action's own execution "
         "emits its event via the panel runtime seam that calls this helper."
@@ -1773,7 +1773,7 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "added source-backed metadata and binding checks before the sink."
     ),
     # -- preserves_existing_payload: update starting from dict(existing.payload) ------------------
-    ("app/agents/panel/writeback.py", 213): (
+    ("app/agents/panel/writeback.py", 219): (
         "preserves_existing_payload: panel writeback updates from dict(existing.payload); save_object"
         " -> store_objects; a stamped episode_ref survives (new-object branch has no prior row to "
         "drop)."
@@ -1782,7 +1782,7 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "preserves_existing_payload: panel execution updates from dict(existing.payload or {}); "
         "save_object -> store_objects."
     ),
-    ("app/agents/panel_agent/runtime.py", 127): (
+    ("app/agents/panel_agent/runtime.py", 158): (
         "preserves_existing_payload: _persist_log appends to dict(existing.payload); save_object -> "
         "store_objects; episode_ref preserved."
     ),

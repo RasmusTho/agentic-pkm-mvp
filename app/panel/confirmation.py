@@ -1176,10 +1176,18 @@ class PanelConfirmationService:
         projection_state = getattr(result, "projection_state", "not_required")
         source_failure = getattr(result, "source_failure", None)
         if source_failure:
+            # The note was not updated, but an effect outside it may have taken place.
+            completed = list(getattr(result, "emitted_events", None) or [])
+            receipt_id = _first_event_receipt_id(completed, "panel.action.logged")
             resp = ConfirmResponse(
                 proposal_id=request.proposal_id, artifact_id=request.artifact_id,
                 status=source_failure, outcome=source_failure,
                 error=getattr(result, "acknowledgement_error", None) or "panel_source_reconciliation_required",
+                receipt=Receipt(
+                    receipt_id=receipt_id, action_taken="confirm", outcome="success",
+                    timestamp=datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+                ) if receipt_id else None,
+                events_emitted=[_event_name(event) for event in completed],
                 trace_id=proposal.trace_id or request.idempotency_key,
                 idempotency_key=request.idempotency_key,
                 source_receipt=source_receipt, source_state=source_state,

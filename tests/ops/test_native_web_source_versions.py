@@ -111,6 +111,16 @@ def test_serial_original_daily_sources_acknowledgement_fault_restore_and_drift(s
     assert marker.is_file() and marker.stat().st_mode & 0o777 == 0o600
     assert data['capture_note_path'] in data['daily']['source_files']
     generate_daily(daily, effects)
+    # As in PILOT_ORDER, the daily fault and restore finish before the Deep approval. The
+    # approval adds a Review item (#7191), which a briefing generated after it would show.
+    effects['daily-briefing']['degrade_source'] = 1
+    daily.grant('degrade_source')
+    daily.write(False)
+    daily.require_current()
+    effects['daily-briefing']['restore_source'] = 1
+    daily.grant('restore_source')
+    daily.write(True)
+    daily.require_restored()
     monkeypatch.setenv('PANEL_AGENT_DECIDER', 'rule')
     proposal_id = _stage_queue_review_panel_proposal({'note_path': data['review_note_path'], 'artifact_uuid': data['review_note_uuid']})
     confirmation._proposal_store.get(proposal_id).proposed_at = 0.0
@@ -128,13 +138,7 @@ def test_serial_original_daily_sources_acknowledgement_fault_restore_and_drift(s
     admitted = state.begin_request('/api/companion/capture', {'text': 'Synthetic guarded capture.'})
     state.observe('/api/companion/capture', _capture(), admitted)
     daily.require_current()
-    effects['daily-briefing']['degrade_source'] = 1
-    daily.grant('degrade_source')
-    daily.write(False)
-    daily.require_current()
-    effects['daily-briefing']['restore_source'] = 1
-    daily.grant('restore_source')
-    daily.write(True)
+    # The approval put its note on the Review list. Today's finished briefing is unchanged.
     daily.require_restored()
     immutable = vault / fixture.NOTE_PATH if immutable_source == 'note' else marker
     immutable.write_text(immutable.read_text() + '\nUnrelated drift.\n')
@@ -151,6 +155,10 @@ def test_normal_panel_request_acknowledgement_and_daily_owned_versions(sources, 
     # Normal rule-mode producer for this bounded write assertion. Native
     # qualification preserves its baked settings and selected real integration.
     monkeypatch.setenv('PANEL_AGENT_DECIDER', 'llm' if fault == 'no_action' else 'rule')
+    if fault == 'no_action':
+        # Product never lets the model drop an approved note (#7191). Undo that here to
+        # get the no-action writeback that this observer must still refuse.
+        monkeypatch.setattr('app.agents.panel_agent.graph._is_owner_decision', lambda action: False)
     vault, data, effects, state, daily = sources
     proposal_id = _stage_queue_review_panel_proposal({'note_path': data['review_note_path'], 'artifact_uuid': data['review_note_uuid']})
     confirmation._proposal_store.get(proposal_id).proposed_at = 0.0
@@ -178,10 +186,10 @@ def test_normal_panel_request_acknowledgement_and_daily_owned_versions(sources, 
         with pytest.raises(web.NativeWebRefusal, match='poststate_drift'):
             state.observe('/api/panel/confirm', ack, admitted)
         return
-    # This normal queue-review producer logs its action and writes the exact
-    # status receipt. The original Deep executed/success proof still refuses
-    # this response as feature acceptance; version evolution is narrower.
-    assert ack['status'] == 'logged' and ack['receipt']['receipt_id']
+    # The approved note is on the Review list (#7191), so this normal producer
+    # executes its action and writes the exact status receipt.
+    assert ack['status'] == 'executed' and ack['receipt']['outcome'] == 'success'
+    assert ack['receipt']['receipt_id']
     if fault == 'before_observe':
         path.write_text(path.read_text() + '\nUnacknowledged after normal panel write.\n')
         with pytest.raises(web.NativeWebRefusal, match='poststate_drift'):
