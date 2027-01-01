@@ -522,9 +522,9 @@ class DeepReview(CoreFlow):
         assert self.page.get_by_test_id("reentry-card").get_attribute("data-reentry-treatment") in {"full_mist", "long_mist"}, "qualified_reentry_rung_required"
         self._admit_navigation()
         resume.click()
-        self.page.get_by_test_id("workspace-note-rendered").wait_for(state="visible")
+        # The prior view was the editor, so Resume opens the editor again.
         self.page.wait_for_function("document.body.dataset.resumePosition === 'restored'")
-        actual = self.page.locator('[data-testid="workspace-note-source-editor"]:visible').first.evaluate("e => ({start:e.selectionStart,end:e.selectionEnd,editor_scroll:e.scrollTop,reading_scroll:e.closest('.note-body').scrollTop})")
+        actual = self.page.locator('[data-testid="workspace-note-source-editor"]:visible').first.evaluate("e => ({mode:e.hidden ? 'read' : 'edit',start:e.selectionStart,end:e.selectionEnd,editor_scroll:e.scrollTop,reading_scroll:e.closest('.note-body').scrollTop})")
         assert actual == {key: self.prior_view[key] for key in actual}, "runtime_admitted_ephemeral_position_not_restored"
         self._proof(runtime_leave_point=leave, absence=absence, prior_view=self.prior_view, restored=actual)
 
