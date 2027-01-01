@@ -21,11 +21,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.vault.paths import get_vault_system_dir_rel, resolve_vault_system_dir_rel_or_default
+from app.vault.companion_paths import LEGACY_COMPANIONS_DIR as _LEGACY_COMPANIONS_DIR
+from app.vault.companion_paths import is_companion_path as is_companion_path  # re-exported for existing callers
+from app.vault.paths import get_vault_system_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD
 from scripts.yaml_roundtrip import dump_frontmatter, load_frontmatter
 
-_LEGACY_COMPANIONS_DIR = Path("_system/companions")
 _LEGACY_HEAL_LOG_PATH = Path("_system/heal_log.jsonl")
 
 # Matches ![[...]] embed syntax only — NOT plain [[note]] wiki-links.
@@ -117,46 +118,6 @@ def _heal_log_path(vault_root: Path | None = None) -> Path:
 def companion_path(uuid: str, vault_root: Path | None = None) -> Path:
     """Return the vault-relative path for a companion file."""
     return _companions_dir(vault_root) / f"{uuid}.md"
-
-
-def is_companion_path(
-    path: Path, vault_root: Path | None = None, *, configured_system_dir: Path | str | None = None
-) -> bool:
-    """Whether a locator belongs to the retained companion continuity set.
-
-    Accept vault-relative paths and absolute paths inside the bound vault,
-    including missing files during deletion/replay. Exclude only canonical and
-    legacy companion subtrees, preserving ordinary system-folder sources.
-    """
-    directories = [_LEGACY_COMPANIONS_DIR]
-    if vault_root is not None:
-        root = vault_root.expanduser().resolve()
-        candidate = path if path.is_absolute() else root / path
-        system_dir = (
-            configured_system_dir
-            if configured_system_dir is not None
-            else resolve_vault_system_dir_rel_or_default(root)
-        )
-        directories.append(Path(system_dir) / "companions")
-        # Preserve the lexical system-owned boundary even for a missing file
-        # or a symlink. An ordinary symlink to a companion is excluded too.
-        relative: Path | None
-        try:
-            relative = candidate.relative_to(root)
-        except ValueError:
-            relative = None
-        if relative is not None and any(relative.is_relative_to(directory) for directory in directories):
-            return True
-        try:
-            path = candidate.resolve().relative_to(root)
-        except (OSError, ValueError):
-            return False
-    else:
-        if path.is_absolute():
-            return False
-        if configured_system_dir is not None:
-            directories.append(Path(configured_system_dir) / "companions")
-    return any(path.is_relative_to(directory) for directory in directories)
 
 
 # ---------------------------------------------------------------------------
