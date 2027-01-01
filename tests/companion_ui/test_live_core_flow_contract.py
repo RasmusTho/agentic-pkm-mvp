@@ -9,7 +9,9 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -1829,3 +1831,38 @@ def test_committed_receipt_refuses_before_http(tmp_path, monkeypatch, fault):
         for p in tmp_path.rglob("*")
         if p.is_file() and not p.is_relative_to(tmp_path / "runner")
     } == before
+
+
+def test_read_survives_a_connection_the_server_just_closed() -> None:
+    """An idle connection can close as it is reused. Reading again is safe; a dead server is not hidden."""
+    pytest.importorskip("playwright")
+    from playwright.sync_api import sync_playwright
+
+    def serve(listener: socket.socket, answers: tuple[bool, ...]) -> None:
+        for answer in answers:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)
+                if answer:
+                    connection.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Content-Length: 12\r\nConnection: close\r\n\r\n{\"ok\": true}"
+                    )
+
+    with sync_playwright() as playwright:
+        context = playwright.request.new_context()
+        try:
+            for answers in ((False, True), (False, False)):
+                with socket.create_server(("127.0.0.1", 0)) as listener:
+                    threading.Thread(target=serve, args=(listener, answers), daemon=True).start()
+                    runner = CoreFlow.__new__(CoreFlow)
+                    runner.d = {"request_ms": 5000}
+                    runner.page = SimpleNamespace(request=context)
+                    url = f"http://127.0.0.1:{listener.getsockname()[1]}/search"
+                    if answers[-1]:
+                        assert runner._get(url) == {"ok": True}
+                    else:
+                        with pytest.raises(Blocked, match="endpoint_unreachable"):
+                            runner._get(url)
+        finally:
+            context.dispose()
