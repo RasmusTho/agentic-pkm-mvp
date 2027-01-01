@@ -70,7 +70,7 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/media` | execution | `support` | SIP |  |
 | `app/meeting_context` | execution | `canonical` | CAO |  |
 | `app/memory_kv` | memory | `support` | MEM |  |
-| `app/middleware` | execution | `support` | HIX |  |
+| `app/middleware` | foundation | `support` | HIX |  |
 | `app/mimer_mcp` | foundation | `support` | EBF |  |
 | `app/model_access` | foundation | `canonical` | EBF | Shared model-access router; imports secret installation code from app.ops. |
 | `app/objects` | memory | `canonical` | PDM |  |

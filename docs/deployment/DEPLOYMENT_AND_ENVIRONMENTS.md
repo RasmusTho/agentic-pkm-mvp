@@ -3298,6 +3298,18 @@ release tree of the running image for the renderer:
 7. Check: the discovery documents answer through Funnel; `/mcp` without a token answers 401;
    `/`, an arbitrary path and `/oauth/authorize` are not reachable through Funnel.
 
+**SSO mode (off by default, ADR-0072 section 7).** After steps 1–5, make the channel's own SSO provider
+the authorization server:
+`<remote> run --rm remote-admin app.remote_mcp.oauth use-sso --config /app/remote-mcp/oauth/oauth.json --issuer <issuer> --jwks-url <jwks-url> --audience <connector-client-id> --owner-subject <owner-subject>`,
+then `<remote> restart remote-mcp remote-consent`. In Claude, use the client id and secret from SSO, not
+from `handover`. Of the step 6 mappings only `/mcp` and `/.well-known/oauth-protected-resource` are
+needed; the consent listener stays up but serves nothing. To return, run
+`<remote> run --rm remote-admin app.remote_mcp.oauth use-embedded --config /app/remote-mcp/oauth/oauth.json`,
+restart the same two services and restore the step 6 mappings. Do this before rolling back to an image
+from before SSO mode; that image refuses the config. Turning SSO mode on for a channel needs the
+owner's go-ahead. Rules and what to do after a leak: `docs/SECURITY.md`, "Owner sign-in to remote MCP
+with SSO tokens".
+
 **Kill and rollback.** In order of authority. The grant revoke needs only the image and the
 grant directory, so it works even if the rendered file is gone:
 `docker run --rm --network none --log-driver none --cap-drop ALL --read-only -u <api-uid:gid> -v <state-dir>/grant:/app/remote-mcp/grant <api-image> python -m app.remote_mcp.grant revoke --path /app/remote-mcp/grant/remote-grant.json`

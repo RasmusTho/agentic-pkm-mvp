@@ -93,6 +93,12 @@ it, with these role-based corrections:
 - **`archival`, `retention`, `rebuildability` → governance.** They are lifecycle policy and
   continuity checks.
 
+Later role corrections:
+
+- **`middleware` → foundation** (2026-12-31, #7158). It holds request tracing and the shared SSO token
+  verifier (ADR-0072), which Product, remote MCP and Builder surfaces all use. It imports only
+  `observability`.
+
 Mixed-role packages (for example `ops`, `services`, `model_access`) stay whole and carry a registry
 note; splitting them is follow-up work. Packages with no production importer are marked
 `deprecated` with a removal note.
