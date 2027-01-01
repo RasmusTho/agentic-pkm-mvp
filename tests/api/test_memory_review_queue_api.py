@@ -459,3 +459,20 @@ def test_terminal_decision_with_uninitialized_vault_returns_picker(
     assert data["reason"] == "no_vault_bound"
     assert data["configured_vault_root"] == str(vault.resolve())
     assert queue.get(candidate.candidate_id).status is ReviewStatus.PENDING
+
+
+def test_why_now_names_no_internal_id(
+    client: TestClient, queue: MemoryCandidateReviewQueue
+) -> None:
+    note_uuid = "59690000-0000-4000-8000-000000000001"
+    entry = queue.enqueue(_candidate(generated_by=None, derived_from=note_uuid))
+    url = _decision_url(entry.candidate_id)
+    before = client.get("/api/companion/memory/review-queue").json()["candidates"][0]
+    assert note_uuid not in before["why_now"] and before["derived_from"] == note_uuid
+
+    response = client.post(url, json={"action": "revise", "reviewed_by": "reviewer"})
+    assert response.status_code == 200, response.text
+    (revised,) = client.get("/api/companion/memory/review-queue").json()["candidates"]
+    assert revised["revision_of"] == entry.candidate_id
+    assert entry.candidate_id not in revised["why_now"]
+    assert "revises an earlier candidate" in revised["why_now"]
