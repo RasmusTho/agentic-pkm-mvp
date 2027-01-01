@@ -173,6 +173,54 @@ class PanelRuntimeResult(BaseModel):
     acknowledgement_error: str | None = None
 
 
+def _append_outbox_events(outbox: Path, events: Iterable[Any]) -> None:
+    for event in events:
+        if not append_jsonl_outbox_event(outbox, event, default_source="panel_agent.runtime"):
+            raise RuntimeError("Panel notification was not persisted")
+
+
+def _source_write_failed(
+    state: PanelAgentState,
+    intent_event: PanelIntentEvent,
+    emitted_events: list[Any],
+    outbox: Path,
+    *,
+    source_failure: str,
+    source_state: str = "not_applied",
+    source_receipt: WriteReceipt | None = None,
+) -> PanelRuntimeResult:
+    """Report a failed note write, and keep the receipts of effects that did take place.
+
+    A note can already be on the Review list when its own text turns out to be unwritable.
+    That effect stays, so its receipt is saved here. Every other event waited for the note
+    write and is dropped with it.
+    """
+    completed_ids = {r.id for r in state.action_results if (r.details or {}).get("completed_effect")}
+    completed = [
+        event
+        for event in emitted_events
+        if getattr(event, "event", None) == "panel.action.logged"
+        and ((event.payload or {}).get("action") or {}).get("id") in completed_ids
+    ]
+    acknowledgement_error = None
+    try:
+        _write_db_outbox_events(completed)
+        _append_outbox_events(outbox, completed)
+    except Exception:
+        completed = []
+        source_failure = "recovery_required"
+        acknowledgement_error = "authority_receipt_persistence_failed"
+    return PanelRuntimeResult(
+        intent=intent_event,
+        actions=state.action_results,
+        emitted_events=completed,
+        source_receipt=source_receipt,
+        source_state=source_state,
+        source_failure=source_failure,
+        acknowledgement_error=acknowledgement_error,
+    )
+
+
 def execute_panel_intent(
     intent_event: PanelIntentEvent,
     *,
@@ -440,16 +488,19 @@ def execute_panel_intent(
         )
     except KnowledgeWriteConflict as exc:
         staged = exc.receipt is not None and exc.receipt.outcome == "conflict_staged"
-        return PanelRuntimeResult(
-            intent=intent_event, actions=state.action_results,
+        return _source_write_failed(
+            state, intent_event, emitted_events, resolved_outbox,
             source_receipt=exc.receipt,
             source_state="not_applied" if staged else "unknown",
             source_failure="conflicted" if staged else "recovery_required",
         )
     except WritesBlockedError:
-        return PanelRuntimeResult(intent=intent_event, actions=state.action_results, source_failure="rejected")
+        return _source_write_failed(state, intent_event, emitted_events, resolved_outbox, source_failure="rejected")
     except Exception:
-        return PanelRuntimeResult(intent=intent_event, actions=state.action_results, source_state="unknown", source_failure="recovery_required")
+        return _source_write_failed(
+            state, intent_event, emitted_events, resolved_outbox,
+            source_state="unknown", source_failure="recovery_required",
+        )
 
     acknowledgement_error = None
     try:
@@ -474,9 +525,7 @@ def execute_panel_intent(
             plan_panel_actions(state.panel_action_intent, event_id=intent_event.event_id, trace_id=intent_event.trace_id)
         _write_db_outbox_events(emitted_events)
         acknowledgement_error = "authority_receipt_persistence_failed"
-        for event in emitted_events:
-            if not append_jsonl_outbox_event(resolved_outbox, event, default_source="panel_agent.runtime"):
-                raise RuntimeError("Panel notification was not persisted")
+        _append_outbox_events(resolved_outbox, emitted_events)
         acknowledgement_error = None
         if state.log_entry:
             _persist_log(intent_event.payload.note, state.log_entry)

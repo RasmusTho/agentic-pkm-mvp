@@ -238,6 +238,9 @@ flow binds the text and SHA-256 version to one raw-byte read before transformati
 AUTOOPS-04 adapter requires a caller version. An applied source write exposes the original
 `source_receipt` in `ConfirmResponse`; `source_state` and `projection_state` distinguish committed
 source from derived work. A source refusal or indeterminate write never returns `executed`.
+`queue_review` changes the Review list before the note is written. If that note write is then refused
+or indeterminate, the note stays on the list and the list change keeps its own receipt: a `conflicted`
+or `rejected` response carries it in `receipt`, next to `source_state`, and the inspector shows it.
 Post-source acknowledgement or companion-refresh failure reports `recovery_required`, retains
 the source receipt in a cached recovery response, removes the committed proposal from pending work,
 and does not repeat the source write. A final confirm audit-sink failure preserves the existing

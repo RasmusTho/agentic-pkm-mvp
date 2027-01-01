@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 import app.agents.panel_agent.graph as panel_graph
+import app.agents.panel_agent.runtime as panel_runtime
 import app.panel.confirmation as confirmation
 from app.briefing import compose
 from app.domain.commitments import CommitmentRecord
@@ -23,6 +24,8 @@ from app.events.panel import (
     PanelIntentEvent,
     PanelIntentPayload,
 )
+from app.knowledge.contracts import NoteLocator, WriteReceipt
+from app.knowledge.errors import KnowledgeWriteConflict
 from app.services import commitment_persistence
 from app.services.commitment_persistence import load_commitments, persist_commitment
 from app.vault.companion_paths import is_companion_path
@@ -138,6 +141,68 @@ def test_failed_list_write_is_not_reported_as_executed(
     # The failure does not stand in the way of a new try.
     assert flow.approve()["status"] == "executed"
     assert len(flow.review_list()) == 1
+
+
+def _refuse_note_write(fault: pytest.MonkeyPatch, error: Exception) -> None:
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+
+    fault.setattr(panel_runtime, "write_note_from_absolute", refuse)
+
+
+def test_listed_note_has_a_receipt_when_the_note_changed_meanwhile(
+    flow: ReviewFlow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conflict = WriteReceipt(
+        operation="write_note",
+        locator=NoteLocator(vault="Vault", path="note.md"),
+        adapter="fs_vault",
+        outcome="conflict_staged",
+        conflict_artifact="note.concurrent-save-test.md",
+    )
+    before = flow.note_text()
+    with monkeypatch.context() as fault:
+        _refuse_note_write(fault, KnowledgeWriteConflict("note changed", receipt=conflict))
+        confirmed = flow.approve()
+
+    # The status is about the note, and a refused note write is never "executed". The
+    # receipt is about the Review list, where the note now is.
+    assert (confirmed["status"], confirmed["source_state"]) == ("conflicted", "not_applied")
+    assert flow.note_text() == before
+    assert len(flow.review_list()) == 1
+    assert confirmed["receipt"]["outcome"] == "success"
+    assert confirmed["events_emitted"] == ["panel.action.logged"]
+    [receipt] = [
+        row
+        for row in flow.note_receipts()
+        if row["receipt_id"] == confirmed["receipt"]["receipt_id"]
+    ]
+    assert receipt["state"] == "applied"
+
+    assert flow.approve()["status"] == "executed"
+    assert len(flow.review_list()) == 1
+
+
+@pytest.mark.parametrize("receipt_is_saved", [True, False])
+def test_uncertain_note_write_is_not_acknowledged_but_the_list_change_is_recorded(
+    flow: ReviewFlow, monkeypatch: pytest.MonkeyPatch, receipt_is_saved: bool
+) -> None:
+    with monkeypatch.context() as fault:
+        _refuse_note_write(fault, OSError("disk error"))
+        if not receipt_is_saved:
+            fault.setattr(panel_runtime, "append_jsonl_outbox_event", lambda *_a, **_k: False)
+        response = flow.confirm_response()
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert (detail["state"], detail["source_state"]) == ("not_acknowledged", "unknown")
+    assert detail["error"] == (
+        "panel_source_reconciliation_required"
+        if receipt_is_saved
+        else "authority_receipt_persistence_failed"
+    )
+    assert len(flow.review_list()) == 1
+    assert [row["state"] for row in flow.note_receipts()] == ["applied"] * receipt_is_saved
 
 
 def test_note_is_listed_once_and_can_be_queued_again_after_done(flow: ReviewFlow) -> None:

@@ -160,7 +160,7 @@ ALLOWED_DIRECT_SIDE_EFFECTS: dict[SideEffectCall, AllowedSideEffect] = {
     ),
     SideEffectCall(
         "app/agents/panel_agent/runtime.py",
-        "execute_panel_intent",
+        "_append_outbox_events",
         "append_jsonl_outbox_event",
     ): AllowedSideEffect(
         1,

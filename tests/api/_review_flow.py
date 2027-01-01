@@ -33,13 +33,18 @@ class ReviewFlow:
         self._keys = 0
 
     def approve(self, note_path: str = "note.md") -> dict[str, Any]:
+        confirmed = self.confirm_response(note_path)
+        assert confirmed.status_code == 200, confirmed.text
+        return confirmed.json()
+
+    def confirm_response(self, note_path: str = "note.md") -> Any:
         queued = self.api.post(
             "/api/companion/vault-browser/actions/queue-review", json={"note_path": note_path}
         )
         assert queued.status_code == 200, queued.text
         self.pass_same_turn_limit()
         self._keys += 1
-        confirmed = self.api.post(
+        return self.api.post(
             "/api/panel/confirm",
             json={
                 "proposal_id": queued.json()["proposal_id"],
@@ -48,8 +53,6 @@ class ReviewFlow:
                 "idempotency_key": f"approve-{self._keys}",
             },
         )
-        assert confirmed.status_code == 200, confirmed.text
-        return confirmed.json()
 
     def review_list(self, note_path: str = "note.md") -> list[dict[str, Any]]:
         response = self.api.get("/api/companion/workspace", params={"note_path": note_path})
@@ -60,7 +63,7 @@ class ReviewFlow:
         response = self.api.get("/api/companion/vault-browser")
         assert response.status_code == 200, response.text
         note = next(n for n in response.json()["notes"] if n["note_path"] == note_path)
-        return note["receipts"]
+        return note.get("receipts") or []
 
     def done(self, item_id: str = ITEM_ID) -> Any:
         return self.api.post(f"/api/companion/commitments/{item_id}/complete")
