@@ -16,7 +16,7 @@ from app.objects import ObjectStore
 from app.runtime import runtime_loop
 from app.search import service as search_service
 from app.services.companion_note import companion_path, read_companion, write_companion
-from app.services import companion_note
+from app.vault import companion_paths
 from app.stores.memory import MemoryVectorIndex
 from app.watcher import registry, vault_watcher
 from app.watcher.settings_delta import SettingsSourceDeltaResult
@@ -125,13 +125,13 @@ def test_registry_scan_excludes_companions_and_keeps_sources(
     monkeypatch.delenv("VAULT_SYSTEM_DIR_REL")
     monkeypatch.setenv("VAULT_LAYOUT_NOTE_REL", f"{SYSTEM_DIR}/vault.layout.md")
     predicate_resolutions: list[Path] = []
-    original_resolver = companion_note.resolve_vault_system_dir_rel_or_default
+    original_resolver = companion_paths.resolve_vault_system_dir_rel_or_default
 
     def resolve_system_dir(root: Path) -> str:
         predicate_resolutions.append(root)
         return original_resolver(root)
 
-    monkeypatch.setattr(companion_note, "resolve_vault_system_dir_rel_or_default", resolve_system_dir)
+    monkeypatch.setattr(companion_paths, "resolve_vault_system_dir_rel_or_default", resolve_system_dir)
     reloaded: list[Path] = []
 
     def reload_settings(*, rel_path: Path, vault_root: Path) -> SettingsSourceDeltaResult:

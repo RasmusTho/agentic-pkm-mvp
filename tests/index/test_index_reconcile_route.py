@@ -143,3 +143,32 @@ def test_reconcile_read_only_default(tmp_path, monkeypatch) -> None:
         reset_diagnose_cache()
         _reset_store_backend_cache_only()
         _drop_schema(base_dsn, schema)
+
+
+def test_coverage_gap_ignores_companion_notes(tmp_path, monkeypatch) -> None:
+    """Companion notes are never ingested, so only the ordinary note is a gap."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from app.vault.companion_paths import is_companion_path
+    from app.vault.paths import resolve_vault_system_dir_rel_or_default
+
+    vault_root = tmp_path / "vault"
+    companions = vault_root / resolve_vault_system_dir_rel_or_default(vault_root) / "companions"
+    companions.mkdir(parents=True)
+    companion = companions / "11111111-1111-4111-8111-111111111111.md"
+    companion.write_text("# Companion\n", encoding="utf-8")
+    note = vault_root / "orphan-note.md"
+    note.write_text("# Orphan note\n", encoding="utf-8")
+    assert is_companion_path(companion, vault_root)
+
+    monkeypatch.setattr("app.config.paths.resolve_optional_vault_root", lambda: vault_root)
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value.fetchall.return_value = []
+    monkeypatch.setattr("app.stores.pg._connect", lambda: nullcontext(connection))
+
+    assert inspect_vault_coverage_gap() == {
+        "checked": 1,
+        "missing_count": 1,
+        "missing_sample_paths": [str(note)],
+    }
