@@ -81,6 +81,7 @@ from app.governance.governed_write import (
 )
 from app.agents.panel.parser import parse_panel as parse_panel_state
 from app.agents.panel_agent.parser import find_panels, parse_panel as parse_panel_block
+from app.components.llm.question_intent_classifier import TimeLimitedQuestionIntentClassifier
 from app.knowledge.write_ops import append_note_relative
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services.outbox import (
@@ -119,6 +120,11 @@ _WRITE_CLASS = "vault_capture_append"
 _EVENT_SOURCE = "companion.capture"
 _STATE_OWNER = "knowledge"
 _GOVERNED_WRITE_ADAPTER = GovernedWriteAdapter()
+
+#: The longest a stored capture waits for the optional question check (#7202). A loaded
+#: model answers in 1.5 to 3.2 s (DEV, 2027-01-01), a cold one took 142 s. The smallest
+#: Companion gateway budget for a capture is 10 s.
+QUESTION_CHECK_TIME_LIMIT_SECONDS = 5.0
 
 
 class CaptureEventPersistenceError(RuntimeError):
@@ -304,6 +310,9 @@ def _offer_question_registration_proposal(
         return propose_question_registration(
             capture_note_path=vault_root / note_rel,
             vault_root=vault_root,
+            classifier=TimeLimitedQuestionIntentClassifier(
+                time_limit_seconds=QUESTION_CHECK_TIME_LIMIT_SECONDS
+            ),
             trace_id=trace_id,
         )
     except InvalidDecisionTokenError:
