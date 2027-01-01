@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import copy
+import importlib
 import json
 import os
 from datetime import UTC, datetime
@@ -46,7 +47,8 @@ def _reports(binding=None):
     ack = {'status': 'executed', 'outcome': 'success', 'receipt': {'receipt_id': 'test-receipt'}}
     capture = {'outcome': 'written', 'trace_id': 'test-capture'}
     proofs = {
-        'native_admission': {'native': native, 'served_sha': binding['source_sha']},
+        'native_admission': {'native': native, 'served_sha': binding['source_sha'],
+            'health': {'full_health': False, 'without_model_access': ['embedding_index', 'llm_access', 'llm_task_routes']}},
         'a1_overlay_selection_continuity': {'cycles': 2, 'selection': {'start': 1}},
         'a1_runtime_resume_position': {'prior_view': {'artifact_id': 'test', 'note_path': 'note.md', 'start': 1, 'end': 2, 'editor_scroll': 3, 'reading_scroll': 4},
             'restored': {'start': 1, 'end': 2, 'editor_scroll': 3, 'reading_scroll': 4},
@@ -721,6 +723,35 @@ def test_required_identity_and_integrations_cannot_false_green(tmp_path, monkeyp
                                   calendar_path='/calendar/', scope='work'))
         assert len(rows) == 1 and rows[0].etag == source['calendar_etag'].strip('"')
         assert rows[0].uid == source['calendar_uid'] and source['report_count'] == 1
+
+
+def test_index_exemption_matches_the_real_health_check(monkeypatch):
+    # The exemption is a literal; the Product's own check must still produce it.
+    # `app.cli.health` the attribute is a Click group; the checks live in the module.
+    health = importlib.import_module('app.cli.health')
+    from app.index import doctor
+    from app.model_access.executor_network_policy import ExecutorNetworkConfigurationError
+    def unconfigured():
+        raise ExecutorNetworkConfigurationError('path_configuration_missing')
+    monkeypatch.setattr(doctor, 'diagnose_index', unconfigured)
+    row = {**health._check_embedding_index(), 'required': True}
+    payload = {'ok': False, 'checks': {'embedding_index': row}, 'runtime': {'db': {'ok': True}, 'worker': {'ok': True}}}
+    assert web.isolated_health(payload) == ({'full_health': False, 'without_model_access': ['embedding_index']}, [])
+    monkeypatch.setattr(doctor, 'diagnose_index', lambda: {'rebuild_required': True})
+    payload['checks']['embedding_index'] = {**health._check_embedding_index(), 'required': True}
+    assert web.isolated_health(payload)[1] == ['embedding_index']
+    assert web.isolated_health({'ok': False})[1] == ['runtime.db', 'runtime.worker']
+
+
+@pytest.mark.parametrize('health', [None, {'full_health': True, 'without_model_access': ['llm_access']},
+                                    {'full_health': False, 'without_model_access': ['db']}])
+def test_host_consumer_refuses_an_admission_that_hides_missing_health(health):
+    from app.ops.native_web_reports import _deep_proof
+    report = _reports()['deep-review']
+    row = report['scenarios'][0]
+    assert row['id'] == 'native_admission' and _deep_proof(row, report)
+    row['proof']['health'] = health
+    assert not _deep_proof(row, report)
 
 
 @pytest.mark.parametrize('fault', ['interrupt', 'cleanup', 'foreign'])

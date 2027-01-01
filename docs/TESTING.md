@@ -942,6 +942,12 @@ Fixed read-only snapshots contain
 the already-installed native Playwright 1.63.0/Chromium 1243 and the selected Piper sv-SE/Kokoro
 en-US assets; cache/audio and other mutable data stay disposable. There are no channel credentials,
 persistent channel mounts, host/Docker sockets, arbitrary commands or selectable test profiles.
+The candidate therefore has no model access, and full operator health cannot pass inside it. By owner
+decision (2027-01-01) Deep Review's `native_admission` excuses exactly `llm_access`, `llm_task_routes`
+and `embedding_index`, the last only when its reason is the missing model configuration. Every other
+required check, the database and the worker must be healthy, and the proof names each excused check in
+`health.without_model_access`. A PASS here is therefore no evidence of model access or index health;
+channel acceptance still requires full health.
 The Product image has no browser OS libraries. The runner resolves them with `ldd` from the host's
 installed browser, adds the NSS modules it opens by name, and binds them as hash-checked read-only
 assets for the pilot/browser process only; libc and the compiler runtime stay the image's own. An

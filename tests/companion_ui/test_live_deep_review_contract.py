@@ -289,6 +289,31 @@ def test_preflight_rejects_wrong_identity_before_effect(
     assert persisted["passed"] is False and persisted["effects"] == runner.effects
 
 
+def test_missing_model_access_still_blocks_outside_the_isolated_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _runner(tmp_path)
+    get = runner.page.get
+    health = {"environment": "test", "ok": False, "checks": {"llm_access": {"required": True, "ok": False}},
+              "runtime": {"db": {"ok": True}, "worker": {"ok": True}}}
+    monkeypatch.setattr(runner.page, "get", lambda url, **kwargs: SimpleNamespace(
+        ok=True, status=200, url=url, json=lambda: health) if url.endswith("/api/operator/health") else get(url, **kwargs))
+    with pytest.raises(AssertionError, match="required_health_failed:llm_access"):
+        runner.native_admission()
+
+
+@pytest.mark.parametrize("health", [
+    None,
+    {"full_health": True, "without_model_access": ["llm_access"]},
+    {"full_health": False, "without_model_access": []},
+    {"full_health": False, "without_model_access": ["index_outbox"]},
+])
+def test_admission_proof_must_name_what_health_was_missing(health: Any) -> None:
+    report = _validator_report()
+    row = next(row for row in report["scenarios"] if row["id"] == "native_admission")
+    assert acceptance_passed(report)
+    row["proof"]["health"] = health
+    assert not acceptance_passed(report)
+
+
 def _request(runner: DeepReview, payload: dict[str, Any], *, url: str | None = None) -> Any:
     sent: list[str] = []
     route = SimpleNamespace(
@@ -332,7 +357,7 @@ def _validator_report() -> dict[str, Any]:
     """A structural validator input, explicitly synthetic test data."""
     native = _native(_manifest(Path("/private/tmp/contract-only")))
     proof: dict[str, dict[str, Any]] = {
-        "native_admission": {"native": native, "served_sha": "a" * 40},
+        "native_admission": {"native": native, "served_sha": "a" * 40, "health": {"full_health": True, "without_model_access": []}},
         "a1_overlay_selection_continuity": {"cycles": 2, "selection": {"start": 3, "end": 8}},
         "a1_runtime_resume_position": {"runtime_leave_point": {"status": "present", "artifact_ref": {"artifact_uuid": "synthetic", "logical_ref": "note.md"}}, "prior_view": {"artifact_id": "synthetic", "note_path": "note.md", "start": 3, "end": 8, "editor_scroll": 0, "reading_scroll": 10}, "restored": {"start": 3, "end": 8, "editor_scroll": 0, "reading_scroll": 10}},
         "b4_all_overlay_focus_escape_return": {"overlays": {name: {"focus_trap": True, "escape": True, "focus_return": True} for name in ("cmd", "capture", "receipts", "settings", "memory", "map")}},

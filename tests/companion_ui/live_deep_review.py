@@ -18,6 +18,7 @@ from urllib.parse import quote, urljoin, urlparse
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from app.ops.native_web_acceptance import health_proof_valid, isolated_health
 from app.ops.native_web_runtime import CAPTURE_ROUTES
 from tests.companion_ui.live_core_flow import (
     Blocked,
@@ -239,6 +240,7 @@ def _actual_proof(row: dict[str, Any], report: dict[str, Any]) -> bool:
             and native.get("test_resource_version") == report["test_resource_version"]
             and bool(native.get("configuration_hashes"))
             and proof.get("served_sha") == report["expected_sha"]
+            and health_proof_valid(proof.get("health"))
         )
     if name == "a1_overlay_selection_continuity":
         return proof.get("cycles") == 2 and bool(proof.get("selection"))
@@ -326,6 +328,7 @@ class DeepReview(CoreFlow):
         self.armed: str | None = None
         self.proposal_id: str | None = None
         self.prior_view: dict[str, Any] | None = None
+        self.health_proof: dict[str, Any] | None = None
         self.confirmation: dict[str, Any] | None = None
         self.refused_requests: list[str] = []
         self.actual_proof: dict[str, Any] = {}
@@ -464,7 +467,14 @@ class DeepReview(CoreFlow):
 
     def native_admission(self) -> None:
         self.channel_gateway_and_health()
-        self._proof(native=self.actual_proof["native"], served_sha=self.d["expected_sha"])
+        self._proof(native=self.actual_proof["native"], served_sha=self.d["expected_sha"], health=self.health_proof)
+
+    def _blocking_health(self, health: dict[str, Any], failed: list[str]) -> list[str] | None:
+        self.health_proof, blocking = isolated_health(health)
+        if self.native_binding is None:
+            return super()._blocking_health(health, failed)
+        # Only the isolated native candidate lacks model access by contract.
+        return blocking or None
 
     def a1_overlay_selection_continuity(self) -> None:
         self._note()

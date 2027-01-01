@@ -123,6 +123,52 @@ def test_actual_guard_calls_fixed_hook_after_preserved_reservation_before_transp
     assert saved["passed"] is False and not acceptance_passed(saved)
 
 
+def _health_without_model(channel: str) -> dict[str, Any]:
+    """The operator health that the real API returns without any model configuration."""
+    unavailable = {"required": True, "ok": False, "detail": "one or more required model capabilities are not freshly available"}
+    return {
+        "environment": channel, "ok": False, "required_ok": False,
+        "checks": {
+            "db": {"required": True, "ok": True}, "obsidian": {"required": False, "ok": False},
+            "llm_access": unavailable, "llm_task_routes": dict(unavailable),
+            "embedding_index": {"required": True, "ok": False, "status": "fail", "detail": native.INDEX_WITHOUT_MODEL_ACCESS},
+        },
+        "runtime": {"db": {"ok": True}, "worker": {"ok": True}, "llm": {"ok": False}, "watcher": {"ok": False}},
+    }
+
+
+@pytest.mark.parametrize("fault,reason", [
+    (None, None),
+    ("store", "required_health_failed:index_outbox"),
+    ("broken_index", "required_health_failed:embedding_index"),
+    ("database", "required_health_failed:runtime.db"),
+    ("worker", "required_health_failed:runtime.worker"),
+])
+def test_isolated_admission_excuses_only_missing_model_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str | None, reason: str | None,
+) -> None:
+    path, _, observed = _fixture(tmp_path, monkeypatch)
+    _transport(monkeypatch, observed, [])
+    runner = _runner(path, monkeypatch)
+    health = runner.page.health = _health_without_model(runner.d["channel"])
+    if fault == "store":
+        health["checks"]["index_outbox"] = {"required": True, "ok": False}
+    elif fault == "broken_index":
+        health["checks"]["embedding_index"].update(status="rebuild_required", detail="vector_index_meta is missing; embeddings must be rebuilt.")
+    elif fault in {"database", "worker"}:
+        health["runtime"]["db" if fault == "database" else "worker"]["ok"] = False
+    if reason:
+        with pytest.raises(AssertionError) as caught:
+            runner.native_admission()
+        assert str(caught.value) == reason and "current" not in runner.actual_proof
+        return
+    runner.native_admission()
+    # The proof never claims full health: it names exactly what was missing.
+    assert runner.actual_proof["current"]["health"] == {
+        "full_health": False, "without_model_access": ["embedding_index", "llm_access", "llm_task_routes"],
+    }
+
+
 @pytest.mark.parametrize("fault", [None, "identity", "effects", "ack", "version", "extra_source", "daily"])
 def test_actual_end_boundary_rejects_drift_and_unacknowledged_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str | None,

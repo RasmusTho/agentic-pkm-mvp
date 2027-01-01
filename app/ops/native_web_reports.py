@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
-from app.ops.native_web_acceptance import CONTEXT_PATH, REPORT_DIRECTORY, EFFECT_LIMITS, NativeWebRefusal, SCENARIOS, WRAPPER_FOR_PILOT, hash_json
+from app.ops.native_web_acceptance import CONTEXT_PATH, REPORT_DIRECTORY, EFFECT_LIMITS, NativeWebRefusal, SCENARIOS, WRAPPER_FOR_PILOT, hash_json, health_proof_valid
 
 
 def report_binding(manifest: dict[str, Any], start: dict[str, Any]) -> dict[str, Any]:
@@ -48,7 +48,8 @@ def _deep_proof(row: dict[str, Any], report: dict[str, Any]) -> bool:
                 'native_lock_verified', 'first_contact_navigation_safe'))
                 and native.get('image_digest') == report['expected_image_digest']
                 and native.get('test_resource_version') == report['test_resource_version']
-                and bool(native.get('configuration_hashes')) and proof.get('served_sha') == report['expected_sha'])
+                and bool(native.get('configuration_hashes')) and proof.get('served_sha') == report['expected_sha']
+                and health_proof_valid(proof.get('health')))
     if name == 'a1_overlay_selection_continuity':
         return proof.get('cycles') == 2 and bool(proof.get('selection'))
     if name == 'a1_runtime_resume_position':

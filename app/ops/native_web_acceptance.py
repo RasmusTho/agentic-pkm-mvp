@@ -67,6 +67,11 @@ EFFECT_LIMITS = {
     'daily-briefing': {'first_contact': 2, 'navigation': 4, 'tts_plan': 1, 'tts_synthesis': 1,
                        'degrade_source': 1, 'restore_source': 1},
 }
+# The candidate has no model access by contract, so these required health checks
+# cannot pass here. Only they may fail, and the admission proof must name them.
+MODEL_HEALTH_CHECKS = ('embedding_index', 'llm_access', 'llm_task_routes')
+# The same check also reports a broken index, which must still block.
+INDEX_WITHOUT_MODEL_ACCESS = 'index doctor failed (ExecutorNetworkConfigurationError)'
 CONTEXT_PATH = Path('/scratch/native-web-context.json')
 REPORT_DIRECTORY = Path('/scratch/native-web-reports')
 API_URL = 'http://127.0.0.1:8000'
@@ -74,7 +79,7 @@ UI_URL = 'http://127.0.0.1:8090'
 CALDAV_URL = 'http://127.0.0.1:8870'
 WEB_SELECTION_HASH = hashlib.sha256(json.dumps(
     [WEB_PROFILE, WRAPPERS, PILOT_ORDER, DAILY_SOURCE_SUBEFFECTS, SCENARIOS, EFFECT_LIMITS,
-     WEB_DEADLINE, API_URL, UI_URL, CALDAV_URL],
+     MODEL_HEALTH_CHECKS, WEB_DEADLINE, API_URL, UI_URL, CALDAV_URL],
     separators=(',', ':'),
 ).encode()).hexdigest()
 
@@ -97,6 +102,38 @@ def hash_json(value: Any) -> str:
 
 def _is_state_hash(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def isolated_health(health: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Return the health proof and everything except missing model access that blocks.
+
+    The watcher is not considered: the runner's fixed environment never requires one.
+    """
+    if health.get('ok') is True:
+        return {'full_health': True, 'without_model_access': []}, []
+    raw_checks, raw_runtime = health.get('checks'), health.get('runtime')
+    checks = raw_checks if isinstance(raw_checks, dict) else {}
+    runtime = raw_runtime if isinstance(raw_runtime, dict) else {}
+    failed = {name: row for name, row in checks.items()
+              if isinstance(row, dict) and row.get('required') is not False and row.get('ok') is not True}
+    excused = sorted(name for name, row in failed.items() if name in MODEL_HEALTH_CHECKS
+                     and (name != 'embedding_index' or row.get('detail') == INDEX_WITHOUT_MODEL_ACCESS))
+    blocking = [name for name in failed if name not in excused]
+    for name in ('db', 'worker'):
+        row = runtime.get(name)
+        if not isinstance(row, dict) or row.get('ok') is not True:
+            blocking.append('runtime.' + name)
+    if not excused and not blocking:
+        blocking.append('unexplained')
+    return {'full_health': False, 'without_model_access': excused}, blocking
+
+
+def health_proof_valid(proof: Any) -> bool:
+    if not isinstance(proof, dict) or set(proof) != {'full_health', 'without_model_access'}:
+        return False
+    excused = proof['without_model_access']
+    return (isinstance(excused, list) and all(name in MODEL_HEALTH_CHECKS for name in excused)
+            and excused == sorted(set(excused)) and proof['full_health'] is (not excused))
 
 
 def require_reports(reports: Any, binding: dict[str, Any] | None = None) -> None:

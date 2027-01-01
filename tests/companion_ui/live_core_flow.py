@@ -584,8 +584,13 @@ class CoreFlow:
         ):
             if self.page.get_by_test_id(name).count():
                 raise AssertionError("gateway_error_entry_state")
-        if health.get("ok") is not True and not text_capture:
-            raise AssertionError("required_health_failed:" + ",".join(failed))
+        blocking = self._blocking_health(health, failed)
+        if blocking is not None and not text_capture:
+            raise AssertionError("required_health_failed:" + ",".join(blocking))
+
+    def _blocking_health(self, health: dict[str, Any], failed: list[str]) -> list[str] | None:
+        # Full operator health is the rule on a real channel; None admits.
+        return None if health.get("ok") is True else failed
 
     def _open_note(self, page: Any, path: str) -> None:
         self._admit_navigation()
