@@ -14,8 +14,8 @@ from typing import Any
 
 from app.ops.native_web_acceptance import EFFECT_LIMITS, NativeWebRefusal, verify_resources
 from app.ops.native_web_daily import DailyBriefingState
-from app.ops.native_web_fixture import bootstrap_fixture, fixture_readback, prepare_daily_sources
-from app.ops.native_web_runtime import AcknowledgedFixtureState, DailySourceFault, _asset_readback
+from app.ops.native_web_fixture import bootstrap_fixture, fixture_readback, prepare_daily_sources, prepare_instance
+from app.ops.native_web_runtime import CAPTURE_ROUTES, AcknowledgedFixtureState, DailySourceFault, _asset_readback
 
 
 def create_native_web_app(manifest: dict[str, Any]) -> Any:
@@ -27,6 +27,7 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
     from app.api.routes import companion
     fixture = bootstrap_fixture(vault, manifest['resource_generation'],
                                 review_queue=companion._MEMORY_CANDIDATE_REVIEW_QUEUE)
+    os.environ.update(prepare_instance(vault, Path('/scratch/instance'), channel=manifest['channel']))
     fixture['daily'] = prepare_daily_sources(fixture, manifest['resource_tree'])
     from app.main import app
     baseline = fixture_readback(vault, fixture)
@@ -46,7 +47,7 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
             # The Product route takes no body; an empty one is its normal request.
             body = await request.body()
             daily_admitted = daily_briefing.begin_contact(json.loads(body) if body else {})
-        if request.method == 'POST' and request.url.path in {'/api/panel/confirm', '/api/companion/capture'}:
+        if request.method == 'POST' and request.url.path in {'/api/panel/confirm', *CAPTURE_ROUTES}:
             admitted = acknowledged.begin_request(request.url.path, await request.json())
         response = await call_next(request)
         if admitted is None and daily_admitted is None or response.status_code != 200:

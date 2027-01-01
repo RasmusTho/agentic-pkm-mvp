@@ -42,6 +42,10 @@ UI_TIMEOUTS = {'COMPANION_API_TIMEOUT_SECONDS': '30.0', 'COMPANION_CAPTURE_TIMEO
 PILOT_OPT_IN = {'deep-review': 'COMPANION_UI_LIVE_DEEP_REVIEW', 'daily-briefing': 'COMPANION_UI_LIVE_DAILY_BRIEFING'}
 
 
+# The served page sends a capture to the second route, with its write permission.
+CAPTURE_ROUTES = frozenset({'/api/companion/capture', '/api/companion/capture/compatibility'})
+
+
 class AcknowledgedFixtureState:
     """Read-only observer of actual guarded Product acknowledgements.
 
@@ -75,7 +79,7 @@ class AcknowledgedFixtureState:
         self.grants[effect] = current
 
     def begin_request(self, route: str, payload: dict[str, Any]) -> dict[str, Any]:
-        effect = 'capture' if route == '/api/companion/capture' else 'panel_confirm'
+        effect = 'capture' if route in CAPTURE_ROUTES else 'panel_confirm'
         path = self.fixture['capture_note_path' if effect == 'capture' else 'review_note_path']
         if (effect not in self.grants or effect in self.requests or effect in self.acknowledgements
             or self.effects['deep-review'][effect] != 1):
@@ -141,7 +145,7 @@ class AcknowledgedFixtureState:
             effect = 'panel_confirm'
             note_path = self.fixture['review_note_path']
             expected = self._expected_panel(admitted, receipt['timestamp'])
-        elif route == '/api/companion/capture':
+        elif route in CAPTURE_ROUTES:
             receipt = response.get('governed_write', {}).get('authority_receipt', {})
             if (response.get('outcome') != 'written' or response.get('operation') != 'append_note'
                 or response.get('adapter') != 'fs_vault' or not receipt.get('receipt_id')

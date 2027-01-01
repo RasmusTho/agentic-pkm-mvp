@@ -1032,6 +1032,18 @@ def test_real_passive_fixture_admission_needs_no_capture_ask_or_producer_effect(
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
 
 
+def test_injected_text_only_reason_is_one_the_product_returns_and_disables_listen() -> None:
+    from app.tts.config import load_tts_config
+    from app.tts.service import synthesize_tts
+    from dataclasses import replace
+    from tests.companion_ui.test_briefing_listen_affordance import _run_affordance_script
+    produced = synthesize_tts(text="I dag.", config=replace(load_tts_config(), enabled=False))
+    assert produced["reason"] == pilot.PERMANENT_TTS_REASON
+    # The served script, executed by Node against the injected response.
+    result = _run_affordance_script([{"ok": False, "body": {"detail": {"reason": pilot.PERMANENT_TTS_REASON}}}])
+    assert result["disabled"] is True and result["status"] == pilot.PERMANENT_TTS_REASON
+
+
 def test_only_acknowledged_rewrite_recoveries_are_admitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from app.knowledge.write_ops import write_note_relative
     d = _native_fixture(tmp_path, monkeypatch)

@@ -340,7 +340,9 @@ class NativeWebRunner(PgAcceptanceRunner):
         identifier = self._create('tests', [
             '--network', 'container:' + database, '--read-only', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges', '--no-healthcheck', '--workdir', '/app',
-            '--tmpfs', '/tmp:rw,nosuid,nodev,size=1g', '--tmpfs', '/scratch:rw,nosuid,nodev,size=512m',
+            # As in the deployed service, the English voice loads its own library
+            # copy from the temporary directory; Docker's default is noexec.
+            '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=1g', '--tmpfs', '/scratch:rw,nosuid,nodev,size=512m',
             '--tmpfs', '/app/tmp:rw,nosuid,nodev', '--tmpfs', '/app/tmp-test:rw,nosuid,nodev',
             '--tmpfs', '/app/runtime:rw,nosuid,nodev', *mounts,
             '--entrypoint', '/usr/bin/env', self.image, *self._candidate_command,

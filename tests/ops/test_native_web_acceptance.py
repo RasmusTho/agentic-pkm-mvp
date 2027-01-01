@@ -398,6 +398,7 @@ def test_fixed_native_entrypoint_owns_actual_product_service(tmp_path, monkeypat
     assert create[create.index('--network') + 1].startswith('container:')
     assert ('python', '-m', 'app.ops.native_web_acceptance') == create[-5:-2]
     assert create[-2:] == ('--manifest', '/native-web-manifest.json')
+    assert '/tmp:rw,exec,nosuid,nodev,size=1g' in create
     assert '-i' in create and '--read-only' in create and 'foreign-secret' not in json.dumps(commands)
     assert all('/app/app' not in value and 'docker.sock' not in value and '/existing-models' not in value
                for value in create if value.startswith('type=bind'))
@@ -475,11 +476,11 @@ def test_api_process_bootstrap_uses_canonical_producers(tmp_path, monkeypatch):
     generate_daily(daily_monitor, effects)
     effects['deep-review']['capture'] = 1
     observer.grant('capture')
-    admitted = observer.begin_request('/api/companion/capture', {'text': 'Synthetic guarded capture.'})
+    admitted = observer.begin_request('/api/companion/capture/compatibility', {'text': 'Synthetic guarded capture.'})
     monkeypatch.setattr(capture, 'INDEX_OUTBOX_PATH', tmp_path / 'index-outbox.jsonl')
     request = Request({'type': 'http', 'method': 'POST', 'path': '/api/companion/capture', 'headers': []})
     acknowledgement = capture.capture_to_inbox(capture.CaptureRequest(text='Synthetic guarded capture.'), request)
-    observer.observe('/api/companion/capture', acknowledgement.model_dump(mode='json'), admitted)
+    observer.observe('/api/companion/capture/compatibility', acknowledgement.model_dump(mode='json'), admitted)
     observer.require_current(fixture.fixture_readback(tmp_path / 'vault', produced)['mutable_readback'])
     daily_monitor.require_current()
     effects['daily-briefing']['degrade_source'] = 1

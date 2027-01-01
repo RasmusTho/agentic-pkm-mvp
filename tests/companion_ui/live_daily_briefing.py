@@ -269,6 +269,9 @@ def _read_json_url(url: str) -> dict[str, Any]:
     return value
 
 
+PERMANENT_TTS_REASON = "tts_disabled"
+
+
 def recovery_versions(acknowledgements: dict[str, Any]) -> dict[str, set[str]]:
     """Exact bytes each API-acknowledged rewrite replaced or wrote, by target."""
     versions: dict[str, set[str]] = {}
@@ -1033,9 +1036,11 @@ class DailyBriefingFlow(CoreFlow):
     def text_only_degradation(self) -> None:
         # Restore before browser-only injection. The synthetic 503 is explicitly
         # separate from backend/provider evidence and forwards no TTS mutation.
+        # It carries the Product's own permanent reason: the affordance keeps
+        # Listen enabled for a retry after any reason it does not know.
         self.fixture_restored()
         self._navigate()
-        self.page.route("**/api/companion/tts/plan", lambda route: route.fulfill(status=503, content_type="application/json", body='{"detail":{"reason":"Local audio is unavailable. Read the briefing below."}}'))
+        self.page.route("**/api/companion/tts/plan", lambda route: route.fulfill(status=503, content_type="application/json", body=json.dumps({"detail": {"reason": PERMANENT_TTS_REASON}})))
         button = self.page.get_by_test_id("briefing-listen")
         if not button.is_enabled():
             # Existing actual route absence is honest text-only, but cannot
@@ -1302,14 +1307,16 @@ def prepare_sources(*, vault_context: Any, for_date: Any, run_id: str, marker_pa
         raise ValueError("synthetic_fixture_not_admitted")
     token = str(uuid5(NAMESPACE_URL, "daily-briefing-test:" + run_id))
     system = get_vault_system_dir_rel(root)
-    reference = "Synthetic/" + run_id + ".md"
+    reference = "Synthetic/native-web-daily.md"  # Shown in lists; no identifier.
     paths = [reference, f"{system}/commitments/c-{token}.md", f"{system}/moments/{token}.md",
              f"episodes/ep-{token}.md", f"{system}/receipts/moments-{run_id}.jsonl"]
     receipt_day = for_date - timedelta(days=1)
     paths.append(f"{system}/receipts/decisions/decisions-{receipt_day.strftime('%Y%m')}.jsonl")
     if any((root / x).exists() for x in paths):
         raise ValueError("synthetic_source_target_exists")
-    text = "I dag ska jag läsa den här anteckningen. We will review the synthetic decision today. Synthetic run " + run_id + "."
+    # Read aloud and shown to the reader: the run stays bound through the note's
+    # uuid, never through an identifier in the prose.
+    text = "I dag ska jag läsa den här anteckningen. We will review the synthetic decision today."
     write_note_relative(reference, f"---\nuuid: {token}\nsynthetic: true\n---\n{text}\n", vault_root=root)
     persist_commitment(CommitmentRecord(commitment_id="c-" + token, commitment_kind="next_action",
                                        state="next", target_ref=reference, summary=text), vault_context=vault_context)

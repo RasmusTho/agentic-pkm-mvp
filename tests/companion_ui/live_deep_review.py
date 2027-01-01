@@ -18,6 +18,7 @@ from urllib.parse import quote, urljoin, urlparse
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from app.ops.native_web_runtime import CAPTURE_ROUTES
 from tests.companion_ui.live_core_flow import (
     Blocked,
     CoreFlow,
@@ -426,7 +427,7 @@ class DeepReview(CoreFlow):
 
     def _effect_target_matches(self, name: str, method: str, path: str, payload: dict[str, Any]) -> bool:
         if name == "capture":
-            return method == "POST" and path == "/api/companion/capture" and set(payload) == {"text"} and payload.get("text") == self.text
+            return method == "POST" and path in CAPTURE_ROUTES and set(payload) == {"text"} and payload.get("text") == self.text
         if name == "queue_review":
             return (
                 method == "POST" and path == "/api/companion/vault-browser/actions/queue-review"
@@ -505,12 +506,22 @@ class DeepReview(CoreFlow):
         assert actual == {key: self.prior_view[key] for key in actual}, "runtime_admitted_ephemeral_position_not_restored"
         self._proof(runtime_leave_point=leave, prior_view=self.prior_view, restored=actual)
 
+    def _overlay_root(self, overlay: str) -> Any:
+        # A closed drawer only slides off screen and turns inert, which a plain
+        # visibility check still reports as visible.
+        return self.page.locator('[data-overlay-id="' + overlay + '"][data-overlay-focus-trap="true"]:not([inert])')
+
+    def _open_note_details(self) -> None:
+        # The inspector and its actions sit behind a collapsed disclosure in Browse.
+        self.page.get_by_test_id("workspace-left-panel-tab-browse").click()
+        self.page.get_by_test_id("workspace-vault-browser-inspector-toggle").click()
+
     def _open_overlay(self, overlay: str) -> None:
         self.page.locator('[data-intent="map.open"]:visible').first.click()
         if overlay != "map":
             surface = "palette" if overlay == "cmd" else overlay
             self.page.locator('[data-testid="system-map-node"][data-surface-id="' + surface + '"]').click()
-        self.page.locator('[data-overlay-id="' + overlay + '"][data-overlay-focus-trap="true"]').wait_for(state="visible")
+        self._overlay_root(overlay).wait_for(state="visible")
 
     def b4_all_overlay_focus_escape_return(self) -> None:
         self._note()
@@ -519,7 +530,7 @@ class DeepReview(CoreFlow):
             anchor = self.page.locator('[data-intent="map.open"]:visible').first
             anchor.focus()
             self._open_overlay(overlay)
-            root = self.page.locator('[data-overlay-id="' + overlay + '"][data-overlay-focus-trap="true"]')
+            root = self._overlay_root(overlay)
             items = root.locator('a[href]:visible, button:not([disabled]):visible, textarea:not([disabled]):visible, input:not([disabled]):visible, select:not([disabled]):visible, [tabindex]:not([tabindex="-1"]):visible')
             assert items.count() > 0, "overlay_has_no_focusable_controls:" + overlay
             items.last.focus()
@@ -537,9 +548,8 @@ class DeepReview(CoreFlow):
         self._note()
         runtime = self._get(urljoin(self.d["api_url"], "/api/companion/vault/notes"))
         assert any(x.get("path") == self.d["known_note_path"] for x in runtime.get("notes", [])), "synthetic_note_absent_from_actual_vault_list"
-        inspector = self.page.get_by_test_id("vault-browser-note-inspector")
-        if not inspector.count():
-            inspector = self.page.get_by_test_id("workspace-vault-browser-inspector")
+        self._open_note_details()
+        inspector = self.page.get_by_test_id("workspace-vault-browser-inspector")
         inspector.wait_for(state="visible")
         assert self.d["known_note_path"] in inspector.inner_text(), "actual_vault_inspector_missing_selected_note"
         self._proof(note_uuid=self.d["known_note_uuid"], list_count=len(runtime["notes"]), inspector=True)
@@ -562,6 +572,7 @@ class DeepReview(CoreFlow):
         note_uuid = self.d.get("review_note_uuid", self.d["known_note_uuid"])
         self._need_identity()
         self._open_note(self.page, note_path)
+        self._open_note_details()
         self.armed = "queue_review"
         with self.page.expect_response(lambda r: urlparse(r.url).path == "/api/companion/vault-browser/actions/queue-review" and r.request.method == "POST", timeout=self.d["request_ms"]) as received:
             self.page.get_by_test_id("vault-action-queue-review").first.click()
@@ -662,7 +673,7 @@ class DeepReview(CoreFlow):
         self.page.keyboard.press("Control+n")
         self.page.get_by_test_id("capture-input").fill(self.text)
         self.armed = "capture"
-        with self.page.expect_response(lambda r: urlparse(r.url).path == "/api/companion/capture" and r.request.method == "POST", timeout=self.d["request_ms"]) as received:
+        with self.page.expect_response(lambda r: urlparse(r.url).path in CAPTURE_ROUTES and r.request.method == "POST", timeout=self.d["request_ms"]) as received:
             self.page.get_by_test_id("capture-save").click()
         response = received.value
         self.ack = response.json()

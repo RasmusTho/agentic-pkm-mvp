@@ -46,7 +46,13 @@ def actual_api(tmp_path, monkeypatch):
     monkeypatch.setattr(app, 'user_middleware', list(app.user_middleware))
     monkeypatch.setattr(app, 'middleware_stack', None)
     original_path = composition.Path
-    monkeypatch.setattr(composition, 'Path', lambda value: vault if str(value) == '/scratch/vault' else original_path(value))
+    scratch = {'/scratch/vault': vault, '/scratch/instance': tmp_path / 'instance'}
+    monkeypatch.setattr(composition, 'Path', lambda value: scratch.get(str(value)) or original_path(value))
+    for name in ('INSTANCE_VAULT_REGISTRY_PATH', 'INSTANCE_OWNERSHIP_ROOT'):
+        monkeypatch.setenv(name, '')  # Recorded, so what the composition exports is undone.
+        monkeypatch.delenv(name)
+    from tests.companion_ui.native_web_instance import register_instance
+    monkeypatch.setattr(composition, 'prepare_instance', register_instance)
     monkeypatch.setattr(fixture, '_daily_helper', lambda: native_daily_source_reference)
     # Only unavailable native boundary preconditions are substituted locally.
     # Normal API routes, source readers, writers, guards and receipts are real.
@@ -58,7 +64,7 @@ def actual_api(tmp_path, monkeypatch):
     monkeypatch.setattr(providers, 'resolve_voice', lambda _config, language: SimpleNamespace(available=True,
         language=language, provider='piper' if language == 'sv-SE' else 'kokoro',
         voice_id='sv_SE-lisa-medium' if language == 'sv-SE' else 'bf_isabella'))
-    manifest = {'source_sha': 'a' * 40, 'image_digest': 'sha256:' + 'b' * 64, 'app_image_id': 'sha256:' + 'c' * 64,
+    manifest = {'channel': 'test', 'source_sha': 'a' * 40, 'image_digest': 'sha256:' + 'b' * 64, 'app_image_id': 'sha256:' + 'c' * 64,
                 'resource_tree': 'd' * 40, 'resource_generation': str(uuid4())}
     from fastapi.testclient import TestClient
     client = TestClient(composition.create_native_web_app(manifest), raise_server_exceptions=False)
