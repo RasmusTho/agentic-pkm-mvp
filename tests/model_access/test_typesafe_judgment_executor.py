@@ -30,7 +30,7 @@ from app.ops.model_access_executor import ModelAccessHostSecretOperations
 
 FAKE_KEY = "synthetic-typesafe-test-credential-5766"
 INTENT = "Consider two possible plans without changing anything."
-MARR_BWS_IDENTITY = ("non-prod", "dev/typesafe.api-key")
+MARR_BWS_IDENTITY = ("non-prod", "shared/typesafe.api-key")
 
 
 class _FakeCheckOperation:

@@ -51,17 +51,20 @@ _KIND_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 _IDENTIFIER_MAX_LENGTH = 128
 CHANNEL_PROJECTS = {"dev": "non-prod", "test": "non-prod", "prod": "prod"}
+# Shared is the default (owner decision, #7075). A "channel" entry still waits for its
+# own migration, or keeps per-channel values for the reason in docs/CLOUD_SECRET_PROVISIONING.
 BWS_IDENTITIES = {
     # One owner-approved Heimdal cipher key across all channels. It is
     # first-init only: the raw record format has no key id or rekey path.
     "heimdal.raw-store-key": "shared",
-    "heimdal.archive-pass": "channel",
+    # Also first-init only: a new passphrase could not unlock an existing volume.
+    "heimdal.archive-pass": "shared",
     "postgres.password": "channel",
     "openai.api-key": "shared",
     "anthropic.api-key": "shared",
     "github.token": "shared",
     "discord.webhook": "shared",
-    "typesafe.api-key": "channel",
+    "typesafe.api-key": "shared",
     "karakeep.session-token": "channel",
     "karakeep.search-token": "channel",
     "karakeep.api-key": "channel",

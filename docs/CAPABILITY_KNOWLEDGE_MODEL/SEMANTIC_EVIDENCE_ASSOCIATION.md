@@ -27,7 +27,7 @@ Extend evidence coverage to artifacts no mechanical rule can place (a doc that d
 - The production path submits provider-free `fallback_forbidden` intent through
   `app/builderops/ckm/judgment.py`, its separate dev-only authenticated Builder client, and MARR's
   `POST /v1/ckm-judgment`. The server validates its Builder-owned pinned model profile and resolves
-  `dev/typesafe.api-key` from the existing `non-prod` BWS project through the existing read-only
+  `shared/typesafe.api-key` from the existing `non-prod` BWS project through the existing read-only
   MARR account. The BWS reader token remains in the MARR host Keychain. CKM receives neither
   credential. TSO-07/#5801 repository support was delivered by PR #5803 and the existing
   non-prod route was corrected by #5808. The existing reader and MARR binding have a

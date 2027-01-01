@@ -106,7 +106,7 @@ def judgment_path(monkeypatch, tmp_path):
     class SyntheticBwsReader:
         def lookup(self, project, identity):
             bws_lookups.append((project, identity))
-            if (project, identity) != ("non-prod", "dev/typesafe.api-key"):
+            if (project, identity) != ("non-prod", "shared/typesafe.api-key"):
                 raise AssertionError("unexpected synthetic BWS identity")
             return "synthetic-test-api-key"
 
@@ -224,7 +224,7 @@ def test_production_classifier_uses_marr_and_minimal_state(
     response = canvas_path.client.post(canvas_path.url, json={"intent": "Compare two plans."})
     assert response.status_code == 200 and response.json()["status"] == "exploratory_no_edit"
     assert len(judgment_path.sent) == len(judgment_path.calls) == 1
-    assert judgment_path.bws_lookups == [("non-prod", "dev/typesafe.api-key")]
+    assert judgment_path.bws_lookups == [("non-prod", "shared/typesafe.api-key")]
     assert judgment_path.lookups == []
     assert judgment_path.sent[0].url.path == "/v1/judgment"
     neutral = json.loads(judgment_path.sent[0].content)
@@ -244,7 +244,7 @@ def test_intent_fixture_uses_synthetic_bws_reader(judgment_path, canvas_path):
 
     assert response.status_code == 200
     assert response.json()["status"] == "exploratory_no_edit"
-    assert judgment_path.bws_lookups == [("non-prod", "dev/typesafe.api-key")]
+    assert judgment_path.bws_lookups == [("non-prod", "shared/typesafe.api-key")]
     assert judgment_path.lookups == []
 
 
@@ -268,7 +268,7 @@ def test_intent_fixture_does_not_access_host_secret_controller(
     assert response.status_code == 200
     assert response.json()["status"] == "exploratory_no_edit"
     assert len(judgment_path.sent) == len(judgment_path.calls) == 1
-    assert judgment_path.bws_lookups == [("non-prod", "dev/typesafe.api-key")]
+    assert judgment_path.bws_lookups == [("non-prod", "shared/typesafe.api-key")]
     assert judgment_path.lookups == []
 
 
