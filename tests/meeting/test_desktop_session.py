@@ -363,6 +363,128 @@ def test_slow_asr_card_is_late_and_counted_once(monkeypatch: pytest.MonkeyPatch)
     assert snapshot["limit_misses"]["card_latency"] == 1
 
 
+class _Outage:
+    """Storing audio fails while ``error`` is set."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.heimdal import media_ingress
+
+        self.error: Exception | None = None
+        self._real = media_ingress.admit_media_bytes
+        monkeypatch.setattr(media_ingress, "admit_media_bytes", self._admit)
+
+    def _admit(self, *args: Any, **kwargs: Any) -> Any:
+        if self.error is not None:
+            raise self.error
+        return self._real(*args, **kwargs)
+
+
+def _rows(session: DesktopMeetingSession) -> list[tuple[int, str, str]]:
+    from app.heimdal import meeting_projection
+
+    rows = meeting_projection.build_projection(session.session_id)["transcript"]
+    return [(row["seq"], row["kind"], row["text"]) for row in rows]
+
+
+def test_failed_admission_is_stored_later(
+    monkeypatch: pytest.MonkeyPatch, transcript_authority
+) -> None:
+    root, binding_id, authorize = transcript_authority
+    outage = _Outage(monkeypatch)
+    session = _session()
+    _say(session, "Part 0.")
+    outage.error = RuntimeError("the database is restarting")
+    lost_for_now = [f"Part {n}." for n in range(1, 6)] + ["Orion came up."]
+    _say(session, *lost_for_now)  # the capture goes on
+    assert (session.admitted_segments, session.waiting_segments) == (1, 6)
+
+    # Once audio is stored again a few waiting segments follow each live one.
+    outage.error = None
+    _say(session, "Part 7.")
+    assert (session.admitted_segments, session.waiting_segments) == (5, 3)
+    # The rest is stored when the meeting stops, each in its own place.
+    assert session.close() == 8
+    assert (session.waiting_segments, session.lost_segments) == (0, 0)
+    assert _rows(session) == [
+        (seq, "segment", text)
+        for seq, text in enumerate(["Part 0.", *lost_for_now, "Part 7."])
+    ]
+    assert SIDECAR_BOARD.cards_for(session.session_id) == ()  # late audio makes no live card
+    finalized = session.finalize(vault_root=root, vault_binding_id=binding_id, authorize=authorize)
+    assert finalized["receipt"]["completeness"] == "complete"
+
+
+def test_refused_audio_is_never_stored_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.heimdal.consent_ledger import ConsentRefusedError
+    from app.heimdal.media_ingress import MediaAdmissionError
+
+    outage = _Outage(monkeypatch)
+    session = _session()
+    outage.error = RuntimeError("the database is restarting")
+    _say(session, "Waiting.")
+    assert session.waiting_segments == 1
+
+    # Consent is withdrawn; the raw store reports it as the cause of a failed write.
+    outage.error = MediaAdmissionError("refused")
+    outage.error.__cause__ = ConsentRefusedError("no active grant")
+    with pytest.raises(MediaAdmissionError):
+        _say(session, "Refused.")
+    assert (session.waiting_segments, session.lost_segments) == (0, 2)
+
+    outage.error = None
+    _say(session, "Allowed again.")
+    assert session.close() == 3
+    assert meeting_ledger.build_gap_report(session.session_id)["received"] == [2]
+
+
+def test_consent_withdrawn_during_recovery_drops_all_waiting_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review P1: a refusal met while catching up covers the whole backlog."""
+    from app.heimdal.consent_ledger import ConsentRefusedError
+    from app.heimdal.media_ingress import MediaAdmissionError
+
+    outage = _Outage(monkeypatch)
+    session = _session()
+    outage.error = RuntimeError("the database is restarting")
+    _say(session, *(f"Waiting {n}." for n in range(5)))
+    assert session.waiting_segments == 5
+
+    # The live segment is stored; consent is withdrawn while it is being transcribed.
+    outage.error = None
+    refused = MediaAdmissionError("refused")
+    refused.__cause__ = ConsentRefusedError("no active grant")
+    real_derive = session._derive
+
+    def derive_then_withdraw(seq: int, media: bytes) -> None:
+        real_derive(seq, media)
+        outage.error = refused
+
+    monkeypatch.setattr(session, "_derive", derive_then_withdraw)
+    _say(session, "Live.")
+    assert (session.waiting_segments, session.lost_segments) == (0, 5)
+
+    outage.error = None  # given again: nothing from before may be stored now
+    assert session.close() == 6
+    assert meeting_ledger.build_gap_report(session.session_id)["received"] == [5]
+
+
+def test_waiting_audio_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.meeting_context import desktop_session
+
+    monkeypatch.setattr(desktop_session, "MAX_WAITING_AUDIO_BYTES", 2 * (SEGMENT_BYTES + 100))
+    outage = _Outage(monkeypatch)
+    session = _session()
+    outage.error = RuntimeError("the database is down")
+    _say(session, "One.", "Two.")
+    with pytest.raises(RuntimeError, match="database is down"):
+        _say(session, "Three.")
+    assert (session.waiting_segments, session.lost_segments) == (2, 1)
+    outage.error = None
+    assert session.close() == 3
+    assert meeting_ledger.build_gap_report(session.session_id)["received"] == [0, 1]
+
+
 def test_failed_admission_leaves_a_gap(
     monkeypatch: pytest.MonkeyPatch, transcript_authority
 ) -> None:
@@ -370,24 +492,20 @@ def test_failed_admission_leaves_a_gap(
     from app.heimdal import media_ingress
 
     real_admit = media_ingress.admit_media_bytes
-    calls = {"n": 0}
 
     def flaky_admit(*args: Any, **kwargs: Any) -> Any:
-        calls["n"] += 1
-        if calls["n"] == 2:
+        if b"Lost part." in args[0]:
             raise media_ingress.MediaAdmissionError("ledger write failed")
         return real_admit(*args, **kwargs)
 
     monkeypatch.setattr(media_ingress, "admit_media_bytes", flaky_admit)
     session = _session()
     _say(session, "First part.")
-    with pytest.raises(media_ingress.MediaAdmissionError):
-        _say(session, "Lost part.")
-    # The capture now reports failure; its listener flushes and closing records the lost slot.
-    session.on_capture_state(_change(session, CaptureState.FAILED))
-    _say(session, "Third part.")
-    assert session.admitted_segments == 2
+    _say(session, "Lost part.", "Third part.")
+    assert (session.admitted_segments, session.waiting_segments) == (2, 1)
+    # It could not be stored at close either, so closing records the lost slot.
     assert session.close() == 3
+    assert (session.waiting_segments, session.lost_segments) == (0, 1)
     finalized = session.finalize(vault_root=root, vault_binding_id=binding_id, authorize=authorize)
     assert finalized["receipt"]["completeness"] == "needs_attention"
     assert finalized["receipt"]["missing_seqs"] == [1]

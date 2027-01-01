@@ -211,6 +211,34 @@ The sign-in service says *who* an agent is. The runtime decides what the agent m
   identifies and restricts the agent that presents it; it does not stop a caller that presents none
   (`docs/contracts/MIMER_CLIENT_CONTRACT.md` section 9, F2).
 
+### Agent sign-in to BuilderOps with SSO tokens (ADR-0072)
+
+The BuilderOps control plane can admit agents with SSO tokens beside its credential manifest. The token
+checks, key cache and outage behaviour are the ones above, from the shared
+`app/middleware/sso_tokens.py`.
+
+- **Off by default.** SSO is on only when `BUILDEROPS_AGENT_SSO_CONFIG_FILE` names a host-owned file. No
+  deployment sets it yet. Turning it on also needs the file mounted read-only in the API container; that
+  is part of the rollout.
+- **Configuration.** One JSON file: `schema` (`builderops_agent_sso.v1`), `issuer`, `audience`,
+  `jwks_url`, and `agents`, a list of `{subject, id, principal, scopes, repositories}`. Optional
+  `all_repositories` and `principal_kind` (`agent` or `service`) follow the manifest's rules. The provider
+  must be used for BuilderOps only.
+- **File access.** The list holds no secrets, but it grants access. Only the host administrator may be
+  able to write to it; the service does not check the file mode.
+- **Agents only.** The whole list is refused if an entry is a person, uses a person's principal, reuses a
+  manifest credential's `id` (also a revoked one), or asks for `owner_outcomes:confirm`, `issue_delivery:approve` or
+  `inquiries:approve`.
+- **Answers.** 401 for an invalid token, 403 for an unlisted agent or a missing scope or repository, and
+  503 when the list is unusable or the token cannot be checked. A refused token is not tried any other way.
+- **Emergency access.** Manifest credentials are checked first and never depend on SSO or its list. Keep at
+  least one working operator credential there, with a principal that no agent uses, because the rate limit
+  is per principal.
+- **Revocation.** Remove the agent from the list. Its next request is refused, also when SSO is down.
+- **Rollback.** Unset the variable and restart the API. The manifest is unchanged by SSO.
+- **Durable content.** While SSO is on, text that contains a signed token is refused like any other
+  credential.
+
 Current configuration surface:
 - `API_KEY`
 - `COMPANION_TRUSTED_PROXY_HOSTS` (comma-separated trusted proxy IPs/hosts/CIDRs whose
@@ -265,7 +293,7 @@ Delegated background-runtime role (MVR-06A, #3863, shipped):
 
 BuilderOps independent control-plane contract (#3790):
 - BuilderOps does not inherit Product `API_KEY`, loopback bypass, or Companion proxy trust. Its
-  independent service requires a bearer credential on health, status, metrics, record, and lease
+  independent service requires a bearer credential (or, when enabled, an admitted agent's SSO token) on health, status, metrics, record, and lease
   routes even when the caller is on the tailnet or loopback.
 - The server-side credential manifest carries scope, revocation/rotation metadata, a non-secret
   SHA-256 verifier, bounded token length, and references only. Token length permits verifier-only
