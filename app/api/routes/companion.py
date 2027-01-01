@@ -6499,13 +6499,15 @@ class MemoryReviewDecisionResponse(BaseModel):
 def _memory_review_why_now(entry: ReviewEntry) -> str:
     candidate = entry.candidate
     posture = "inferred" if candidate.inferred else "asserted"
-    origin = candidate.generated_by or candidate.derived_from or "an unattributed runtime source"
+    # Read as a sentence, so it names no note or candidate id (#7209). Those are in
+    # ``derived_from`` and ``revision_of``.
+    origin = candidate.generated_by or "an unattributed runtime source"
     reason = (
         f"Awaiting explicit review: {posture} {candidate.memory_type.value} candidate "
         f"from {origin}. {MEMORY_REVIEW_CALLOUT}"
     )
     if entry.revision_of:
-        reason += f" Revision of candidate {entry.revision_of}."
+        reason += " It revises an earlier candidate."
     return reason
 
 

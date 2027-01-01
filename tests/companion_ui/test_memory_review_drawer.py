@@ -27,7 +27,10 @@ tests assert both.
 from __future__ import annotations
 
 import io
+import json
 import re
+import shutil
+import subprocess
 from typing import Any
 
 import pytest
@@ -43,6 +46,7 @@ from companion_ui.workspace.memory_review_drawer import (
     decision_endpoint_path,
     decision_outcome_view,
     memory_review_drawer_markup,
+    memory_review_drawer_script,
     memory_review_queue_fragment,
     memory_review_unavailable_fragment,
     recall_provenance_surface,
@@ -55,6 +59,8 @@ from companion_ui.workspace.overlay_host import (
     mount,
 )
 from companion_ui.workspace.serve_dev_page import make_handler, render_index_html
+
+_NODE = shutil.which("node")
 
 # ---------------------------------------------------------------------------
 # Fixtures (workspace fields mirror test_overlay_host; orientation payload
@@ -383,7 +389,7 @@ def test_drawer_renders_candidates_and_governed_review_outcomes() -> None:
         assert f'data-candidate-id="{candidate["candidate_id"]}"' in fragment
         assert candidate["title"] in fragment
         assert candidate["why_now"] in fragment  # rendered verbatim
-        assert candidate["source_refs"][0] in fragment
+        assert f'<code>{candidate["source_refs"][0]}</code>' in fragment
         assert candidate["generated_by"] in fragment
     assert 'data-testid="memory-candidate-why-now"' in fragment
     assert 'data-testid="memory-candidate-provenance"' in fragment
@@ -750,3 +756,124 @@ def test_unresolved_link_opens_memory_drawer_when_candidates_pending() -> None:
     assert "overlayHost.mount('memory')" in inspect_link
     assert "return false" in inspect_link
     assert "2 memory candidates" in card
+
+
+_NOTE_UUID = "59690000-0000-4000-8000-000000000001"
+
+
+def _visible_text(fragment: str) -> str:
+    """The fragment's text with collapsed details reduced to their summary."""
+    collapsed = re.sub(r"(</summary>).*?</details>", r"\1", fragment, flags=re.DOTALL)
+    return re.sub(r"<[^>]+>", " ", collapsed)
+
+
+def test_candidate_row_shows_note_names_and_keeps_exact_refs_collapsed() -> None:
+    refs = [
+        "vault://Projects/Weekly plan.md",
+        "Projects/Weekly plan.md#goals",
+        "https://example.org/a/b?token=x",
+        f"artifact:{_NOTE_UUID}",
+        f"companions/{_NOTE_UUID}.md",
+    ]
+    fragment = memory_review_queue_fragment(
+        _queue_payload(
+            [_candidate(source_refs=refs, derived_from=_NOTE_UUID, revision_of="cand-0")]
+        )
+    )
+    visible = _visible_text(fragment)
+    assert "Weekly plan, example.org, 2 sources without a readable name" in visible
+    for hidden in (_NOTE_UUID, "vault://", "artifact:", "cand-0", "cand-1", "token=x"):
+        assert hidden not in visible
+    for exact in (*refs, _NOTE_UUID, "cand-0"):
+        assert f"<code>{exact}</code>" in fragment
+    assert "<details open" not in fragment
+
+
+def test_candidate_row_without_sources_says_so() -> None:
+    fragment = memory_review_queue_fragment(
+        _queue_payload([_candidate(source_refs=[], derived_from=None, generated_by=None)])
+    )
+    assert "no source was declared" in _visible_text(fragment)
+    assert "memory-candidate-technical-details" not in fragment
+
+
+_DOM_HARNESS = """
+function El(tag) {
+  this.tag = tag; this.attrs = {}; this.childNodes = []; this.text = ''; this.on = {};
+}
+El.prototype = {
+  setAttribute: function(k, v) { this.attrs[k] = v; },
+  getAttribute: function(k) { return k in this.attrs ? this.attrs[k] : null; },
+  removeAttribute: function(k) { delete this.attrs[k]; },
+  appendChild: function(c) { this.childNodes.push(c); return c; },
+  addEventListener: function(k, f) { this.on[k] = f; },
+  querySelectorAll: function() { return []; },
+  set textContent(v) { this.text = v; this.childNodes = []; },
+  get textContent() { return this.text; },
+  show: function(all) {
+    var kids = this.childNodes;
+    if (this.tag === 'details' && !all) {
+      kids = kids.filter(function(c) { return c.tag === 'summary'; });
+    }
+    return [this.text].concat(kids.map(function(c) { return c.show(all); })).join(' ');
+  }
+};
+var drawer = new El('aside'), queue = new El('div'), row = new El('article'), out = new El('div');
+drawer.attrs = {'data-decided-statuses': 'accepted rejected revised', 'data-reviewed-by': 'r'};
+drawer.querySelector = function() { return queue; };
+row.attrs['data-candidate-id'] = 'cand-1';
+row.querySelector = function(q) { return q.indexOf('outcome') > -1 ? out : null; };
+var button = new El('button'); button.attrs['data-action'] = 'revise';
+button.closest = function(q) { return q === '[data-action]' ? button : row; };
+global.document = {
+  getElementById: function() { return drawer; },
+  createElement: function(t) { return new El(t); }
+};
+global.window = {overlayHost: {register: function() {}}};
+global.fetch = function() {
+  return Promise.resolve({status: RESPONSE.code,
+    json: function() { return Promise.resolve(RESPONSE.payload); }});
+};
+"""
+
+
+def _render_outcome(code: int, payload: dict[str, Any]) -> tuple[str, str]:
+    """Click a review action in the served script: (visible text, all text)."""
+    script = re.sub(r"</?script>", "", memory_review_drawer_script())
+    program = (
+        f"var RESPONSE = {json.dumps({'code': code, 'payload': payload})};\n{_DOM_HARNESS}{script}\n"
+        "queue.on.click({target: button});\n"
+        "setTimeout(function() {"
+        " console.log(JSON.stringify([out.show(false), out.show(true)])); }, 20);"
+    )
+    done = subprocess.run(
+        [str(_NODE), "-e", program], capture_output=True, text=True, check=True, timeout=30
+    )
+    visible, everything = json.loads(done.stdout)
+    return visible, everything
+
+
+@pytest.mark.skipif(_NODE is None, reason="node is not installed")
+def test_decision_outcome_keeps_ids_in_collapsed_details() -> None:
+    visible, everything = _render_outcome(
+        200,
+        _decision_payload(
+            "revised",
+            receipt=_receipt(outcome="revised", revision_of="cand-0"),
+            revision_candidate_id="cand-1-rev",
+        ),
+    )
+    assert "Runtime outcome: revised" in visible
+    assert "The revised suggestion waits for review" in visible
+    assert "2026-06-10T12:00:00Z" in visible
+    for hidden in ("promo-receipt-1", "cand-0", "cand-1-rev"):
+        assert hidden not in visible
+        assert hidden in everything
+
+
+@pytest.mark.skipif(_NODE is None, reason="node is not installed")
+def test_refused_decision_does_not_name_the_candidate_id() -> None:
+    visible, _ = _render_outcome(
+        409, {"detail": {"message": "candidate already decided: cand-1"}}
+    )
+    assert "candidate already decided: this suggestion" in visible
