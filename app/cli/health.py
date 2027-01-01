@@ -44,8 +44,10 @@ from app.cli.vault_context import CliVaultContextError, resolve_cli_vault_contex
 from app.observability.log import span, with_trace_id
 from app.version import get_runtime_version
 from app.runtime.health_probe import _watcher_runtime_status, _worker_runtime_status
+from app.reasoning.provider import mock_answers_forbidden
 from app.settings.ingestion import get_settings_ingestion_state
 from app.settings.panel_actions import get_panel_actions_diagnostics
+from app.settings.reasoning_route import resolve_effective_reasoning_route
 from app.stores.db_health import ping_postgres, resolve_dsn
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -198,6 +200,19 @@ def _check_llm_router() -> Dict[str, Any]:
             "model": forced_model or "",
         },
     }
+
+
+def _check_ask_model() -> Dict[str, Any]:
+    """Say so when PROD has no real model for questions (#7212)."""
+    if not mock_answers_forbidden():
+        return _result(True, "mock answers are allowed on this channel")
+    try:
+        configured = resolve_effective_reasoning_route().provider != "mock"
+    except Exception as exc:
+        return _result(False, f"model for questions could not be resolved ({_exception_kind(exc)})")
+    if configured:
+        return _result(True, "a model is configured for questions")
+    return _result(False, "no model is configured for questions")
 
 
 def _provider_env_check(
@@ -1232,6 +1247,17 @@ def _suggested_actions(checks: dict[str, dict[str, Any]], runtime: dict[str, dic
             }
         )
 
+    ask_model = checks.get("ask_model", {})
+    if ask_model.get("ok") is False:
+        actions.append(
+            {
+                "id": "ask_model_not_configured",
+                "severity": "optional",
+                "message": str(ask_model.get("detail")),
+                "command_hint": "Set default_reasoning.primary.model_id in settings/llm_routing.md",
+            }
+        )
+
     youtube_sync = checks.get("youtube_sync", {})
     youtube_data = youtube_sync.get("data") if isinstance(youtube_sync.get("data"), dict) else youtube_sync
     if isinstance(youtube_data, dict):
@@ -1397,6 +1423,7 @@ def run_health(
         "obsidian": _annotate_required(_check_obsidian_dependencies(), required=_obsidian_required()),
     }
     checks["llm_router"] = _annotate_required(_check_llm_router(), required=False)
+    checks["ask_model"] = _annotate_required(_check_ask_model(), required=False)
     llm_access = _check_llm_access(
         checks["llm_router"],
         model_access_sampling=model_access_sampling,
