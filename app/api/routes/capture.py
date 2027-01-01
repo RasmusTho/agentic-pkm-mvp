@@ -79,8 +79,9 @@ from app.governance.governed_write import (
     GovernedWriteAdapter,
     GovernedWriteGrant,
 )
+from app.agents.panel.parser import parse_panel as parse_panel_state
+from app.agents.panel_agent.parser import find_panels, parse_panel as parse_panel_block
 from app.knowledge.write_ops import append_note_relative
-from app.model_access.catalog import CatalogError
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services.outbox import (
     EVENT_ID_FINGERPRINT,
@@ -202,6 +203,9 @@ _PANEL_HEADING_RE = re.compile(
     r"(?<!#)#(#++)(?=\s*+ai-(?:instruktion|åtgärder|logg))", re.IGNORECASE
 )
 _CHECKBOX_RE = re.compile(r"(-\s*+)\[(?=[ xX]\])")
+_INSTRUCTION_LABEL_RE = re.compile(r"^(\s*+(?:instruction|instruktion)):", re.IGNORECASE)
+#: Ends an open panel section, so that the capture below it is not part of the panel.
+_CAPTURE_HEADING = "## Captures"
 
 
 def _inert_capture_line(line: str) -> str:
@@ -209,6 +213,7 @@ def _inert_capture_line(line: str) -> str:
     line = _PANEL_HEADING_RE.sub(
         lambda match: "#" + "\\#" * len(match.group(1)), line
     )
+    line = _INSTRUCTION_LABEL_RE.sub(r"\1\\:", line)
     return _CHECKBOX_RE.sub(r"\1\\[", line)
 
 
@@ -217,6 +222,25 @@ def _compose_entry(text: str, captured_at: str) -> str:
     first = f"- [{captured_at}] {lines[0]}"
     continuation = [f"  {line}" for line in lines[1:]]
     return "\n".join([first, *continuation]) + "\n"
+
+
+def _panel_reading(markdown: str) -> tuple[Any, ...]:
+    """What the two panel parsers read from a note."""
+
+    state = parse_panel_state(markdown)
+    panels = [parse_panel_block(panel.raw_block) for panel in find_panels(markdown)]
+    return (
+        state.instruction_text,
+        state.actions,
+        state.logs,
+        [(panel.instruction, panel.actions) for panel in panels],
+    )
+
+
+def _ends_in_open_panel_section(markdown: str) -> bool:
+    """Whether a line appended to the note would become part of an unfenced panel (#7166)."""
+
+    return _panel_reading(markdown) != _panel_reading(f"{markdown}\n- appended")
 
 
 def _compose_append_entry(
@@ -232,6 +256,8 @@ def _compose_append_entry(
     if not note_path.exists():
         return entry
     existing = note_path.read_text(encoding="utf-8")
+    if _ends_in_open_panel_section(existing):
+        entry = f"\n{_CAPTURE_HEADING}\n\n{entry}"
     if existing and not existing.endswith("\n"):
         return "\n" + entry
     return entry
@@ -267,14 +293,22 @@ def _writeguard_blocked_detail(exc: WritesBlockedError) -> dict[str, Any]:
 def _offer_question_registration_proposal(
     *, vault_root: Path, note_rel: str, trace_id: str
 ) -> RegistrationProposalResult | None:
-    """Run proposal-only capture classification after the durable append."""
+    """Run proposal-only capture classification after the durable append.
+
+    The capture and its AuthorityReceipt event are already durable here, so no
+    failure of this optional pass may replace their acknowledgement: an error
+    response makes the caller retry and store the text twice (#7190). Only a
+    refused write authority is passed on, to be reported as ``unavailable``.
+    """
     try:
         return propose_question_registration(
             capture_note_path=vault_root / note_rel,
             vault_root=vault_root,
             trace_id=trace_id,
         )
-    except (CatalogError, OSError, WritesBlockedError):
+    except InvalidDecisionTokenError:
+        raise
+    except Exception:
         logger.warning("standing-question proposal pass degraded trace_id=%s", trace_id, exc_info=True)
         return None
 

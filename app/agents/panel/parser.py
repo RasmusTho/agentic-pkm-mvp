@@ -37,7 +37,9 @@ def parse_panel(markdown: str) -> PanelState:
         sections = _collect_panel_sections_from_lines(lines)
         legacy_spans = _legacy_heading_spans(lines)
         spans = legacy_spans
-        panel_lines = lines
+        # Only the panel's own lines may stand in for a missing instruction: the rest of the
+        # note can hold captured text (#6674).
+        panel_lines = [line for start, end in legacy_spans for line in lines[start : end + 1]]
         has_panel = has_panel or bool(legacy_spans)
 
     instruction_text = "\n".join(sections["instruction"]).strip()

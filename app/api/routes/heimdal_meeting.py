@@ -841,7 +841,9 @@ def stop_device_meeting(
             write_class=meeting_finalization.FINALIZATION_WRITE_CLASS,
         )
         status = MEETING_CAPTURE.finalize(
-            vault_binding_id=meeting.vault_binding_id, authorize=authorize
+            vault_binding_id=meeting.vault_binding_id,
+            authorize=authorize,
+            meeting_id=session_id,
         )
     except Exception:  # noqa: BLE001 - no governed authority: nothing written, finalize stays
         logger.warning(

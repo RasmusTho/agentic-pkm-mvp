@@ -245,6 +245,8 @@ def _adapter_failure(exc: Exception) -> _RequestFailure:
             "ollama_request_invalid",
         }:
             return _RequestFailure(422, exc.failure_code)
+        if exc.failure_code == "ollama_prompt_too_long":
+            return _RequestFailure(413, exc.failure_code)
         if exc.failure_code in {
             "ollama_output_too_large",
             "ollama_embedding_dimension_mismatch",

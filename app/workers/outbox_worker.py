@@ -905,9 +905,16 @@ def _validate_dispatch_payload(
     log-only against the v1 baseline. Returns the row's schema ref
     (:func:`dispatch_schema_ref`) so a worker retry re-emits under the same
     version, or ``None`` for an unregistered topic.
+
+    The contract covers what the producer stored. ``run()`` adds the envelope's
+    ``event_id`` to the payload for its handlers; a closed schema that does not
+    declare it must not refuse the row for that (#7200).
     """
     if topic is None or not is_registered_topic(topic):
         return None
+    stored = message.get("payload")
+    if isinstance(stored, Mapping) and "event_id" in payload and "event_id" not in stored:
+        payload = {key: value for key, value in payload.items() if key != "event_id"}
     version = resolve_payload_schema_version(_message_meta(message))
     schema_ref = dispatch_schema_ref(topic, version)
     try:

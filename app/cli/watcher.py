@@ -8,6 +8,7 @@ from pathlib import Path
 import click
 
 from app.briefing.trigger import scheduled_briefing_tick
+from app.cli import process_restart
 from app.heimdal.screen_control import legacy_screen_retention, revoke_screen_control_grants
 from app.journaling.review import process_journal_reviews_tick
 from app.knowledge_acquisition.sync_runtime import run_scheduled_sync_tick
@@ -174,6 +175,14 @@ def watcher_once() -> None:
     help="Optional safety: stop after N ticks (defaults to run forever).",
 )
 def watcher_run(config: Path, max_ticks: int | None) -> None:
+    if max_ticks is None and process_restart.enabled():
+        configure_json_logging()
+        process_restart.run_with_restart("watcher", partial(_run_watcher, config, max_ticks))
+        return
+    _run_watcher(config, max_ticks)
+
+
+def _run_watcher(config: Path, max_ticks: int | None) -> None:
     # Process-level structured logging (#3895): the watcher container runs
     # `python -m app.cli watcher run` (docker-compose.yaml / Makefile), so
     # this is the watcher process's logging setup boundary.

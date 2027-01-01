@@ -25,7 +25,7 @@ from app.ops.model_access_executor import ModelAccessHostSecretOperations
 
 
 _SYNTHETIC_KEY = "synthetic-boundary-fixture-key"
-_MARR_BWS_IDENTITY = ("non-prod", "dev/typesafe.api-key")
+_MARR_BWS_IDENTITY = ("non-prod", "shared/typesafe.api-key")
 
 
 class _CheckOperation:

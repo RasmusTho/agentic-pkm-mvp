@@ -257,6 +257,9 @@ _DEFAULT_API_TIMEOUT_SECONDS = 2.0
 # Health-probe GETs are unaffected: they keep their own short, explicit
 # timeout (see the 10.0s httpx.get calls below) independent of this value.
 _DEFAULT_ASK_TIMEOUT_SECONDS = 120.0
+# Local speech for the longest allowed text (4000 characters) takes minutes on
+# two cores; see LOCAL_FIRST_TTS_CONTRACT.md :: Synthesis Time (#7192).
+_TTS_SYNTHESIS_TIMEOUT_SECONDS = 600.0
 _TRUTHY_ENV = {"1", "true", "yes", "on"}
 _DEVUI_GET_PROXY_PATHS = frozenset(
     {
@@ -2596,6 +2599,26 @@ def _note_view_position_script(fields: dict | None) -> str:
   </script>""".replace("CONFIG_JSON", encoded)
 
 
+def _note_opened_script(fields: dict | None) -> str:
+    """Tell the runtime which note the browser showed, so the user can return to it.
+
+    ``pageshow`` also fires when the browser restores the page on Back. Only the
+    note path is sent; the view position above stays in the browser.
+    """
+    if not fields or not fields.get("artifact_id") or not fields.get("note_path"):
+        return ""
+    body = json.dumps(json.dumps({"note_path": fields["note_path"]})).replace("<", "\\u003c")
+    return """
+  <script>
+  window.addEventListener('pageshow', function () {
+    fetch('/api/companion/note/opened', {
+      method: 'POST', keepalive: true,
+      headers: {'Content-Type': 'application/json'}, body: BODY_JSON
+    }).catch(function () { /* the note is usable without a saved place */ });
+  });
+  </script>""".replace("BODY_JSON", body)
+
+
 def _note_editor_script() -> str:
     """Direct human note editor: Read <-> Edit toggle over a plain textarea.
 
@@ -4447,7 +4470,7 @@ def _render_inspector_agent_memory_posture(note: dict) -> str:
     )
 
 
-_RECEIPT_STATES = {"queued", "applied", "blocked", "rejected", "failed"}
+_RECEIPT_STATES = {"queued", "applied", "recorded", "blocked", "rejected", "failed"}
 
 
 def _render_inspector_receipts(note: dict) -> str:
@@ -5783,7 +5806,8 @@ def _commitment_provenance_html(*, render_kind: str, item: dict) -> str:
 
 
 def _render_commitment_item(item: dict) -> str:
-    """Render one read-only commitment row. No mutation affordance.
+    """Render one commitment row. Only an item the runtime lets the owner complete
+    (``can_complete``) gets an action: Done, which takes it off the Review list.
 
     Carries the render ``family`` and ``kind`` markers so the next-action vs
     review-cycle distinction — and the within-Next ``waiting`` vs ``next_action``
@@ -5825,14 +5849,36 @@ def _render_commitment_item(item: dict) -> str:
         if kind
         else ""
     )
+    can_complete = item.get("can_complete") is True
+    target_text = _e(_cap(target_ref))
+    if can_complete and target_ref.endswith(".md"):
+        target_href = "/workspace?note_path=" + quote(target_ref, safe="")
+        target_text = (
+            '<a class="commitment-target-link" data-testid="commitment-target-link" '
+            f'href="{_e(target_href)}">{target_text}</a>'
+        )
     target_html = (
         '<div class="commitment-target" data-testid="commitment-target" '
         f'data-target-ref="{_e(target_ref)}">'
         f'<span class="commitment-arrow" aria-hidden="true">&#8594;</span>'
-        f"{_e(_cap(target_ref))}</div>"
+        f"{target_text}</div>"
         if target_ref
         else ""
     )
+    done_html = ""
+    if can_complete:
+        done_path = f"/api/companion/commitments/{quote(str(item.get('commitment_id') or ''), safe='')}/complete"
+        done_html = (
+            '<div class="commitment-actions">'
+            '<button type="button" class="btn btn--secondary commitment-done" '
+            'data-testid="commitment-done" '
+            f'data-api-path="{_e(done_path)}" '
+            f'aria-label="Done reviewing {_e(_cap(summary or target_ref))}" '
+            'onclick="reviewListDone(this)">Done</button>'
+            '<span class="commitment-done-status" data-testid="commitment-done-status" '
+            'role="status"></span>'
+            "</div>"
+        )
     prov_html = _commitment_provenance_html(render_kind=render_kind, item=item)
     return f"""
             <article
@@ -5841,14 +5887,19 @@ def _render_commitment_item(item: dict) -> str:
               data-commitment-family="{_e(family)}"
               data-commitment-kind="{_e(kind)}"
               data-commitment-id="{commitment_id}"
-              data-affordance-status="read-only">
+              data-affordance-status="{"available" if can_complete else "read-only"}">
               <div class="commitment-item-top">
                 {summary_html}
                 {kind_tag}
               </div>
               {target_html}
               {prov_html}
+              {done_html}
             </article>"""
+
+
+def _any_completable(items: list[dict]) -> bool:
+    return any(item.get("can_complete") is True for item in items)
 
 
 def _render_commitment_group(
@@ -5881,7 +5932,7 @@ def _render_commitment_group(
             class="commitment-group {family_class}"
             data-testid="commitment-group-{_e(family)}"
             data-commitment-family="{_e(family)}"
-            data-affordance-status="read-only">
+            data-affordance-status="{"available" if _any_completable(items) else "read-only"}">
             <div class="commitment-group-head">
               <span class="commitment-group-label" data-testid="commitment-group-label-{_e(family)}">{_e(label)}</span>
               <span class="commitment-group-sub">{_e(sublabel)}</span>
@@ -5892,10 +5943,11 @@ def _render_commitment_group(
 
 
 def _render_commitments_mode(surface: dict | None) -> str:
-    """Render the read-only commitment surface (#2075, parent #1960).
+    """Render the commitment surface (#2075, parent #1960).
 
     Consumes the normalized slice-2 ``runtime.commitments`` field and renders it
-    read-only — strictly no mutation / state-transition affordance. Visually
+    read-only, except for Done on the items the runtime marks as completable
+    (#7191). Visually
     distinguishes the next-action family (next + waiting) from the review-cycle
     family (review_return) via separate labelled groups and per-item markers.
     Degrades honestly: a missing field renders ``not-shown`` and a degraded
@@ -5992,6 +6044,7 @@ def _render_commitments_mode(surface: dict | None) -> str:
         sublabel="returns to you",
         items=review_cycle_items,
     )
+    completable = _any_completable(next_action_items + review_cycle_items)
     as_of = _e(str((surface or {}).get("as_of") or "").strip())
     foot_html = (
         '<div class="commitments-foot" data-testid="commitments-as-of">'
@@ -6005,12 +6058,12 @@ def _render_commitments_mode(surface: dict | None) -> str:
           class="commitments-mode"
           data-testid="commitments-mode"
           data-commitment-state="populated"
-          data-affordance-status="read-only"
-          data-read-only="true"
+          data-affordance-status="{"available" if completable else "read-only"}"
+          data-read-only="{"false" if completable else "true"}"
           data-capability="commitments">
           <div class="rail-state-row">
             <span class="rail-state-label">Commitments</span>
-            <span class="rail-state-value">read-only</span>
+            <span class="rail-state-value">{"active" if completable else "read-only"}</span>
           </div>
           {next_group}
           {review_group}
@@ -7025,6 +7078,18 @@ def _panel_apply_script() -> str:
         var scroll = rail ? rail.scrollTop : 0;
         var acknowledged = null;
         var resultStatus = null;
+        // An approval can put the note on the Review list, so show the list as it is now.
+        function showCommitments(fresh) {
+          var next = fresh.querySelector('[data-testid="commitments-mode"]');
+          if (!next || !rail) return;
+          var node = document.importNode(next, true);
+          var current = rail.querySelector('[data-testid="commitments-mode"]');
+          var body = rail.querySelector('.rail-placeholder-body');
+          if (current) current.replaceWith(node);
+          else if (body) body.appendChild(node);
+          var resting = rail.querySelector('[data-testid="rail-resting-commitments"]');
+          if (resting) resting.remove();
+        }
         function show(node) {
           var proposals = Array.prototype.slice.call(document.querySelectorAll(
             '[data-testid="workspace-panel-proposal-row"], [data-testid="palette-proposal-row"]'));
@@ -7089,6 +7154,7 @@ def _panel_apply_script() -> str:
           return response.text();
         }).then(function (html) {
           var fresh = new DOMParser().parseFromString(html, 'text/html');
+          showCommitments(fresh);
           var projected = matchingRow(fresh, '[data-testid="workspace-panel-proposal-row"]', id);
           show(resultStatus === 'blocked' && projected ? projected : acknowledged);
         }).catch(function () {
@@ -9258,6 +9324,24 @@ def _render_reentry_resume_line(orientation: dict, *, stale: bool = False) -> st
     )
 
 
+def _entry_capture_line(region: str) -> str:
+    """The start page's one capture field. It opens the shared capture modal.
+
+    A click, Enter or typing opens it, not focus: closing the modal gives the
+    focus back to this field, which would open the modal again at once.
+    """
+    return f"""      <div data-region="{region}" class="cold-start-capture-line">
+        <span class="cold-start-capture-glyph" aria-hidden="true"></span>
+        <input type="text" class="cold-start-capture-input"
+               data-testid="{region}-input"
+               data-intent="capture.open"
+               placeholder="Leave a note for future-you…"
+               onclick="overlayHost.mount('capture');"
+               onkeydown="if (event.key === 'Enter') event.preventDefault(); else if (event.key.length !== 1 || event.metaKey || event.ctrlKey || event.altKey) return; overlayHost.mount('capture');"
+               autocomplete="off" aria-label="Leave a note for future-you" />
+      </div>"""
+
+
 def _render_orientation_vault_entry(
     vault_browser: Optional[dict],
     *,
@@ -9280,6 +9364,8 @@ def _render_orientation_vault_entry(
     chrome (kicker/labels/match counts) is on the cold_start door until the
     "Find a note" verb's `vaultBrowser.focus()` reveals it (the existing script
     removes `hidden` and sets `data-browse-focused="true"`). Presentation-only.
+    A request that searches, filters or pages the vault is already that pull, so
+    its result is shown.
     """
     if vault_browser is None and not error:
         return ""
@@ -9316,11 +9402,17 @@ def _render_orientation_vault_entry(
         state=str(payload.get("state") or "ready"),
         degraded_reason=payload.get("degraded_reason"),
     )
-    _collapsed_attrs = (
-        ' hidden data-browse-focused="false" data-vault-entry-collapsed="true"'
-        if collapsed
-        else ""
+    _browse_requested = bool(
+        payload.get("query")
+        or any(dict(payload.get("active_filters") or {}).values())
+        or payload.get("page_requested")
     )
+    if _browse_requested:
+        _collapsed_attrs = ' data-browse-requested="true"'
+    elif collapsed:
+        _collapsed_attrs = ' hidden data-browse-focused="false" data-vault-entry-collapsed="true"'
+    else:
+        _collapsed_attrs = ""
     return f"""
         <section class="orientation-section orientation-vault-entry"
           id="workspace-orientation-vault-entry"
@@ -9364,6 +9456,7 @@ def _render_orientation_index_html(
     reasons = _orientation_degraded_reasons(orientation)
     degraded = bool(guards.get("degraded")) or bool(reasons)
     is_cold = entry_resolution.state == "cold_start"
+    capture_available = entry_resolution.state in ("cold_start", "orienting")
     is_no_vault = entry_resolution.state == "no_vault"
     title_suffix = "PROD" if production_profile else "DEV"
     dev_chip = "" if production_profile else '<span class="dev-chip">DEV / not production</span>'
@@ -9614,19 +9707,20 @@ def _render_orientation_index_html(
         # the `capture` occupant via overlayHost.mount('capture').  The modal
         # must be present on the cold_start orientation substrate so ⌘N /
         # capture.open mounts a real governed occupant instead of silently
-        # no-oping.  Only cold_start needs it on the orientation page — the
-        # workspace shell (#1785) ships the modal for shell_active, and the
-        # orienting/no_vault states carry no capture affordance.
-        + (capture_modal_markup() if is_cold else "")
+        # no-oping.  orienting needs it too: every opened note leaves a leave
+        # point (#7206), so that is the usual state of the start page. The
+        # workspace shell (#1785) ships the modal for shell_active, and
+        # no_vault carries no capture affordance.
+        + (capture_modal_markup() if capture_available else "")
         + operations_workspace_markup()
         + overlay_host_script()
         + operations_client_script()
         + operations_workspace_script()
         + memory_drawer_script_html
         + system_map_overlay_script()
-        + (capture_modal_script() if is_cold else "")
-        + (_refused_write_draft_restore_script() if is_cold else "")
-        + (_refused_write_draft_restore_boot_script() if is_cold else "")
+        + (capture_modal_script() if capture_available else "")
+        + (_refused_write_draft_restore_script() if capture_available else "")
+        + (_refused_write_draft_restore_boot_script() if capture_available else "")
         # Guidance layer (#1788, SEP-06): the re-entry card and the map head
         # carry the ⓘ affordance on the entry surfaces, so the visibility
         # gate and the UI-local toggle controller ship with the substrate.
@@ -9635,7 +9729,7 @@ def _render_orientation_index_html(
         # NAV-3 (#2611): ?overlay=<id> deep-link on the entry/orientation shell.
         # Emitted as the genuinely LAST script — after every occupant-
         # registration script above (overlay host, memory drawer, system map,
-        # capture modal on cold_start) — so a declared+shipped id (e.g.
+        # capture modal) — so a declared+shipped id (e.g.
         # ?overlay=map) auto-mounts only once its occupant has registered. An
         # id whose occupant is not registered on this shell (e.g. ?overlay=
         # memory when the drawer is absent) is an inert host no-op and degrades
@@ -9732,7 +9826,7 @@ def _render_orientation_index_html(
         <button type="button" class="btn btn--secondary cold-start-verb" data-intent="map.open" onclick="overlayHost.mount('map'); return false;">See the map</button>
       </p>{_cold_recents_html}
       <!-- Inline capture field (design item 4, #2172; #2562 Ask 2/3): the door's
-           single capture affordance. On focus / ⌘N it mounts the shipped
+           single capture affordance. On click / ⌘N it mounts the shipped
            governed capture occupant verbatim (capture.open). The warmth rule:
            the caret is the one saturated element; the door stays monochrome.
            A leading circle-dot glyph (#2562) marks it as the capture move; the
@@ -9741,15 +9835,7 @@ def _render_orientation_index_html(
            Suppressed on no_vault: no honest landing for an offline write.
            #2562: the capture verb was dropped (not made to focus this line) so
            capture is genuinely one entry point, not two visible controls. -->
-      <div data-region="cold-start-capture" class="cold-start-capture-line">
-        <span class="cold-start-capture-glyph" aria-hidden="true"></span>
-        <input type="text" class="cold-start-capture-input"
-               data-testid="cold-start-capture-input"
-               data-intent="capture.open"
-               placeholder="Leave a note for future-you…"
-               onfocus="overlayHost.mount('capture'); this.blur();"
-               autocomplete="off" aria-label="Leave a note for future-you" />
-      </div>
+{_entry_capture_line("cold-start-capture")}
       <!-- #2525: the provenance line (trajectory / leave_point / read-only /
            server-declared) is no longer on the door — it leaked raw runtime
            tokens. It is relocated behind the System map as a read-only
@@ -10439,6 +10525,7 @@ def _render_orientation_index_html(
     {rail_fade_html}
     {whisper_html}
     {cold_start_threshold_html}
+    {_entry_capture_line("orienting-capture") if entry_resolution.state == "orienting" else ""}
     {vault_unreachable_threshold_html}
     {day_start_card_html}
     <div class="orientation-grid">
@@ -10505,6 +10592,9 @@ def _orientation_vault_browser_script() -> str:
     window.vaultBrowser = window.vaultBrowser || {};
     window.vaultBrowser.focus = focusOrientationVaultBrowser;
     window.vaultBrowser.open = window.vaultBrowser.open || focusOrientationVaultBrowser;
+    // A search, filter or page link reloads the page; bring its result into view.
+    var entry = document.getElementById('workspace-orientation-vault-entry');
+    if (entry && entry.dataset.browseRequested === 'true') focusOrientationVaultBrowser();
   })();
 
   function vbToggleFilter(el) {
@@ -14081,6 +14171,10 @@ def render_index_html(
     }}
     .commitment-arrow, .commitment-cycle {{ color: var(--fg-2); }}
     .commitment-cycle {{ font-family: var(--font-mono); font-size: 11px; margin-right: 5px; }}
+    .commitment-target-link {{ color: inherit; overflow-wrap: anywhere; }}
+    .commitment-target-link:hover {{ color: var(--accent); }}
+    .commitment-actions {{ display: flex; align-items: center; gap: 8px; margin-top: 6px; }}
+    .commitment-done-status {{ font-size: 11px; color: var(--fg-2); line-height: 1.4; }}
     .commitment-prov {{ font-size: 11px; margin-top: 3px; line-height: 1.4; font-style: italic; }}
     /* next_action — warm, clearest (still calm) */
     .commitment-item.k-next {{ border-left-color: var(--accent); }}
@@ -16350,6 +16444,43 @@ def render_index_html(
       }});
   }}
 
+  function reviewListDone(button) {{
+    if (button.disabled) return;
+    var item = button.closest('[data-testid="commitment-item"]');
+    var status = item.querySelector('[data-testid="commitment-done-status"]');
+    button.disabled = true;
+    status.textContent = '';
+    fetch(button.dataset.apiPath, {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: '{{}}'
+    }})
+      .then(function(response) {{
+        return response.json().then(function(data) {{
+          if (!response.ok) {{
+            var detail = data && data.detail ? data.detail : {{}};
+            throw new Error(detail.message || 'Could not be marked as done. Try again.');
+          }}
+          // A 200 can also be the "choose a vault" answer, which completes nothing.
+          if (data.commitment_id !== item.dataset.commitmentId || data.state !== 'done') {{
+            throw new Error('Could not be marked as done. Open your vault and try again.');
+          }}
+        }});
+      }})
+      .then(function() {{
+        item.setAttribute('data-commitment-state', 'done');
+        item.setAttribute('data-affordance-status', 'read-only');
+        button.remove();
+        status.textContent = 'Done. Off your Review list.';
+        var count = item.parentElement.querySelector('.commitment-group-count');
+        if (count) count.textContent = Math.max(0, Number(count.textContent) - 1);
+      }})
+      .catch(function(error) {{
+        button.disabled = false;
+        status.textContent = error.message;
+      }});
+  }}
+
   function vbToggleFilter(el) {{
     var key = el.dataset.key;
     var val = el.dataset.value;
@@ -16475,6 +16606,7 @@ def render_index_html(
   {_voice_push_to_talk_script()}
   {_note_editor_script()}
   {_note_view_position_script(fields)}
+  {_note_opened_script(fields)}
   {_refused_write_draft_restore_boot_script()}
   {_note_chrome_script()}
   {_reflection_offer_script()}
@@ -16650,6 +16782,10 @@ def handle_get(
                 "/api/companion/vault-browser",
                 params=browser_params,
             )
+            # Only the Previous/Next links carry a limit. The link back to the
+            # first page has no cursor, so the limit is what marks it as paging.
+            if cursor or "limit" in params:
+                orientation_vault_browser = {**orientation_vault_browser, "page_requested": True}
         except (WorkspaceClientError, AssertionError) as exc:
             orientation_vault_browser_error = str(exc)
         # No vault selected: the orientation (and vault-browser) boundary returns
@@ -16750,6 +16886,7 @@ def make_handler(
         _static_assets = _merged_static_assets
         _ask_timeout_seconds = ask_timeout_seconds
         _capture_timeout_seconds = capture_timeout_seconds
+        _tts_timeout_seconds = _TTS_SYNTHESIS_TIMEOUT_SECONDS
         _devui_enabled = _resolved_devui_enabled
 
         def _send_json(self, status_code: int, payload: object, *, confirmation_header: str | None = None) -> None:
@@ -17592,6 +17729,8 @@ def make_handler(
                 "/api/companion/capture/scoped",
                 "/api/companion/note/save",  # direct human note edit
                 "/api/companion/note/save/compatibility",
+                "/api/companion/note/opened",
+                "/api/companion/note/opened/compatibility",
                 "/api/companion/tts/plan",
                 "/api/companion/tts/synthesize",
                 "/api/ask/voice",
@@ -17614,6 +17753,7 @@ def make_handler(
                 "/api/companion/workspace", "/api/companion/orientation",
                 "/api/companion/capture/compatibility",
                 "/api/companion/capture/scoped", "/api/companion/note/save/compatibility",
+                "/api/companion/note/opened/compatibility",
                 "/api/companion/active-context/selection",
                 "/api/companion/vault/notes/scoped",
                 VAULT_INITIALIZE_ENDPOINT,
@@ -17660,6 +17800,8 @@ def make_handler(
             re.compile(r"^/api/companion/calibration/revisits/[^/]+/(?:decision|dismiss)$"),
             # DEBRIEF-03 accept/dismiss disposition (dismiss archives, never deletes).
             re.compile(r"^/api/companion/episode-debriefs/debrief-[0-9a-f]{64}/review$"),
+            # Done on a Review list item (#7191).
+            re.compile(r"^/api/companion/commitments/[^/]+/complete$"),
             # MCA #6763: the user's direct meeting question (answer is read-only).
             MEETING_SIDECAR_QUESTION_PATH_PATTERN,
             # #6764: build a verified note proposal, and accept a stored proposal by id.
@@ -17712,6 +17854,9 @@ def make_handler(
             "/api/operator/ask": "_ask_timeout_seconds",
             "/api/ask/voice": "_ask_timeout_seconds",
             "/api/companion/capture": "_capture_timeout_seconds",
+            "/api/companion/capture/compatibility": "_capture_timeout_seconds",
+            "/api/companion/capture/scoped": "_capture_timeout_seconds",
+            "/api/companion/tts/synthesize": "_tts_timeout_seconds",
         }
 
         def _post_timeout_override(self, path: str) -> Optional[float]:

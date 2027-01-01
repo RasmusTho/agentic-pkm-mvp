@@ -31,6 +31,10 @@ REVISION = 'a' * 40
 SESSION = 'canary_session_' + 's' * 40
 SEARCH = 'canary_search_' + 'k' * 40
 API = 'canary-issued-karakeep-api-key-123456789'
+SSO_SECRET = 'canary_sso_' + 'c' * 40
+SSO = {'discovery_url': 'https://sso.example.test/application/o/karakeep-dev/.well-known/openid-configuration',
+       'client_id': 'fixture-karakeep-client', 'provider_name': 'Vår familj'}
+SSO_KEYS = [(project, 'shared/karakeep.oauth-client-secret') for project in ('non-prod', 'prod')]
 
 
 class Provider:
@@ -204,7 +208,8 @@ def test_deploy_preflight_precedes_mutation_and_isolates_private_channels(runtim
     assert calls.index(['karakeep-preflight']) < calls.index(['karakeep-deploy'])
     compose = next(argv for argv in calls if 'up' in argv)
     assert compose[compose.index('--project-name') + 1] == 'karakeep-' + channel
-    assert all(p == project and identity.startswith(channel + '/') for _, p, identity in runtime.provider.calls)
+    assert all(p == project and identity.startswith(channel + '/') for _, p, identity in runtime.provider.calls
+               if (p, identity) not in SSO_KEYS)
     cfg = runtime.effects.config
     alternate = 'test' if channel != 'test' else 'prod'
     other = kd.KarakeepEffects(LinuxConfig(alternate, cfg.root, cfg.data_directory, cfg.uid, cfg.gid,
@@ -370,6 +375,120 @@ def test_prod_explicit_id_is_recovery_only(runtime):
     assert not runtime.provider.calls and not runtime.state.calls
 
 
+def service_key_status(runtime, channel):
+    rows = {row['secret']: row['status'] for row in runtime.admin.check(channel, kd.SERVICE_CONSUMERS)}
+    assert rows.pop('karakeep.oauth-client-secret') == 'skipped'  # SSO is not configured
+    return rows
+
+
+def service_files(runtime):
+    return {name: (runtime.effects.runtime / name).read_text() for name in ('web.env', 'search.env')}
+
+
+def turn_sso_on(runtime):
+    runtime.settings['sso'] = dict(SSO)
+    runtime.provider.values.update(dict.fromkeys(SSO_KEYS, SSO_SECRET))
+
+
+@pytest.mark.parametrize('secret_stored', [False, True])
+def test_sso_is_off_by_default_and_leaves_service_files_unchanged(runtime, secret_stored):
+    if secret_stored:
+        runtime.provider.values.update(dict.fromkeys(SSO_KEYS, SSO_SECRET))
+    assert deploy(runtime).terminal_result == 'committed'
+    assert service_files(runtime) == {
+        'web.env': f'NEXTAUTH_SECRET={SESSION}\nMEILI_MASTER_KEY={SEARCH}\nNEXTAUTH_URL=http://127.0.0.1:13000\n',
+        'search.env': f'MEILI_MASTER_KEY={SEARCH}\n'}
+
+
+@pytest.mark.parametrize('runtime', ['dev', 'test', 'prod'], indirect=True)
+def test_sso_settings_reach_only_the_web_container_and_keep_local_sign_in(runtime, monkeypatch):
+    turn_sso_on(runtime)
+    receipt = deploy(runtime)
+    assert receipt.terminal_result == 'committed'
+    files = service_files(runtime)
+    web = dict(line.split('=', 1) for line in files['web.env'].splitlines())
+    assert web == {
+        'NEXTAUTH_SECRET': SESSION, 'MEILI_MASTER_KEY': SEARCH, 'NEXTAUTH_URL': 'http://127.0.0.1:13000',
+        'OAUTH_WELLKNOWN_URL': SSO['discovery_url'], 'OAUTH_CLIENT_ID': SSO['client_id'],
+        'OAUTH_CLIENT_SECRET': SSO_SECRET, 'OAUTH_PROVIDER_NAME': SSO['provider_name'],
+        'OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING': 'true', 'DISABLE_SIGNUPS': 'true'}
+    assert 'DISABLE_PASSWORD_AUTH' not in web
+    assert files['search.env'] == f'MEILI_MASTER_KEY={SEARCH}\n'
+    assert SSO_SECRET not in str(runtime.state.calls) + json.dumps(receipt.payload())
+    # A restart after tmpfs loss restores the same SSO configuration.
+    for name in files:
+        (runtime.effects.runtime / name).unlink()
+    monkeypatch.setattr(kd, '_require_vm_root', lambda: None)
+    monkeypatch.setattr(kd, '_installation_journal', lambda channel: runtime.effects.journal)
+    monkeypatch.setattr(kd, 'rpc', lambda channel, request: runtime.supervisor.request(request))
+    kd.boot(runtime.plan.channel)
+    assert service_files(runtime) == files
+
+
+@pytest.mark.parametrize('fault', [
+    'no-secret', 'null', 'empty', 'list', *(f'missing-{name}' for name in SSO), 'extra-field',
+    *(f'discovery_url={value}' for value in (
+        'http://sso.example.test/.well-known/openid-configuration', 'https://sso.example.test/application/o/karakeep/',
+        'https://user:pass@sso.example.test/.well-known/openid-configuration',
+        'https://sso.example.test/.well-known/openid-configuration?x=1',
+        'https://sso.example.test/${HOME}/.well-known/openid-configuration',
+        'https://sso.example.test/.well-known/openid-configuration\n', 'https:///.well-known/openid-configuration',
+        'https://sso.example.test:84433/.well-known/openid-configuration',
+        'https://sso.example.test:0/.well-known/openid-configuration',
+        'https://999.999.999.999/.well-known/openid-configuration',
+        'https://sso..example.test/.well-known/openid-configuration')),
+    'client_id=', 'client_id=a b', 'client_id=$HOME', 'client_id=a\nDISABLE_PASSWORD_AUTH=true',
+    'provider_name=', 'provider_name= padded', 'provider_name=a #b', 'provider_name="quoted"',
+    'provider_name=a\nDISABLE_PASSWORD_AUTH=true',
+])
+def test_incomplete_sso_setting_is_refused_before_effects(runtime, fault):
+    assert deploy(runtime).terminal_result == 'committed'
+    before = service_files(runtime)
+    runtime.state.calls.clear()
+    turn_sso_on(runtime)
+    name, separator, value = fault.partition('=')
+    if fault == 'no-secret':
+        for key in SSO_KEYS:
+            runtime.provider.values.pop(key)
+    elif fault in {'null', 'empty', 'list'}:
+        runtime.settings['sso'] = {'null': None, 'empty': {}, 'list': [SSO]}[fault]
+    elif separator:
+        assert name in SSO
+        runtime.settings['sso'][name] = value
+    elif fault == 'extra-field':
+        runtime.settings['sso']['client_secret'] = SSO_SECRET
+    else:
+        del runtime.settings['sso'][fault.removeprefix('missing-')]
+    with pytest.raises(kd.KarakeepDeployError):
+        deploy(runtime)
+    assert service_files(runtime) == before
+    assert not any('up' in argv or argv[0] == 'systemctl' for argv, _ in runtime.state.calls)
+
+
+def test_turning_sso_off_restores_configuration_and_preserves_data(runtime):
+    assert deploy(runtime).terminal_result == 'committed'
+    before = service_files(runtime)
+    turn_sso_on(runtime)
+    assert deploy(runtime).terminal_result == 'committed'
+    assert service_files(runtime) != before
+    del runtime.settings['sso']
+    assert deploy(runtime).terminal_result == 'committed'
+    assert service_files(runtime) == before  # the stored secret may stay
+    commands = [argv for argv, _ in runtime.state.calls]
+    assert sum('up' in argv for argv in commands) == 3
+    assert not any({'down', '-v', '--volumes', 'rm', 'prune'} & set(argv) for argv in commands)
+
+
+def test_prepare_never_creates_or_accepts_a_half_stored_sso_secret(runtime):
+    runtime.provider.values.pop(('non-prod', 'dev/karakeep.session-token'))
+    runtime.provider.values[SSO_KEYS[0]] = SSO_SECRET
+    assert secrets_main(['prepare-karakeep', 'dev'], admin=runtime.admin) == 1
+    assert not any(call[0] == 'put' for call in runtime.provider.calls)
+    runtime.provider.values[SSO_KEYS[1]] = SSO_SECRET
+    assert secrets_main(['prepare-karakeep', 'dev'], admin=runtime.admin) == 0
+    assert [call[2] for call in runtime.provider.calls if call[0] == 'put'] == ['dev/karakeep.session-token']
+
+
 def test_controller_prepares_only_absent_service_keys_and_never_invents_api_token(tmp_path, capsys):
     provider = Provider()
     provider.values.clear()
@@ -395,7 +514,8 @@ def test_controller_prepares_only_absent_service_keys_and_never_invents_api_toke
     assert len(set(prepared.values())) == 4
     assert secrets_main(['prepare-karakeep', 'prod'], admin=admin) == 0
     assert provider.values == prepared
-    assert all(p == 'prod' and name.startswith('prod/') for _, p, name in provider.calls)
+    assert all(p == 'prod' and name.startswith('prod/') for _, p, name in provider.calls
+               if (p, name) not in SSO_KEYS)
     output = str(capsys.readouterr())
     assert all(value not in output for value in prepared.values())
 
@@ -506,6 +626,7 @@ def test_lost_install_ack_remains_reconcilable_after_successful_boot(runtime, mo
     recovered = deploy(runtime, operation_id=installed.operation_id)
     assert recovered == installed
     assert runtime.admin.check(runtime.plan.channel, kd.SERVICE_CONSUMERS) == [
+        {'secret': 'karakeep.oauth-client-secret', 'status': 'skipped'},
         {'secret': 'karakeep.search-token', 'status': 'ok'},
         {'secret': 'karakeep.session-token', 'status': 'ok'},
     ]
@@ -631,7 +752,7 @@ def test_terminal_install_cleanup_crash_reconciles_host_without_duplicate_deploy
     assert deploy(runtime, operation_id=installed.operation_id) == installed
     assert not marker.parent.exists()
     assert sum('up' in argv for argv, _ in runtime.state.calls) == 1
-    assert runtime.admin.check(runtime.plan.channel, kd.SERVICE_CONSUMERS)[0]['status'] == 'ok'
+    assert service_key_status(runtime, runtime.plan.channel) == {'karakeep.search-token': 'ok', 'karakeep.session-token': 'ok'}
 
 
 def test_detached_terminal_cleanup_loss_does_not_block_fresh_boot(runtime, monkeypatch):
@@ -842,7 +963,7 @@ def test_sent_deploy_refused_by_concurrent_boot_remains_reconcilable(runtime, mo
         with pytest.raises((kd.KarakeepDeployError, PostgresDeployError)):
             runtime.supervisor.request({**retry, 'plan': kd.KarakeepPlan('dev', 'b' * 40).payload()})
         assert sum('up' in argv for argv, _ in runtime.state.calls) == 1
-        assert runtime.admin.check('dev', kd.SERVICE_CONSUMERS)[0]['status'] == 'ok'
+        assert service_key_status(runtime, 'dev') == {'karakeep.search-token': 'ok', 'karakeep.session-token': 'ok'}
     finally:
         release.set()
         if boot_worker.ident:
@@ -932,7 +1053,7 @@ def test_outer_dispatcher_config_drift_terminalizes_only_unaccepted_sent_request
     assert (runtime.effects.journal.directory / 'dev.request.json').read_bytes() == binding
     assert sum('up' in argv for argv, _ in runtime.state.calls) == 1
     assert not (cfg.root / 'config/deploy/dev.env.lock').exists()
-    assert runtime.admin.check('dev', kd.SERVICE_CONSUMERS)[0]['status'] == 'ok'
+    assert service_key_status(runtime, 'dev') == {'karakeep.search-token': 'ok', 'karakeep.session-token': 'ok'}
     # Accepted installation authority may never be reclassified as rejection.
     current[0] = replace(cfg, uid=cfg.uid + 1)
     with pytest.raises(PostgresDeployError):

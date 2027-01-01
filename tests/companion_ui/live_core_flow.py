@@ -481,7 +481,11 @@ class CoreFlow:
         try:
             request_page = page or self.page
             response = request_page.request.get(
-                url, timeout=self.d["request_ms"], max_redirects=0
+                url,
+                timeout=self.d["request_ms"],
+                max_redirects=0,
+                # The server can close an idle connection just as it is reused.
+                max_retries=1,
             )
         except Exception as exc:
             raise Blocked("endpoint_unreachable") from exc

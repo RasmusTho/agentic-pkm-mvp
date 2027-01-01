@@ -9,7 +9,9 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -1208,7 +1210,7 @@ def test_unsettled_rebind_refuses_before_http(
     os.environ.get("COMPANION_UI_BROWSER_TESTS") != "1",
     reason="Set COMPANION_UI_BROWSER_TESTS=1 for the offline actual-UI navigation proof.",
 )
-@pytest.mark.parametrize("landing", ["cold_start", "document"])
+@pytest.mark.parametrize("landing", ["cold_start", "cold_start_search", "document"])
 def test_open_note_uses_visible_real_browser(tmp_path: Path, landing: str) -> None:
     from playwright.sync_api import sync_playwright
     from companion_ui.workspace.serve_dev_page import render_index_html, vendor_static_assets
@@ -1224,23 +1226,28 @@ def test_open_note_uses_visible_real_browser(tmp_path: Path, landing: str) -> No
         "vault_browser_filtered_notes": 1,
         "vault_browser_state": "ready",
     }
-    fields = _workspace_fields() | browser_fields
+    phrase = "BodyOnlyCapturePhrase"
+    fields = _workspace_fields() | browser_fields | {"body": f"Found by {phrase}."}
     note_html = render_index_html(
         api_base_url=d["api_url"], note_path=d["known_note_path"], fields=fields
     )
-    root_html = (
-        render_index_html(
+    def cold_start_html(query: str) -> str:
+        return render_index_html(
             api_base_url=d["api_url"],
             orientation=_orientation_payload(leave_status="absent"),
             orientation_vault_browser={
                 "notes": notes,
+                "query": query,
                 "identity_available": True,
                 "total_notes": 1,
                 "filtered_notes": 1,
                 "state": "ready",
             },
         )
-        if landing == "cold_start"
+
+    root_html = (
+        cold_start_html("")
+        if landing.startswith("cold_start")
         else render_index_html(api_base_url=d["api_url"], note_path="Notes/other.md", fields=fields)
     )
     admissions: list[bool] = []
@@ -1262,7 +1269,13 @@ def test_open_note_uses_visible_real_browser(tmp_path: Path, landing: str) -> No
                         content_type, body = assets[target.path]
                     elif request.resource_type == "document":
                         content_type = "text/html"
-                        body = note_html if parse_qs(target.query).get("note_path") else root_html
+                        query = parse_qs(target.query)
+                        if query.get("note_path"):
+                            body = note_html
+                        elif query.get("q"):
+                            body = cold_start_html(query["q"][0])
+                        else:
+                            body = root_html
                     else:
                         content_type, body = "application/json", "{}"
                     route.fulfill(status=200, content_type=content_type, body=body)
@@ -1275,10 +1288,15 @@ def test_open_note_uses_visible_real_browser(tmp_path: Path, landing: str) -> No
             runner = CoreFlow.__new__(CoreFlow)
             runner.d = d
             runner._admit_navigation = lambda: admissions.append(True) or {}
-            runner._open_note(page, d["known_note_path"])
+            runner.facts = []
+            runner._get = lambda *_args, **_kwargs: {"artifact": {"artifact_id": d["capture_note_uuid"]}}
+            if landing == "cold_start_search":
+                runner._search_and_open_note(page, phrase, d["known_note_path"])
+            else:
+                runner._open_note(page, d["known_note_path"])
             assert parse_qs(urlparse(page.url).query)["note_path"] == [d["known_note_path"]]
             assert page.get_by_test_id("workspace-note-rendered").is_visible()
-            assert len(admissions) == 2
+            assert len(admissions) == (3 if landing == "cold_start_search" else 2)
         finally:
             browser.close()
 
@@ -1813,3 +1831,38 @@ def test_committed_receipt_refuses_before_http(tmp_path, monkeypatch, fault):
         for p in tmp_path.rglob("*")
         if p.is_file() and not p.is_relative_to(tmp_path / "runner")
     } == before
+
+
+def test_read_survives_a_connection_the_server_just_closed() -> None:
+    """An idle connection can close as it is reused. Reading again is safe; a dead server is not hidden."""
+    pytest.importorskip("playwright")
+    from playwright.sync_api import sync_playwright
+
+    def serve(listener: socket.socket, answers: tuple[bool, ...]) -> None:
+        for answer in answers:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)
+                if answer:
+                    connection.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Content-Length: 12\r\nConnection: close\r\n\r\n{\"ok\": true}"
+                    )
+
+    with sync_playwright() as playwright:
+        context = playwright.request.new_context()
+        try:
+            for answers in ((False, True), (False, False)):
+                with socket.create_server(("127.0.0.1", 0)) as listener:
+                    threading.Thread(target=serve, args=(listener, answers), daemon=True).start()
+                    runner = CoreFlow.__new__(CoreFlow)
+                    runner.d = {"request_ms": 5000}
+                    runner.page = SimpleNamespace(request=context)
+                    url = f"http://127.0.0.1:{listener.getsockname()[1]}/search"
+                    if answers[-1]:
+                        assert runner._get(url) == {"ok": True}
+                    else:
+                        with pytest.raises(Blocked, match="endpoint_unreachable"):
+                            runner._get(url)
+        finally:
+            context.dispose()

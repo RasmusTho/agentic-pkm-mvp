@@ -35,10 +35,22 @@ def production_outbox_handlers() -> WorkerHandlers:
     )
 
 
-def main() -> None:
+def _run_worker() -> None:
     from app.workers.outbox_worker import run
 
     run(handlers=production_outbox_handlers())
+
+
+def main() -> None:
+    from app.cli import process_restart
+
+    if not process_restart.enabled():
+        _run_worker()
+        return
+    from app.observability.logging_setup import configure_json_logging
+
+    configure_json_logging()
+    process_restart.run_with_restart("worker", _run_worker)
 
 
 if __name__ == "__main__":

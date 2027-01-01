@@ -82,6 +82,13 @@ _VERB_BY_INTENT_TYPE: dict[str, str] = {
     "zone_move": "Moved",
 }
 
+# Panel actions whose record says that nothing changed. Without this they would read as
+# "applied" like every other logged panel action.
+_LOGGED_STATE_BY_REASON: dict[str, str] = {
+    "unhandled_action": "recorded",
+    "review_list_write_failed": "failed",
+}
+
 # Known emitter component labels (app.events.schema source / PanelEventSource
 # component) mapped to a human run label. Anything else falls back to
 # RUN_LABEL_FALLBACK rather than guessing. "panel_agent" is the mainstream
@@ -319,7 +326,8 @@ def _status_and_state(event: str, payload: dict[str, Any]) -> tuple[str, str]:
     if event == "panel.action.blocked":
         return "blocked", "blocked"
     if event == "panel.action.logged":
-        return first_str(payload.get("status"), payload.get("outcome"), "logged") or "logged", "applied"
+        status = first_str(payload.get("status"), payload.get("outcome"), "logged") or "logged"
+        return status, _LOGGED_STATE_BY_REASON.get(first_str(payload.get("reason")) or "", "applied")
     raw = first_str(
         nested(payload, "outcome", "status"),
         payload.get("status"),

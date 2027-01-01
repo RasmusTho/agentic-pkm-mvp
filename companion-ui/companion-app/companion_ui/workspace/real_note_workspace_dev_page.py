@@ -1336,6 +1336,8 @@ def _commitment_item_from_raw(
         "waiting_since": _opt("waiting_since"),
         "review_cadence": _opt("review_cadence"),
         "last_reviewed_relative": _opt("last_reviewed_relative"),
+        # The runtime decides which items take Done; an undeclared item takes none.
+        "can_complete": raw.get("can_complete") is True,
     }
 
 

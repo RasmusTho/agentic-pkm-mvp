@@ -252,7 +252,7 @@ def test_stop_without_authority_writes_nothing(hub, monkeypatch: pytest.MonkeyPa
     stopped = client.post(f"/api/heimdal/meeting/device/{meeting_id}/stop", json={"device_id": MAC})
     assert stopped.status_code == 200, stopped.text
     capture = stopped.json()["capture"]
-    assert capture["closed"] is True and capture["controls"] == ["finalize"]
+    assert capture["closed"] is True and capture["controls"] == ["finalize", "start"]
     assert _files(root) == before
 
 

@@ -25,6 +25,7 @@ SELECTOR_PATHS = frozenset({
 COMPATIBILITY_PATHS = frozenset({
     "/api/companion/capture/compatibility",
     "/api/companion/note/save/compatibility",
+    "/api/companion/note/opened/compatibility",
 })
 
 
@@ -176,6 +177,14 @@ def scoped_session_script(compatibility_precondition: str | None = None, *, scop
     }
     if ((reselectionRequired || handoffPending) && path !== '/api/companion/vault/browse') {
       return Promise.resolve(refusal('Choose a vault again to continue.', 401));
+    }
+    if (method === 'POST' && path === '/api/companion/note/opened') {
+      // Optional trace for the resume card. It uses this document's own write
+      // proof, and a refusal never asks the user to choose a vault again.
+      if (!documentWriteProof) return send(input, options);
+      var opened = new Headers(options.headers || {});
+      opened.set('X-Compatibility-Write-Precondition', documentWriteProof);
+      return send(path + '/compatibility', Object.assign({}, options, {headers:opened}));
     }
     if (method === 'POST' && (path === '/api/companion/capture' || path === '/api/companion/note/save')) {
       if (!documentWriteProof) return reselection(refusal('Reload or reselect the vault before writing.'));

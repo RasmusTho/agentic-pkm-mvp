@@ -51,21 +51,26 @@ _KIND_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 _IDENTIFIER_MAX_LENGTH = 128
 CHANNEL_PROJECTS = {"dev": "non-prod", "test": "non-prod", "prod": "prod"}
+# Shared is the default (owner decision, #7075). A "channel" entry still waits for its
+# own migration, or keeps per-channel values for the reason in docs/CLOUD_SECRET_PROVISIONING.
 BWS_IDENTITIES = {
     # One owner-approved Heimdal cipher key across all channels. It is
     # first-init only: the raw record format has no key id or rekey path.
     "heimdal.raw-store-key": "shared",
-    "heimdal.archive-pass": "channel",
+    # Also first-init only: a new passphrase could not unlock an existing volume.
+    "heimdal.archive-pass": "shared",
     "postgres.password": "channel",
     "openai.api-key": "shared",
     "anthropic.api-key": "shared",
     "github.token": "shared",
     "discord.webhook": "shared",
-    "typesafe.api-key": "channel",
+    "typesafe.api-key": "shared",
     "karakeep.session-token": "channel",
     "karakeep.search-token": "channel",
     "karakeep.api-key": "channel",
     "karakeep.account-pass": "channel",
+    # Each channel has its own SSO provider and client ID; the secret is shared (#7075).
+    "karakeep.oauth-client-secret": "shared",
     # One Google client across channel projects. The local store key must
     # continue to decrypt the tokens persisted on its own volume.
     "youtube.oauth-client-id": "shared",
@@ -141,8 +146,11 @@ _ENVIRONMENT_GRANTS = {
     "heimdal-external-alerts": {"discord.webhook"},
 }
 _KEYCHAIN_ONLY_SECRETS: frozenset[str] = frozenset()
+KARAKEEP_SSO_SECRET = "karakeep.oauth-client-secret"
 KARAKEEP_GRANTS = {
-    "karakeep-service-web": {"karakeep.session-token", "karakeep.search-token"},
+    "karakeep-service-web": {
+        "karakeep.session-token", "karakeep.search-token", KARAKEEP_SSO_SECRET,
+    },
     "karakeep-service-search": {"karakeep.search-token"},
     "heimdal-karakeep-fetch": {"karakeep.api-key"},
     "karakeep-account-setup": {"karakeep.account-pass"},

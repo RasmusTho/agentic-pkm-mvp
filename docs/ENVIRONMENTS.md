@@ -411,6 +411,41 @@ from this document. Local Compose overlays retain an Ollama sidecar for developm
 does not prove a remote service or model inventory is available. Never change embedding provider/model/
 dimension identity or start a rebuild/download as part of a transport-only runtime repair.
 
+#### Sidecar image version and restore
+
+DEV, TEST and PROD inherit one Ollama sidecar image from `docker-compose.yaml`, pinned by release and
+multi-platform index digest. The pin selects only this container. It says nothing about the separately
+installed Ollama on the Mac portal (#5819), nor about what a running channel uses (#5326).
+
+| Release | Index digest | Qualified |
+| --- | --- | --- |
+| `0.40.26` | `sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5` | 2027-01-01, #7019 |
+
+This is the first qualified release. Keep old rows when adding a release, since they are the restore
+list. The earlier reference was the floating `latest` tag, and on 2027-01-01 the channels had each
+resolved it to a different release. These served their channels but were not qualified by the proof:
+
+| Channel | Release before the pin | Index digest |
+| --- | --- | --- |
+| DEV | `0.40.4` | `sha256:926d40fd6eeeebd346b5c358a63de2a10ec995371cd93dd22f1843200694b1a6` |
+| TEST | `0.40.0` | `sha256:1bef639749741b375e9a1eb2c1346fb57ce52f5432de1f74846e44ccc18e1687` |
+| PROD | `0.33.1` | `sha256:075246f72d4109385b4a01c3ac8e9cbd26a0bcb21cd7aa30edbccd24e1b3180c` |
+
+- **Upgrade:** change the pin, then run the isolated proof against a disposable Docker daemon, never a
+  channel's: `PKM_OLLAMA_IMAGE_PROOF=1 python -m pytest -q -rs -s tests/deploy/test_ollama_image.py`.
+  It starts the pinned image with its own temporary volume, checks the server version and the health
+  command, pulls the embedding model there, and requires one finite vector of the declared dimension
+  through the existing adapter. Without the variable that check is skipped, which is not evidence.
+  Add a row with the result.
+- **Identify what a channel runs:** `docker inspect --format '{{.Config.Image}}'` on its Ollama container.
+- **Restore:** put an earlier row's release and digest back in `docker-compose.yaml` and deploy normally.
+  Only the image changes. The model cache is the channel's named `ollama` volume, so never remove
+  volumes (`down --volumes`) as part of a restore. An older release may not read a cache written by a
+  newer one; qualify it with the isolated proof first.
+- The first deployment after a change downloads the image, several GB, before the sidecar starts.
+  Unpacked it takes over 9 GB on amd64, so check free disk first. The automatic image cleanup covers only
+  the application image: remove the previous Ollama image by hand once no container uses it.
+
 ## Runtime Control Surface
 
 The runtime provides explicit environment selection through a documented control surface with a clear priority hierarchy for `dev`, `prod`, and `test`.

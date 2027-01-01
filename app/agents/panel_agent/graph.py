@@ -26,11 +26,17 @@ from app.events.panel import (
 )
 from app.events.schema import OutboxEvent
 from app.receipts.artifact_receipts import stamp_producing_binding
+from app.services.review_list import (
+    QUEUE_REVIEW_ACTION_ID,
+    ReviewListError,
+    queue_note_for_review,
+)
 
 _IDEMPOTENCY_GUARD = IdempotencyGuard(ttl_seconds=86400.0)
 
 logger = logging.getLogger(__name__)
 _TRUST_VERBS = {"ASSERT", "SUGGEST", "APPLY"}
+REVIEW_LIST_WRITE_FAILED = "review_list_write_failed"
 
 
 def _mark_action(state: PanelAgentState, note_id: str, action_id: str) -> None:
@@ -114,12 +120,16 @@ def _build_action_result(
     emitted: list[str],
     reason: str | None = None,
     admitted_owner_handoff: bool = False,
+    completed_effect: dict[str, Any] | None = None,
 ) -> PanelRuntimeActionResult:
     details: dict[str, Any] = {}
     if reason:
         details["reason"] = reason
     if admitted_owner_handoff:
         details["admitted_owner_handoff"] = True
+    if completed_effect:
+        # The effect is already in place, so there is nothing left to hand over.
+        details["completed_effect"] = completed_effect
     return PanelRuntimeActionResult(
         id=action.id,
         label=action.label,
@@ -158,10 +168,13 @@ def _action_resolution_reason(
         return "unmapped_action"
 
     # Mutation-capable actions must be explicitly trust-verb classified and admitted as APPLY.
-    if (mapping.intent_type or "").strip().lower() == "promotion":
+    is_promotion = (mapping.intent_type or "").strip().lower() == "promotion"
+    if is_promotion or mapping.id == QUEUE_REVIEW_ACTION_ID:
         trust_verb_raw = str(mapping.trust_verb or "").strip()
         if not trust_verb_raw:
-            if not state.policy_flags.get("allow_legacy_promotion_without_trust_verb"):
+            if not is_promotion or not state.policy_flags.get(
+                "allow_legacy_promotion_without_trust_verb"
+            ):
                 return "trust_verb_missing"
         else:
             trust_verb = trust_verb_raw.upper()
@@ -232,6 +245,7 @@ def _logged_event(
     *,
     cognition_metadata: dict[str, Any] | None = None,
     producing_binding_id: str | None = None,
+    outcome: dict[str, Any] | None = None,
 ) -> PanelActionLoggedEvent:
     payload = {
         "note": intent_event.payload.note.model_dump(mode="json"),
@@ -245,12 +259,63 @@ def _logged_event(
         # #984 attach bounded cognition-route observability so receipts surface
         # provider/model/fallback alongside the reason code.
         payload["cognition_metadata"] = dict(cognition_metadata)
+    payload.update(outcome or {})
     # MVR-05B4c2: stamp the dispatch's producing binding; a carrier-free run (None) stamps the live compatibility binding.
     return PanelActionLoggedEvent(
         trace_id=intent_event.trace_id,
         source=_build_panel_source(),
         payload=stamp_producing_binding(payload, producing_binding_id),
     )
+
+
+def _is_owner_decision(action: PanelIntentAction) -> bool:
+    """Whether the owner already chose this action, so that the model has no say in it."""
+    return (
+        action.checked
+        and action.mapping is not None
+        and action.mapping.id == QUEUE_REVIEW_ACTION_ID
+    )
+
+
+def _queue_for_review(
+    state: PanelAgentState, action: PanelIntentAction
+) -> Tuple[PanelRuntimeActionResult, list[Any]]:
+    """Put the note on the Review list, and report that only once it is there."""
+    assert state.intent_event is not None
+    note_path = state.intent_event.payload.note.path
+    event_context: dict[str, Any] = {
+        "cognition_metadata": state.cognition_metadata or None,
+        "producing_binding_id": state.producing_binding_id,
+    }
+    try:
+        if state.vault_root is None or not note_path:
+            raise ReviewListError("no vault note is bound to this action")
+        change = queue_note_for_review(note_path, vault_root=state.vault_root)
+    except Exception as exc:
+        # Whatever went wrong, the note is not confirmed to be on the list. Say that
+        # instead of stopping the note's other actions.
+        logger.warning("queue for review failed action_id=%s error=%s", action.id, exc)
+        logged = _logged_event(
+            state.intent_event, action, REVIEW_LIST_WRITE_FAILED, **event_context
+        )
+        return _build_action_result(
+            action, status="logged", emitted=[logged.event], reason=REVIEW_LIST_WRITE_FAILED
+        ), [logged]
+    receipt = _logged_event(
+        state.intent_event,
+        action,
+        "queued_for_review",
+        outcome={
+            "status": "success",
+            "outcome": "success",
+            "display_verb": "Queued for review",
+            "transition": change.transition,
+        },
+        **event_context,
+    )
+    return _build_action_result(
+        action, status="triggered", emitted=[receipt.event], completed_effect=change.transition
+    ), [receipt]
 
 
 def _handle_action(
@@ -296,6 +361,12 @@ def _handle_action(
     assert state.intent_event is not None, "PanelAgentState must include intent_event"
     intent_event = state.intent_event
     note_id = intent_event.payload.note.uuid
+    mapping = action_to_use.mapping
+    resolution_reason = _action_resolution_reason(state, action_to_use)
+    if mapping and mapping.id == QUEUE_REVIEW_ACTION_ID and resolution_reason is None:
+        # Before the duplicate guard: a note may be queued again once it is off the list.
+        return _queue_for_review(state, action_to_use)
+
     if action_to_use.id and _IDEMPOTENCY_GUARD.seen_action(note_id, action_to_use.id):
         return _build_action_result(
             action_to_use,
@@ -304,8 +375,6 @@ def _handle_action(
             reason=reason or "idempotent_duplicate",
         ), emitted
 
-    mapping = action_to_use.mapping
-    resolution_reason = _action_resolution_reason(state, action_to_use)
     wiring = action_wiring or {}
     target_event = wiring.get(action_to_use.id)
     if resolution_reason in {
@@ -412,7 +481,7 @@ def _apply_actions(state: PanelAgentState, *, selected_ids: set[str] | None, rea
     for action in actions_to_process:
         override_checked = None
         if selected_ids is not None:
-            override_checked = action.id in selected_ids
+            override_checked = action.id in selected_ids or _is_owner_decision(action)
             # Proposal vs execution boundary (#979):
             # An action that was injected as a freeform LLM proposal
             # (tracked in state.proposed_action_ids) was never explicitly
@@ -526,7 +595,8 @@ def _apply_actions(state: PanelAgentState, *, selected_ids: set[str] | None, rea
 
 def _decide_actions_with_backend(state: PanelAgentState, backend: PanelCognitionBackend) -> PanelAgentState:
     """Dispatch action selection through the engine-neutral cognition seam."""
-    selection = backend.select_actions(state)
+    only_owner_decisions = bool(state.actions) and all(map(_is_owner_decision, state.actions))
+    selection = None if only_owner_decisions else backend.select_actions(state)
     if selection is None:
         return _apply_actions(state, selected_ids=None)
     chosen, reasons = selection

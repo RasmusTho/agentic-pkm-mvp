@@ -1428,6 +1428,19 @@ def test_outbox_dispatch_topic_leaf_selects_worker_and_admission_contracts() -> 
         assert select_tests([sibling]).unowned_paths == (sibling,)
 
 
+def test_process_restart_helper_selects_worker_and_watcher_coverage() -> None:
+    test = "tests/cli/test_process_restart.py"
+    for path in ("app/cli/process_restart.py", test):
+        selection = select_tests([path])
+        assert not selection.full_suite and not selection.unowned_paths
+        assert set(selection.subsystems) == {"outbox_worker", "watcher_sync"}
+        assert test in selection.targets
+    for entry_point in ("app/cli/outbox_worker.py", "app/cli/watcher.py"):
+        assert test in select_tests([entry_point]).targets
+    sibling = "app/cli/process_restart_extra.py"
+    assert select_tests([sibling]).unowned_paths == (sibling,)
+
+
 def test_outbox_panel_dispatch_module_selects_worker_coverage() -> None:
     path = "tests/runtime/test_worker_dispatch_ingest_vault_changed.py"
     selection = select_tests([path])
@@ -1883,6 +1896,15 @@ def test_panel_agent_package_change_selects_promotion_panel_coverage() -> None:
     assert selection.full_suite is False
     assert selection.subsystems == ("promotion_panel", "properties")
     assert "tests/panel" in selection.targets
+
+
+def test_review_list_change_selects_panel_and_api_coverage() -> None:
+    selection = select_tests(["app/services/review_list.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("review_list",)
+    assert "tests/api/test_queue_review_effect.py" in selection.targets
+    assert "tests/companion_ui/test_review_list_done.py" in selection.targets
 
 
 def test_panel_agent_regression_change_selects_its_owned_coverage() -> None:

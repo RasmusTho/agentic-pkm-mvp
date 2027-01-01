@@ -26,7 +26,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.meeting_context.note_review import NoteAcceptRequest, NoteProposalRequest
-from app.meeting_context.capture_controller import MeetingCaptureStartRequest
+from app.meeting_context.capture_controller import (
+    MeetingCaptureStartRequest,
+    MeetingFinalizeRequest,
+)
 from app.meeting_context.sidecar_cards import MeetingQuestionRequest
 
 import app.api.routes.canvas as canvas_module
@@ -139,7 +142,7 @@ from app.api.read_operation_owners import (
 )
 from app.journaling.day_context import assemble_day_context
 from app.observability.status_service import OrientationSignals, get_orientation_signals
-from app.orientation.leave_point_cursor import latest_leave_point_projection
+from app.orientation.leave_point_cursor import capture_note_leave_point, latest_leave_point_projection
 from app.orientation.runtime import build_orientation_frame
 from app.panel.checkbox_projection import (
     PanelSelectableOption,
@@ -151,6 +154,12 @@ from app.relevance import collect_now_moments
 from app.resurfacing.runtime import evaluate_resurfacing_candidates
 from app.knowledge.artifact_identity import inspect_note_artifact_identity
 from app.services.commitment_persistence import load_commitments
+from app.services.review_list import (
+    REVIEW_COMMITMENT_KIND,
+    NotAReviewItemError,
+    ReviewItemNotFoundError,
+    complete_review,
+)
 from app.services.llm import LLMError
 from app.tts.cache import TTSUnsafeCacheRootError, audio_path
 from app.tts.config import load_tts_config
@@ -199,7 +208,10 @@ from app.vault.settings_service import (
 )
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
 from app.config.database import runtime_database_is_named
-from app.instance.compatibility_binding import compatibility_binding_for_root
+from app.instance.compatibility_binding import (
+    CompatibilityBindingUnavailableError,
+    compatibility_binding_for_root,
+)
 from app.standing_questions.projection import rebuild_standing_questions_projection
 from app.standing_questions.registration import register_question_explicitly
 
@@ -2046,8 +2058,8 @@ class ScopedVaultNoteListResponse(BaseModel):
 
 
 # Commitments are surfaced from durable vault artefacts (slice 1, #2073), not from any
-# ephemeral AgentState. The surface is read/proposal-only: it carries an explicit
-# read-only marker and never triggers a commitment write or state transition.
+# ephemeral AgentState. Reading the surface never triggers a commitment write or state
+# transition. The owner's Done on a Review item is a separate request (#7191).
 COMMITMENT_SURFACE_SOURCE = "vault.commitment_artefacts"
 
 
@@ -2068,6 +2080,17 @@ class CommitmentSurfaceItem(BaseModel):
     # relative calc lives here, server-side, so the pure HTML render stays
     # clockless. ``None`` when ``last_reviewed`` is absent or unparseable.
     last_reviewed_relative: str | None = None
+    # Whether the owner can press Done on this item (#7191).
+    can_complete: bool = False
+
+
+class CommitmentCompleteResponse(BaseModel):
+    commitment_id: str
+    state: str
+    last_reviewed: str | None = None
+    # False when the item was already done, so nothing changed and no receipt was written.
+    changed: bool
+    receipt_id: str | None = None
 
 
 class CommitmentSurfaceState(BaseModel):
@@ -3363,6 +3386,7 @@ def _commitment_surface_item(
         review_cadence=record.review_cadence,
         last_reviewed=record.last_reviewed,
         last_reviewed_relative=_relative_days_ago(record.last_reviewed, today=today),
+        can_complete=record.commitment_kind == REVIEW_COMMITMENT_KIND and record.state != "done",
     )
 
 
@@ -5018,6 +5042,91 @@ def queue_vault_browser_review(
     )
 
 
+@router.post(
+    "/commitments/{commitment_id}/complete",
+    response_model=CommitmentCompleteResponse | VaultSelectionRequiredResponse,
+)
+def complete_companion_commitment(
+    commitment_id: str,
+    request: Request,
+) -> CommitmentCompleteResponse | VaultSelectionRequiredResponse:
+    """Take one item off the Review list, on the owner's explicit Done (#7191)."""
+
+    vault_root = _active_companion_vault_root_or_picker(require_initialized=True)
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
+    # Same seal as the other owner writes: the item must be in the sealed binding.
+    require_compatibility_write_root(request, vault_root)
+    try:
+        # The list writer asserts WriteGuard before it changes the file.
+        change = complete_review(
+            commitment_id,
+            vault_root=vault_root,
+            today=datetime.datetime.now(datetime.timezone.utc).date(),
+        )
+    except WritesBlockedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "writeguard_blocked", "state": "blocked", "message": str(exc)},
+        ) from exc
+    except ReviewItemNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail={"error": "commitment_not_found", "message": str(exc)},
+        ) from exc
+    except NotAReviewItemError as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": "commitment_not_completable", "message": str(exc)},
+        ) from exc
+    except KnowledgeWriteConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "commitment_changed",
+                "message": "the item changed while it was being completed; try again",
+            },
+        ) from exc
+
+    record = change.record
+    receipt_id: str | None = None
+    if change.changed:
+        try:
+            receipt_id = confirm_module._emit_projection_event(
+                "panel.action.logged",
+                {
+                    "action_id": record.commitment_id,
+                    "action": {"id": record.commitment_id, "label": "Done"},
+                    "note_path": record.target_ref,
+                    "reason": "review_completed",
+                    "status": "success",
+                    "outcome": "success",
+                    "display_verb": "Reviewed",
+                    "run_label": "Review list",
+                    "transition": change.transition,
+                },
+                trace_id=uuid4().hex,
+            )
+        except confirm_module.PanelReceiptPersistenceError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "authority_receipt_persistence_failed",
+                    "state": "not_acknowledged",
+                    "message": (
+                        "The item is off the Review list, but the receipt for it could "
+                        "not be saved."
+                    ),
+                    "trace_id": exc.trace_id,
+                },
+            ) from exc
+    return CommitmentCompleteResponse(
+        commitment_id=record.commitment_id,
+        state=record.state,
+        last_reviewed=record.last_reviewed,
+        changed=change.changed,
+        receipt_id=receipt_id,
+    )
+
+
 @router.post("/briefing/first-contact")
 def trigger_first_contact_briefing() -> dict[str, object]:
     """Run the derived day-start fallback without widening orientation reads."""
@@ -5806,7 +5915,9 @@ def start_companion_meeting_capture(
 
 
 @router.post("/meeting-capture/finalize")
-def finalize_companion_meeting_capture(request: Request) -> dict[str, Any]:
+def finalize_companion_meeting_capture(
+    request: Request, req: MeetingFinalizeRequest | None = None
+) -> dict[str, Any]:
     """Write a stopped meeting's transcript under governed authority (#6770).
 
     The transcript is written only when the Companion's selected vault is the meeting's own
@@ -5843,7 +5954,11 @@ def finalize_companion_meeting_capture(request: Request) -> dict[str, Any]:
                     },
                 ) from exc
     try:
-        status = MEETING_CAPTURE.finalize(vault_binding_id=binding_id, authorize=authorize)
+        status = MEETING_CAPTURE.finalize(
+            vault_binding_id=binding_id,
+            authorize=authorize,
+            meeting_id=req.meeting_id if req is not None else None,
+        )
     except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
         raise _meeting_capture_refusal(exc) from exc
     return {"capture": jsonable_encoder(status)}
@@ -6244,6 +6359,8 @@ def save_note_body(
     )
 
     written = note_path.read_text(encoding="utf-8")
+    # The save changed the hash, which would turn the note's own leave point stale.
+    _capture_note_as_leave_point(vault_root, note_path, "artifact_interaction")
     return NoteSaveResponse(
         status="ok",
         note_path=safe_note_path,
@@ -6262,6 +6379,84 @@ def save_note_body_compatibility(
     """Callable migrated route; shipped client activation belongs to #3860."""
 
     return save_note_body(req, request)
+
+
+class NoteOpenedRequest(BaseModel):
+    note_path: str
+
+
+class NoteOpenedResponse(BaseModel):
+    captured: bool
+
+
+def _capture_note_as_leave_point(
+    vault_root: Path, note_path: Path, reason: Literal["artifact_focus", "artifact_interaction"]
+) -> bool:
+    """Append the leave-point trace (ADR-0008). Optional: it never fails the caller."""
+
+    try:
+        try:
+            binding_id = compatibility_binding_for_root(vault_root)
+        except CompatibilityBindingUnavailableError:
+            # Visible only to a read without a scoped selection, as for Canvas.
+            binding_id = None
+        identity = _orientation_identity(vault_root)
+        return capture_note_leave_point(
+            note_path=note_path,
+            vault_root=vault_root,
+            vault_id=identity.vault_name,
+            channel=identity.channel,
+            capture_reason=reason,
+            vault_binding_id=binding_id,
+        )
+    except Exception:
+        logger.warning("leave point was not captured", exc_info=True)
+        return False
+
+
+@router.post(
+    "/note/opened",
+    response_model=NoteOpenedResponse | VaultSelectionRequiredResponse,
+)
+def record_note_opened(
+    req: NoteOpenedRequest, request: Request
+) -> NoteOpenedResponse | VaultSelectionRequiredResponse:
+    """The browser showed this note to the user: make it the leave point.
+
+    Separate from ``GET /workspace``, which stays read-only, so a health check or
+    an agent that reads a note never moves the user's place. Writes operational
+    trace only, never the vault.
+    """
+    safe_note_path = _validate_workspace_markdown_note_path(req.note_path)
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_note_path,
+        require_initialized=True,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
+    require_compatibility_write_root(request, vault_root)
+    note_path = _find_workspace_note(vault_root, safe_note_path)
+    if note_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "note_not_found", "message": "No note exists for the requested note_path"},
+        )
+    return NoteOpenedResponse(
+        captured=_capture_note_as_leave_point(vault_root, note_path, "artifact_focus")
+    )
+
+
+@router.post(
+    "/note/opened/compatibility",
+    response_model=NoteOpenedResponse,
+    dependencies=[Depends(require_compatibility_mutation)],
+)
+def record_note_opened_compatibility(
+    req: NoteOpenedRequest, request: Request
+) -> NoteOpenedResponse | VaultSelectionRequiredResponse:
+    """The same action for a document that carries its own write proof."""
+
+    return record_note_opened(req, request)
 
 
 # ---------------------------------------------------------------------------

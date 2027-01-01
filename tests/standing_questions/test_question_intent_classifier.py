@@ -123,6 +123,37 @@ def test_unknown_never_silently_registers(tmp_path: Path) -> None:
     assert question_notes(vault) == []
 
 
+def test_unavailable_model_client_degrades_to_unknown(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A client that cannot be built is a degraded backend, not an exception (#7190)."""
+    from app.components.llm.router import LLMRouteError
+    from app.model_access.codex_remote_transport import RemoteCompletionError
+    from app.model_access.executor_network_policy import ExecutorNetworkConfigurationError
+
+    for failure in (
+        ExecutorNetworkConfigurationError("path_configuration_missing"),
+        LLMRouteError("route_refused"),
+        RemoteCompletionError("preflight_refused"),
+    ):
+
+        def _unavailable(*_: object, _failure: Exception = failure, **__: object):
+            raise _failure
+
+        monkeypatch.setattr("app.components.llm.fabric.get_chat_client", _unavailable)
+        caplog.clear()
+
+        result = QuestionIntentClassifierCognition().classify(capture_text=CAPTURE_BODY)
+
+        assert result.intent_class is QuestionIntentClass.UNKNOWN
+        assert result.classified is False
+        assert result.extracted_text is None
+        assert any(
+            record.levelname == "WARNING" and str(failure) in record.getMessage()
+            for record in caplog.records
+        )
+
+
 # ---------------------------------------------------------------------------
 # AC3 (enforcement): validation runs on the production classify() entrypoint.
 # ---------------------------------------------------------------------------

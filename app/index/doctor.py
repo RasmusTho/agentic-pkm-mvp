@@ -480,6 +480,7 @@ def inspect_vault_coverage_gap(*, limit: int = 5) -> Dict[str, Any]:
     """
     try:
         from app.config.paths import resolve_optional_vault_root
+        from app.vault.companion_paths import is_companion_path
         from app.vault.manager import iter_vault_markdown_files
     except Exception as exc:  # pragma: no cover - defensive import guard
         return {"error": f"vault modules unavailable ({exc})"}
@@ -492,7 +493,10 @@ def inspect_vault_coverage_gap(*, limit: int = 5) -> Dict[str, Any]:
         return {"error": "no vault bound"}
 
     try:
-        vault_paths = {str(p) for p in iter_vault_markdown_files(vault_root)}
+        # Companion notes are never ingested, so their absence is not a gap.
+        vault_paths = {
+            str(p) for p in iter_vault_markdown_files(vault_root) if not is_companion_path(p, vault_root)
+        }
     except Exception as exc:
         return {"error": f"vault scan failed ({exc})"}
 

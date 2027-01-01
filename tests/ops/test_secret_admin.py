@@ -210,15 +210,16 @@ def test_shared_import_updates_both_project_copies_without_output(setup, capsys)
     assert CANARY not in str(capsys.readouterr())
 
 
-def test_typesafe_import_targets_non_prod_and_rejects_other_channels(setup, capsys):
+def test_typesafe_import_writes_both_projects_and_rejects_other_channels(setup, capsys):
     admin, provider, controller = setup
     assert main(['import', 'dev', 'typesafe.api-key', '--stdin'], admin=admin,
                 stdin=StringIO(CANARY)) == 0
-    assert set(provider.values) == {('non-prod', 'dev/typesafe.api-key')}
-    assert provider.values['non-prod', 'dev/typesafe.api-key'].value == CANARY
+    copies = {('non-prod', 'shared/typesafe.api-key'), ('prod', 'shared/typesafe.api-key')}
+    assert set(provider.values) == copies
+    assert {copy.value for copy in provider.values.values()} == {CANARY}
     records = history(controller)
     assert {(record.get('project'), record.get('identity')) for record in records
-            if record['event'] == 'snapshot'} == {('non-prod', 'dev/typesafe.api-key')}
+            if record['event'] == 'snapshot'} == copies
     assert CANARY not in str(capsys.readouterr())
     provider.calls.clear()
     assert main(['import', 'test', 'typesafe.api-key', '--stdin'], admin=admin,
@@ -237,16 +238,18 @@ def test_marr_import_records_genesis_before_one_send_and_blocks_ambiguous_recove
     provider.on_put = fail_after_history
     with pytest.raises(SecretAdminError):
         admin.import_stdin('dev', 'typesafe.api-key', StringIO(CANARY))
-    assert [(record['event'], record.get('project')) for record in observed[:3]] == [
+    assert [(record['event'], record.get('project')) for record in observed[:4]] == [
         ('snapshot', 'non-prod'),
+        ('snapshot', 'prod'),
         ('prepared', None),
         ('sent', 'non-prod'),
     ]
-    assert observed[0]['previous_state'] == 'absent'
-    assert 'value' not in observed[0]
+    for snapshot in observed[:2]:
+        assert snapshot['previous_state'] == 'absent' and 'value' not in snapshot
     assert provider.calls == [
-        ('read', 'non-prod', 'dev/typesafe.api-key'),
-        ('put', 'non-prod', 'dev/typesafe.api-key'),
+        ('read', 'non-prod', 'shared/typesafe.api-key'),
+        ('read', 'prod', 'shared/typesafe.api-key'),
+        ('put', 'non-prod', 'shared/typesafe.api-key'),
     ]
 
     calls = list(provider.calls)
@@ -263,13 +266,14 @@ def test_marr_import_records_genesis_before_one_send_and_blocks_ambiguous_recove
     )
 
 
-def test_typesafe_admin_check_uses_only_marr_project_and_exact_consumer_grant(setup):
+def test_typesafe_admin_check_reads_both_copies_for_the_exact_consumer_grant(setup):
     admin, provider, _ = setup
-    provider.seed('dev/typesafe.api-key', CANARY, ('non-prod',))
+    provider.seed('shared/typesafe.api-key', CANARY)
     assert admin.check('dev', ['marr-server-dev']) == [
         {'secret': 'typesafe.api-key', 'status': 'ok'}
     ]
-    assert provider.calls == [('read', 'non-prod', 'dev/typesafe.api-key')]
+    assert provider.calls == [
+        ('read', 'non-prod', 'shared/typesafe.api-key'), ('read', 'prod', 'shared/typesafe.api-key')]
     with pytest.raises(SecretAdminError):
         admin.check('test', ['marr-server-dev'])
     provider.calls.clear()
@@ -322,10 +326,12 @@ def test_admin_project_inventory_has_only_existing_channel_projects():
     current = BwsSecretAdmin(BwsAdminConfig(org, nonprod, prod), token_reader=lambda: CANARY)
     assert current.config.projects() == {'non-prod': nonprod, 'prod': prod}
     with pytest.raises(SecretAdminError):
-        current._scope('marr-dev', 'dev/typesafe.api-key')
-    assert current._scope('non-prod', 'dev/typesafe.api-key') == nonprod
+        current._scope('marr-dev', 'shared/typesafe.api-key')
+    assert current._scope('non-prod', 'shared/typesafe.api-key') == nonprod
+    assert current._scope('prod', 'shared/typesafe.api-key') == prod
     for project, identity in (
-        ('prod', 'dev/typesafe.api-key'),
+        ('non-prod', 'dev/typesafe.api-key'),
+        ('prod', 'prod/heimdal.archive-pass'),
         ('marr-dev', 'shared/openai.api-key'),
     ):
         with pytest.raises(SecretAdminError):
@@ -522,10 +528,9 @@ def test_shared_import_partial_failure_restores_absent_copy_or_reports_divergent
 def test_deferred_protected_key_rotation_is_refused_without_value_disclosure(setup, capsys):
     admin, provider, _ = setup
     for secret, commands in [('heimdal.raw-store-key', ['generate', 'rotate']),
-                             ('heimdal.archive-pass', ['generate', 'rotate', 'import'])]:
+                             ('heimdal.archive-pass', ['generate', 'rotate'])]:
         for command in commands:
-            args = [command, 'prod', secret] + (['--stdin'] if command == 'import' else [])
-            assert main(args, admin=admin, stdin=StringIO(CANARY)) == 1
+            assert main([command, 'prod', secret], admin=admin, stdin=StringIO(CANARY)) == 1
     assert provider.calls == []
     assert CANARY not in str(capsys.readouterr())
 
@@ -546,6 +551,30 @@ def test_raw_store_key_first_import_is_shared_by_every_channel(setup, capsys, ch
     # Re-importing the same key is safe.
     assert main(args, admin=admin, stdin=StringIO(key)) == 0
     assert key not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize('retained', [('non-prod', 'prod'), ('non-prod',), ('prod',)])
+@pytest.mark.parametrize('channel', ['dev', 'test', 'prod'])
+def test_archive_pass_import_never_replaces_a_retained_value(setup, capsys, channel, retained):
+    admin, provider, _ = setup
+    identity, kept = 'shared/heimdal.archive-pass', 'fixture archive passphrase kept'
+    args = ['import', channel, 'heimdal.archive-pass', '--stdin']
+    # The first import serves every channel; repeating the same value is safe.
+    assert main(args, admin=admin, stdin=StringIO(kept)) == 0
+    assert main(args, admin=admin, stdin=StringIO(kept)) == 0
+    assert {ref: copy.value for ref, copy in provider.values.items()} == {
+        ('non-prod', identity): kept, ('prod', identity): kept}
+    for reader in ('dev', 'test', 'prod'):
+        assert admin.check(reader, ['heimdal-cold-volume']) == [
+            {'secret': 'heimdal.archive-pass', 'status': 'ok'}]
+    provider.values.clear()
+    provider.seed(identity, kept, retained)
+    before = dict(provider.values)
+    provider.calls.clear()
+    assert main(args, admin=admin, stdin=StringIO('fixture archive passphrase other')) == 1
+    assert provider.values == before
+    assert not any(action == 'put' for action, *_ in provider.calls)
+    assert 'passphrase' not in str(capsys.readouterr())
 
 
 @pytest.mark.parametrize('retained', [('non-prod', 'prod'), ('non-prod',), ('prod',)])
@@ -675,9 +704,9 @@ def test_sdk_adapter_authenticates_without_cache_and_uses_request_body(monkeypat
     assert 'stateFile' not in json.dumps(commands[0])
     assert commands[-1]['secrets']['create']['value'] == PRIOR
     assert commands[-1]['secrets']['create']['projectIds'] == [nonprod]
-    marr_copy = adapter.put('non-prod', 'dev/typesafe.api-key', None, CANARY, 'marr owner note')
+    marr_copy = adapter.put('non-prod', 'shared/typesafe.api-key', None, CANARY, 'marr owner note')
     assert marr_copy.value == CANARY
-    assert commands[-1]['secrets']['create']['key'] == 'dev/typesafe.api-key'
+    assert commands[-1]['secrets']['create']['key'] == 'shared/typesafe.api-key'
     assert commands[-1]['secrets']['create']['projectIds'] == [nonprod]
 
 
@@ -843,7 +872,7 @@ def test_route_environment_consumers_is_local_metadata_only(route_tripwires, cap
         assert payload['values_read'] is False and payload['live_access_verified'] is False
     code, out, _ = _route(capsys, 'dev', '--consumer', 'marr-server-dev')
     assert json.loads(out)['routes'] == [{
-        'secret': 'typesafe.api-key', 'project': 'non-prod', 'identity': 'dev/typesafe.api-key',
+        'secret': 'typesafe.api-key', 'project': 'non-prod', 'identity': 'shared/typesafe.api-key',
         'handoff': {'delivery': 'environment', 'binding': 'TYPESAFE_API_KEY'}, 'optional': False}]
 
 

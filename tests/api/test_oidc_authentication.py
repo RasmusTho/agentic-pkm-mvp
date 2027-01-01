@@ -23,20 +23,22 @@ from app.api.routes import capture
 from app.api.agent_sso import (
     CONFIG_PATH_ENV,
     CONFIG_SCHEMA,
+    SCOPE_ROUTES,
+    AgentSignIn,
+)
+from app.api.app import app as product_app
+from app.auth import agent_identity, require_api_key, require_loopback_or_api_key, resolve_auth_subject
+from app.config.environment import active_environment
+from app.middleware.sso_tokens import (
     KEY_MAX_AGE_SECONDS,
     KEY_REFRESH_SECONDS,
     KEY_RETRY_SECONDS,
     MAX_KEY_SET_BYTES,
-    SCOPE_ROUTES,
-    AgentSignIn,
     SigningKeys,
     TokenRefused,
     _usable_keys,
     fetch_key_set,
 )
-from app.api.app import app as product_app
-from app.auth import agent_identity, require_api_key, require_loopback_or_api_key, resolve_auth_subject
-from app.config.environment import active_environment
 from tests._route_introspection import openapi_paths
 from tests.api._vault_test_helpers import bind_initialized_vault
 
@@ -160,6 +162,18 @@ def _bearer(token: str, **headers: str) -> dict[str, str]:
 
 def _now(offset: int) -> int:
     return int(time.time()) + offset
+
+
+@pytest.mark.parametrize("algorithm", [["RS256"], {"name": "RS256"}, 256, None, "missing"])
+def test_token_with_a_non_text_algorithm_is_refused(client, algorithm) -> None:
+    head, body, signature = _token().split(".")
+    header = json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4)))
+    header["alg"] = algorithm
+    if algorithm == "missing":
+        del header["alg"]
+    head = base64.urlsafe_b64encode(json.dumps(header).encode()).decode().rstrip("=")
+    response = client.get("/search", headers=_bearer(f"{head}.{body}.{signature}"))
+    assert response.status_code == 401, response.text
 
 
 def test_token_validation_matrix(client) -> None:
@@ -389,7 +403,7 @@ def test_a_hanging_download_delays_nobody_without_a_token(config_path, monkeypat
         return json.dumps(KEY_SET).encode()
 
     app = AgentSignIn(_echo_app(), fetch=hang)
-    app._keys[JWKS_URL] = SigningKeys(JWKS_URL, fetch=hang, wait_seconds=30)
+    app._verifier._keys[JWKS_URL] = SigningKeys(JWKS_URL, fetch=hang, wait_seconds=30)
 
     async def scenario() -> None:
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5))
@@ -489,7 +503,7 @@ def test_key_download_is_bounded_and_does_not_follow_redirects(monkeypatch) -> N
             assert kwargs.pop("follow_redirects") is False
             return httpx.Client(transport=transport, timeout=kwargs["timeout"]).stream(method, url)
 
-        monkeypatch.setattr("app.api.agent_sso.httpx.stream", stream)
+        monkeypatch.setattr("app.middleware.sso_tokens.httpx.stream", stream)
 
     serve(lambda _request: httpx.Response(200, content=b"{}"))
     assert fetch_key_set(JWKS_URL) == b"{}"
@@ -519,7 +533,7 @@ def test_capture_through_the_product_api_names_the_agent(tmp_path, monkeypatch) 
     monkeypatch.setenv("VAULT_INBOX_DIR_REL", "Inbox")
     monkeypatch.setattr(capture, "_offer_question_registration_proposal", lambda **_: None)
     local = TestClient(product_app)
-    monkeypatch.setattr("app.api.agent_sso.fetch_key_set", Provider())
+    monkeypatch.setattr("app.middleware.sso_tokens.fetch_key_set", Provider())
     config = tmp_path / "agent-sso.json"
     _write_config(config, channel=active_environment())
     monkeypatch.setenv(CONFIG_PATH_ENV, str(config))

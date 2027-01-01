@@ -22,7 +22,7 @@ if os.environ.get("COMPANION_UI_BROWSER_TESTS") != "1":
     pytest.skip("Set COMPANION_UI_BROWSER_TESTS=1 to run browser tests.", allow_module_level=True)
 
 # An explicitly enabled run must fail if its browser dependency is missing.
-from playwright.sync_api import Browser, BrowserContext, Page, Route, expect, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Page, Request, Route, expect, sync_playwright
 
 from tests.companion_ui.jev_advisory import capture_observation
 
@@ -64,6 +64,11 @@ def chromium() -> Iterator[Browser]:
             browser.close()
 
 
+def _reports_opened_note(request: Request) -> bool:
+    """The page tells the runtime which note it shows (#7206). It writes nothing to the vault."""
+    return request.method == "POST" and urlparse(request.url).path == "/api/companion/note/opened"
+
+
 @pytest.fixture(params=[(1366, 900), (900, 900)], ids=["desktop", "narrow-pane"])
 def observed_browser(chromium: Browser, request: pytest.FixtureRequest) -> Iterator[ObservedBrowser]:
     width, height = request.param
@@ -84,7 +89,7 @@ def observed_browser(chromium: Browser, request: pytest.FixtureRequest) -> Itera
     ))
     context.on("request", lambda req: (
         observed.write_requests.append((req.method, req.url))
-        if req.method not in {"GET", "HEAD", "OPTIONS"} else None
+        if req.method not in {"GET", "HEAD", "OPTIONS"} and not _reports_opened_note(req) else None
     ))
     evidence_root = os.environ.get("COMPANION_UI_STATE_EVIDENCE_DIR")
     evidence_path = Path(evidence_root) if evidence_root else None
@@ -129,7 +134,9 @@ def _open_browser(observed: ObservedBrowser, url: str) -> None:
 
     def confine_requests(route: Route) -> None:
         target = urlparse(route.request.url)
-        if route.request.method not in {"GET", "HEAD", "OPTIONS"}:
+        if _reports_opened_note(route.request):
+            route.fulfill(status=200, content_type="application/json", body='{"captured": true}')
+        elif route.request.method not in {"GET", "HEAD", "OPTIONS"}:
             # Record via the request listener, but stop before any real effect.
             route.abort()
         elif target.hostname == "127.0.0.1" and target.netloc != fixture_origin:
