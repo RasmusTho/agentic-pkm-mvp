@@ -82,7 +82,6 @@ from app.governance.governed_write import (
 from app.agents.panel.parser import parse_panel as parse_panel_state
 from app.agents.panel_agent.parser import find_panels, parse_panel as parse_panel_block
 from app.knowledge.write_ops import append_note_relative
-from app.model_access.catalog import CatalogError
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services.outbox import (
     EVENT_ID_FINGERPRINT,
@@ -294,14 +293,22 @@ def _writeguard_blocked_detail(exc: WritesBlockedError) -> dict[str, Any]:
 def _offer_question_registration_proposal(
     *, vault_root: Path, note_rel: str, trace_id: str
 ) -> RegistrationProposalResult | None:
-    """Run proposal-only capture classification after the durable append."""
+    """Run proposal-only capture classification after the durable append.
+
+    The capture and its AuthorityReceipt event are already durable here, so no
+    failure of this optional pass may replace their acknowledgement: an error
+    response makes the caller retry and store the text twice (#7190). Only a
+    refused write authority is passed on, to be reported as ``unavailable``.
+    """
     try:
         return propose_question_registration(
             capture_note_path=vault_root / note_rel,
             vault_root=vault_root,
             trace_id=trace_id,
         )
-    except (CatalogError, OSError, WritesBlockedError):
+    except InvalidDecisionTokenError:
+        raise
+    except Exception:
         logger.warning("standing-question proposal pass degraded trace_id=%s", trace_id, exc_info=True)
         return None
 
