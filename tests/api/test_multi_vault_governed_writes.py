@@ -260,11 +260,12 @@ def test_expiry_is_revalidated_after_binding_lease_before_effect(tmp_path, monke
     assert not (tmp_path / "outbox.jsonl").exists()
 
 
-def test_unexpected_optional_classifier_failure_preserves_main_authority_receipt(tmp_path, monkeypatch):
+def test_unexpected_optional_classifier_failure_preserves_main_authority_receipt(
+    tmp_path, monkeypatch, caplog
+):
     import json
     from app.components.llm.question_intent_classifier import QuestionIntentClassifierCognition
     from app.instance.binding_effect_lease import BindingEffectLeaseManager
-    from app.model_access.executor_network_policy import ExecutorNetworkConfigurationError
 
     real_offer = capture._offer_question_registration_proposal
     runtime, first, _, _, headers = setup_capture(tmp_path, monkeypatch)
@@ -281,18 +282,101 @@ def test_unexpected_optional_classifier_failure_preserves_main_authority_receipt
         receipts = [event["payload"]["governed_write"]["authority_receipt"]
                     for event in events if event.get("event") == "capture.inbox.appended"]
         observed.append((leases.observe(first.vault_binding_id).shared_count, receipts))
-        raise ExecutorNetworkConfigurationError("path_configuration_missing")
+        raise LookupError("unforeseen classifier fault")
 
     monkeypatch.setattr(QuestionIntentClassifierCognition, "classify", unavailable)
     response = TestClient(app, raise_server_exceptions=False).post(
         "/api/companion/capture/scoped", headers=headers,
         json={"text": "Accountable before optional classification", "target_binding_id": first.vault_binding_id},
     )
-    assert response.status_code == 500  # Existing unexpected-failure response, no false acknowledgement.
+    # The capture is stored and accounted for, so the caller must not be told to retry (#7190).
+    assert response.status_code == 200, response.text
+    acknowledged = response.json()
+    assert acknowledged["outcome"] == "written"
+    assert acknowledged["registration_state"] == "degraded"
+    assert acknowledged["registration_proposal_id"] is None
+    warnings = [r for r in caplog.records if r.name == capture.__name__ and r.levelname == "WARNING"]
+    assert any(
+        "standing-question proposal pass degraded" in r.getMessage()
+        and r.exc_info and isinstance(r.exc_info[1], LookupError)
+        for r in warnings
+    )
     assert len(observed) == 1 and observed[0][0] == 1
     assert len(observed[0][1]) == 1
     authority = observed[0][1][0]
+    assert acknowledged["governed_write"]["authority_receipt"]["receipt_id"] == authority["receipt_id"]
     assert authority["outcome"] == "applied"
     assert authority["target_binding_id"] == first.vault_binding_id
     assert authority["active_context"]["source_bindings"][0]["vault_binding_id"] == first.vault_binding_id
     assert "Accountable before optional classification" in Path(first.path, "Inbox/inbox.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "/api/companion/capture",
+        "/api/companion/capture/compatibility",
+        "/api/companion/capture/scoped",
+    ],
+)
+def test_capture_without_model_access_is_acknowledged_as_written(
+    tmp_path, monkeypatch, caplog, clean_llm_env, endpoint
+):
+    """No model access must not turn a stored capture into an error (#7190)."""
+    import json
+    import os
+    from app.api.compatibility_mutation import issue_compatibility_precondition
+    from app.components.llm import question_intent_classifier
+    from app.instance.settings_rebind import _install_dormant_settings_rebind
+    from app.vault.app_local import AppLocalSettingsStore
+    from app.vault.manager import VaultManager
+    import app.api.routes.vault_resolution as resolution
+
+    real_offer = capture._offer_question_registration_proposal
+    runtime, first, _, _, headers = setup_capture(tmp_path, monkeypatch)
+    # The whole optional pass is real. Only the model configuration is absent.
+    monkeypatch.setattr(capture, "_offer_question_registration_proposal", real_offer)
+    for name in [key for key in os.environ if key.startswith("MODEL_ACCESS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+
+    body = {"text": "Jag undrar om detta sparas en enda gång"}
+    if endpoint.endswith("scoped"):
+        body["target_binding_id"] = first.vault_binding_id
+    else:
+        _install_dormant_settings_rebind(
+            runtime.registry, binding_id=first.vault_binding_id,
+            _capability=STORAGE_MUTATION_CAPABILITY,
+        )
+        manager = VaultManager(app_local_store=AppLocalSettingsStore(tmp_path / "legacy-local.md"))
+        monkeypatch.setattr(resolution, "get_vault_manager", lambda: manager)
+        monkeypatch.setenv("WATCHER_ENABLE", "0")
+        manager.select_vault(Path(first.path), remember=False)
+        headers = {}
+        if endpoint.endswith("compatibility"):
+            headers["X-Compatibility-Write-Precondition"] = issue_compatibility_precondition(
+                binding_id=first.vault_binding_id,
+                principal_id=principal_store(runtime).require().local_operator_role_id,
+                registry=runtime.registry,
+            )
+
+    response = TestClient(app, raise_server_exceptions=False).post(
+        endpoint, headers=headers, json=body
+    )
+
+    assert Path(first.path, "Inbox/inbox.md").read_text().count(body["text"]) == 1
+    assert response.status_code == 200, response.text
+    acknowledged = response.json()
+    assert acknowledged["outcome"] == "written"
+    assert acknowledged["registration_state"] == "degraded"
+    events = [json.loads(line) for line in (tmp_path / "outbox.jsonl").read_text().splitlines()]
+    appended = [event for event in events if event.get("event") == "capture.inbox.appended"]
+    assert [event["payload"]["authority_receipt_id"] for event in appended] == [
+        acknowledged["governed_write"]["authority_receipt"]["receipt_id"]
+    ]
+    assert any(
+        r.name == question_intent_classifier.__name__
+        and r.levelname == "WARNING"
+        and "path_configuration_missing" in r.getMessage()
+        for r in caplog.records
+    )

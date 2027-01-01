@@ -17712,6 +17712,8 @@ def make_handler(
             "/api/operator/ask": "_ask_timeout_seconds",
             "/api/ask/voice": "_ask_timeout_seconds",
             "/api/companion/capture": "_capture_timeout_seconds",
+            "/api/companion/capture/compatibility": "_capture_timeout_seconds",
+            "/api/companion/capture/scoped": "_capture_timeout_seconds",
         }
 
         def _post_timeout_override(self, path: str) -> Optional[float]:
