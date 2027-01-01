@@ -897,7 +897,7 @@ def test_effect_budget_is_consumed_before_forwarding(tmp_path: Path) -> None:
 def _audio() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
     routes = {"sv-SE": {"provider": "piper", "voice_id": "sv-test", "available": True},
               "en-US": {"provider": "kokoro", "voice_id": "en-test", "available": True}}
-    segments = [{"language": language, "provider_available": True} | {k: route[k] for k in ("provider", "voice_id")} for language, route in routes.items()]
+    segments = [{"language": language} | {k: route[k] for k in ("provider", "voice_id")} for language, route in routes.items()]
     plan = {"enabled": True, "local_only": True, "allow_cloud_fallback": False, "allow_browser_fallback": False,
             "normalized_text": "Jag läser i dag. We will review today.",
             "mixed_language": True, "cached": False, "segments": segments, "cache_key": "a" * 64,
@@ -927,6 +927,23 @@ def test_audio_fallback_and_fabricated_lineage_cannot_pass(fault: str) -> None:
         raw = b"" if fault == "empty" else b"not WAV"
     with pytest.raises(AssertionError):
         pilot.validate_audio(plan, synth, routes, raw, source_text="Jag läser i dag. We will review today.")
+
+
+def test_audio_validator_accepts_the_served_segment_shape_and_requires_available_voices() -> None:
+    from app.api.routes.companion import CompanionTTSSegment
+
+    source_text = "Jag läser i dag. We will review today."
+    plan, synth, routes, raw = _audio()
+    # Exactly what the real route serializes for each sentence.
+    plan["segments"] = [CompanionTTSSegment(index=index, text="sentence", **segment).model_dump()
+                        for index, segment in enumerate(plan["segments"])]
+    assert pilot.validate_audio(plan, synth, routes, raw, source_text=source_text)["frames"] > 0
+    unavailable = {language: {**route, "available": not language.startswith("en")} for language, route in routes.items()}
+    with pytest.raises(AssertionError, match="selected_segment_route_not_proven"):
+        pilot.validate_audio(plan, synth, unavailable, raw, source_text=source_text)
+    plan["segments"][0]["provider_available"] = False
+    with pytest.raises(AssertionError, match="selected_segment_route_not_proven"):
+        pilot.validate_audio(plan, synth, routes, raw, source_text=source_text)
 
 
 def test_audio_validator_checks_decoding_and_source_selected_segments() -> None:

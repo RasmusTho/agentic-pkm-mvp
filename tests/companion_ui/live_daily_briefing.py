@@ -496,7 +496,9 @@ def validate_audio(plan: dict[str, Any], synthesis: dict[str, Any], routes: dict
         raise AssertionError("mixed_sv_en_segments_required")
     for segment in segments:
         route = routes.get(segment.get("language")) or {}
-        if (segment.get("provider") not in {"piper", "kokoro"} or segment.get("provider_available") is not True
+        # The served plan names each sentence's voice, not its availability (see
+        # LOCAL_FIRST_TTS_CONTRACT.md); the selected route below proves that.
+        if (segment.get("provider") not in {"piper", "kokoro"} or segment.get("provider_available", True) is not True
                 or any(segment.get(k) != route.get(k) for k in ("provider", "voice_id"))
                 or route.get("available") is not True):
             raise AssertionError("selected_segment_route_not_proven")
