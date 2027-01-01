@@ -34,6 +34,8 @@ Two explicit non-admitting outcomes, neither of which can register anything:
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -155,6 +157,69 @@ class QuestionIntentClassifierCognition:
         return _from_validated(payload, capture_text=capture_text, trace_id=trace_id)
 
 
+#: The latest check whose caller stopped waiting. While it runs, no new check starts, so a
+#: stuck model is not sent one more request per capture.
+_overdue_check: threading.Thread | None = None
+
+
+class TimeLimitedQuestionIntentClassifier(QuestionIntentClassifierCognition):
+    """The same cognition for a caller that must not wait for the model (#7202).
+
+    Only the model call leaves the caller's thread. A classification that is not
+    ready within the limit is ``UNKNOWN``, and its late answer is discarded: the
+    abandoned thread is pure, and it does not inherit the caller's context, so it
+    holds no write authority.
+    """
+
+    def __init__(
+        self, *, time_limit_seconds: float, completion: CompletionFn | None = None
+    ) -> None:
+        super().__init__(completion=completion)
+        self._time_limit_seconds = time_limit_seconds
+
+    def classify(
+        self,
+        *,
+        capture_text: str,
+        trace_id: str | None = None,
+    ) -> QuestionIntentClassification:
+        """Classify within the time limit, or return ``UNKNOWN`` and log why."""
+        global _overdue_check
+        overdue = _overdue_check
+        if overdue is not None and overdue.is_alive():
+            return self._not_waited_for(trace_id, "skipped: an overdue check is still running")
+
+        classify = super().classify
+        outcome: Future[QuestionIntentClassification] = Future()
+
+        def check() -> None:
+            try:
+                outcome.set_result(classify(capture_text=capture_text, trace_id=trace_id))
+            except BaseException as exc:  # Raised again in the caller's thread below.
+                outcome.set_exception(exc)
+
+        # A daemon thread, because a pool would make a shutdown wait for a stuck model.
+        thread = threading.Thread(target=check, name="question-intent-check", daemon=True)
+        thread.start()
+        wait((outcome,), timeout=self._time_limit_seconds)
+        if outcome.done():
+            return outcome.result()
+        _overdue_check = thread
+        return self._not_waited_for(
+            trace_id, f"exceeded its time limit of {self._time_limit_seconds:g}s"
+        )
+
+    @staticmethod
+    def _not_waited_for(trace_id: str | None, reason: str) -> QuestionIntentClassification:
+        logger.warning(
+            "capture-intent classification %s (schema_ref=%s trace_id=%s)",
+            reason,
+            QUESTION_INTENT_SCHEMA_REF,
+            trace_id or "-",
+        )
+        return _unknown(trace_id, reason=reason)
+
+
 # ---------------------------------------------------------------------------
 # Prompt + context
 # ---------------------------------------------------------------------------
@@ -249,4 +314,5 @@ __all__ = [
     "QuestionIntentClass",
     "QuestionIntentClassification",
     "QuestionIntentClassifierCognition",
+    "TimeLimitedQuestionIntentClassifier",
 ]

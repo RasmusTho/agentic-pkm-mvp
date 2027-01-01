@@ -44,6 +44,12 @@ typing or pasting anything beyond the question itself.
      `registration_state: degraded`; the proposal is not retried or fabricated. A write authority
      that is refused during the pass is reported as `unavailable`. Append or authority event
      persistence failures still withhold the success acknowledgement.
+   - The capture waits at most 5 seconds for the classification
+     (`app/api/routes/capture.py :: QUESTION_CHECK_TIME_LIMIT_SECONDS`). When the limit is reached,
+     the capture is acknowledged with `registration_state: degraded` and a late answer is discarded.
+     While such an overdue check is still running, later captures skip the check in the same way, so
+     a stuck model gets one request and not one per capture. Only the model call is time-limited:
+     the proposal itself is still written inside the capture's own governed write window.
 2. **Path (b) — explicit registration.** A companion UI action lets the human state a question
    directly (typed or dictated) and registers it immediately as `open` — this is unambiguous explicit
    human intent, so it writes through the SQ-01 guarded seam directly, no proposal/confirm step (the
