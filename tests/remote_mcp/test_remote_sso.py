@@ -90,13 +90,25 @@ class Host:
         command, *rest = args
         return oauth_main([command, "--config", str(self.config), *rest])
 
-    def use_sso(self) -> None:
+    def use_sso(self, expected: int = 0) -> None:
         flags = [
             item
             for name, value in SETTING.items()
             for item in (f"--{name.replace('_', '-')}", value)
         ]
-        assert self.cli("use-sso", *flags) == 0
+        assert self.cli("use-sso", *flags) == expected
+
+    def provision_again(self, handover: Path) -> int:
+        flags = {
+            "--handover-out": handover,
+            "--issuer": PUBLIC,
+            "--resource": RESOURCE,
+            "--authorization-origin": f"{PUBLIC}:8443",
+            "--owner-login": OWNER_PAGE["Tailscale-User-Login"],
+            "--store-path": self.store,
+            "--grant-path": self.grant,
+        }
+        return self.cli("provision", *(str(item) for pair in flags.items() for item in pair))
 
     def edit(self, change) -> None:
         raw = json.loads(self.config.read_text())
@@ -301,16 +313,70 @@ def test_owner_commands_never_drop_the_sso_setting(host, tmp_path, capsys):
     assert load_config(host.config).sso is not None
 
     current = host.config.read_text()
-    flags = {
-        "--handover-out": tmp_path / "handover",
-        "--issuer": PUBLIC,
-        "--resource": RESOURCE,
-        "--authorization-origin": f"{PUBLIC}:8443",
-        "--owner-login": "owner@example.invalid",
-        "--store-path": host.store,
-        "--grant-path": host.grant,
-    }
-    args = [str(item) for pair in flags.items() for item in pair]
-    assert host.cli("provision", *args) == 2
+    assert host.provision_again(tmp_path / "handover") == 2
     assert "use-embedded" in capsys.readouterr().err
     assert host.config.read_text() == current
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda text: text[: len(text) // 2],
+        lambda text: "",
+        lambda text: "[]",
+        lambda text: json.dumps({k: v for k, v in json.loads(text).items() if k != "sso"}),
+        lambda text: text.replace("mimer_remote_oauth.v2", "mimer_remote_oauth.v1"),
+        lambda text: text.replace(SETTING["owner_subject"], ""),
+    ],
+    ids=["truncated", "empty", "other-document", "setting-lost", "old-schema", "incomplete-setting"],
+)
+def test_provision_refuses_a_config_it_cannot_read(host, tmp_path, capsys, damage):
+    host.use_sso()
+    damaged = damage(host.config.read_text())
+    host.config.write_text(damaged)
+    handover = tmp_path / "handover"
+    assert host.provision_again(handover) == 2
+    assert "refused:" in capsys.readouterr().err
+    assert host.config.read_text() == damaged and not handover.exists()
+
+
+def test_provision_still_replaces_a_valid_embedded_config(host, tmp_path):
+    before = load_config(host.config)
+    assert host.provision_again(tmp_path / "handover") == 0
+    after = load_config(host.config)
+    assert after.sso is None and after.client_secret_sha256 != before.client_secret_sha256
+    host.config.unlink()
+    assert host.provision_again(tmp_path / "second-handover") == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda raw: raw["sso"].pop("owner_subject"),
+        lambda raw: raw["sso"].update(jwks_url="http://sso.example.invalid/jwks/"),
+        lambda raw: raw.update(sso=None),
+        lambda raw: raw.pop("sso"),
+        lambda raw: raw.update(schema="mimer_remote_oauth.v1"),
+    ],
+)
+def test_mode_commands_repair_an_incomplete_sso_setting(host, capsys, change):
+    embedded = json.loads(host.config.read_text())
+    host.use_sso()
+    complete = json.loads(host.config.read_text())
+
+    host.edit(change)
+    host.use_sso()
+    assert json.loads(host.config.read_text()) == complete
+    host.edit(change)
+    assert host.cli("use-embedded") == 0
+    assert json.loads(host.config.read_text()) == embedded
+
+    # Only the SSO setting is repaired: any other broken field is still refused.
+    host.use_sso()
+    host.edit(change)
+    host.edit(lambda raw: raw.update(owner_login=""))
+    broken = host.config.read_text()
+    host.use_sso(expected=2)
+    assert host.cli("use-embedded") == 2
+    assert host.config.read_text() == broken
+    assert SETTING["owner_subject"] not in capsys.readouterr().err

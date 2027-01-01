@@ -224,7 +224,9 @@ The remote MCP server can use one SSO provider as its authorization server inste
   `audience` and `owner_subject`, and `use-embedded` removes them. `audience` is the connector's own
   client ID in SSO; the provider is used for nothing else, and each channel has its own. An incomplete
   setting stops startup and never falls back. An image from before this mode refuses the changed
-  config, so an image rollback needs `use-embedded` first.
+  config, so an image rollback needs `use-embedded` first. Both commands also repair an incomplete
+  setting; every other field must still be valid. `provision` refuses to replace an existing config
+  that is damaged or has the setting.
 - **Provider requirements.** Access tokens live at most 10 minutes. Refresh is between Claude and SSO.
 - **Who gets in.** Only `owner_subject`. Any other correctly signed identity gets 403, an invalid token
   gets 401 with a pointer to SSO, and a token that cannot be checked gets 503.
