@@ -1885,6 +1885,15 @@ def test_panel_agent_package_change_selects_promotion_panel_coverage() -> None:
     assert "tests/panel" in selection.targets
 
 
+def test_review_list_change_selects_panel_and_api_coverage() -> None:
+    selection = select_tests(["app/services/review_list.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("review_list",)
+    assert "tests/api/test_queue_review_effect.py" in selection.targets
+    assert "tests/companion_ui/test_review_list_done.py" in selection.targets
+
+
 def test_panel_agent_regression_change_selects_its_owned_coverage() -> None:
     selection = select_tests(["tests/agents/panel_agent/test_runtime.py"])
 
