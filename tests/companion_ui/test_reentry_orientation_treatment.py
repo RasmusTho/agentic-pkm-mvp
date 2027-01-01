@@ -922,6 +922,28 @@ def test_cold_start_omits_refresh_and_map_bar() -> None:
     assert _REFRESH_BAR_TESTID in orienting
 
 
+@pytest.mark.parametrize(
+    "request_state",
+    [
+        {"query": "booking number"},
+        {"active_filters": {"kind": ["note"]}},
+        {"pagination": {"previous_cursor": "first", "page_size": 50, "returned_notes": 1}},
+    ],
+    ids=["search", "filter", "page"],
+)
+def test_cold_start_shows_the_result_of_a_vault_request(request_state) -> None:
+    """Searching reloads the page. The result must not be hidden behind the door again."""
+    html = _render(
+        orientation=_orientation_payload(leave_status="absent"),
+        orientation_vault_browser=_vault_browser_payload() | request_state,
+    )
+    assert 'data-entry-state="cold_start"' in html
+    panel = html.split('id="workspace-orientation-vault-entry"', 1)[1].split(">", 1)[0]
+    assert "hidden" not in panel
+    assert 'data-browse-requested="true"' in panel
+    assert "data-vault-entry-collapsed" not in panel
+
+
 def test_cold_start_omits_vault_browser_panel() -> None:
     """#2525: the full vault-browser panel is not on the door. On cold_start the
     vault is reached only via the verb-line `vault.open` ("Find a note"); the
