@@ -26,7 +26,7 @@ from app.ops.bws_secret_admin import (
 from app.ops.bws_token_push import TokenPushAdmin, load_token_push_targets
 from app.ops.host_secret_bootstrap import validate_secret_value
 from app.ops.host_secret_contract import (
-    BWS_IDENTITIES, CHANNEL_PROJECTS, DATABASE_CONSUMERS, SOURCE_WITNESS_CONSUMER,
+    BWS_IDENTITIES, CHANNEL_PROJECTS, DATABASE_CONSUMERS, KARAKEEP_SSO_SECRET, SOURCE_WITNESS_CONSUMER,
     YOUTUBE_KEYCHAIN_CONSUMER, YOUTUBE_SECRET_IDS, HostSecretContract, load_host_secret_contract,
 )
 from app.ops.host_secret_controller import (
@@ -334,7 +334,9 @@ class SecretAdmin:
             require_qualification(self.controller)
         # Validate both retained identities before creating either missing key.
         statuses = self.check(channel, ('karakeep-service-web', 'karakeep-service-search'))
-        if any(row['status'] not in {'ok', 'missing'} for row in statuses):
+        # The SSO client secret is issued elsewhere and may be absent; never generate it.
+        if any(row['status'] not in ({'ok', 'skipped'} if row['secret'] == KARAKEEP_SSO_SECRET
+                                     else {'ok', 'missing'}) for row in statuses):
             raise SecretAdminError()
         for row in statuses:
             if row['status'] == 'missing':

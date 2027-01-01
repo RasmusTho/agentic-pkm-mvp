@@ -26,7 +26,7 @@ from uuid import UUID, uuid4
 import yaml
 
 from app.ops.host_secret_bootstrap import _resolve_bws_consumer_values, validate_secret_value
-from app.ops.host_secret_contract import CHANNEL_PROJECTS, load_host_secret_contract
+from app.ops.host_secret_contract import CHANNEL_PROJECTS, KARAKEEP_SSO_SECRET, load_host_secret_contract
 from app.ops.postgres_deploy import DeployJournal, DeployReceipt
 from app.ops.postgres_deploy_host import _configured_host_admin, require_qualification
 from app.ops.postgres_deploy_linux import LinuxConfig, LinuxEffects, _private_json, rpc
@@ -68,6 +68,44 @@ def _server_url(value: object) -> bool:
         return False
     match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]{4,5})', value)
     return bool(match and 1024 <= int(match[1]) <= 65535)
+
+
+@dataclass(frozen=True)
+class KarakeepSso:
+    """Host-owned, non-secret sign-in settings (ADR-0072); the secret is in BWS."""
+    discovery_url: str
+    client_id: str
+    provider_name: str
+
+    @classmethod
+    def parse(cls, raw: object) -> KarakeepSso:
+        # The values are written to a Compose env_file. Accept only characters
+        # that Compose cannot read as quoting, comments or interpolation. Karakeep
+        # exits at startup on an unparseable URL, so require a DNS name and valid port.
+        patterns = {
+            'discovery_url': r'https://(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}'
+                             r'(?::(?P<port>[1-9][0-9]{0,4}))?'
+                             r'(?:/[A-Za-z0-9._~-]+)*/\.well-known/openid-configuration',
+            'client_id': r'[A-Za-z0-9._~-]{1,255}',
+            'provider_name': r'\w(?:[\w .-]{0,62}\w)?',
+        }
+        if not isinstance(raw, dict) or set(raw) != set(patterns) or any(
+            not isinstance(raw[name], str) or not re.fullmatch(pattern, raw[name])
+            for name, pattern in patterns.items()
+        ):
+            raise KarakeepDeployError()
+        url = re.fullmatch(patterns['discovery_url'], raw['discovery_url'])
+        if url and url['port'] and int(url['port']) > 65535:
+            raise KarakeepDeployError()
+        return cls(**raw)
+
+    def environment(self, client_secret: str) -> dict[str, str]:
+        # Link SSO to an account that already has the same e-mail address, and
+        # create none. DISABLE_PASSWORD_AUTH is never set: local sign-in must
+        # keep working when SSO is down.
+        return {'OAUTH_WELLKNOWN_URL': self.discovery_url, 'OAUTH_CLIENT_ID': self.client_id,
+                'OAUTH_CLIENT_SECRET': client_secret, 'OAUTH_PROVIDER_NAME': self.provider_name,
+                'OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING': 'true', 'DISABLE_SIGNUPS': 'true'}
 
 
 @dataclass(frozen=True)
@@ -132,6 +170,7 @@ class KarakeepEffects:
         self.journal = DeployJournal(Path('/var/lib/yggdrasil/karakeep'), config.channel)
         self.unit_directory = Path('/etc/systemd/system')
         self.server_url = ''
+        self.sso: KarakeepSso | None = None
 
     @property
     def project(self) -> str:
@@ -243,7 +282,7 @@ class KarakeepEffects:
                      'rev-parse', 'HEAD']).strip() != plan.revision:
             raise KarakeepDeployError()
         settings = _private_json(Path('/etc/yggdrasil/karakeep') / (cfg.channel + '.json'))
-        if (set(settings) != {'channel', 'server_url', 'qualification_ref', 'qualified_at'}
+        if (set(settings) - {'sso'} != {'channel', 'server_url', 'qualification_ref', 'qualified_at'}
             or settings['channel'] != cfg.channel or not _server_url(settings['server_url'])
             or not re.fullmatch(r'https://github.com/RasmusTho/agentic-pkm-mvp/issues/3367#issuecomment-[0-9]+',
                                 settings['qualification_ref'])):
@@ -253,6 +292,7 @@ class KarakeepEffects:
         if observed.tzinfo is None or observed > now or (not boot and now - observed > timedelta(days=1)):
             raise KarakeepDeployError()
         self.server_url = settings['server_url']
+        self.sso = KarakeepSso.parse(settings['sso']) if 'sso' in settings else None
         manifest = cfg.root / 'docker-compose.karakeep.yml'
         tracked = _command(['git', '-c', 'safe.directory=' + str(cfg.root), '-C', str(cfg.root),
                             'show', plan.revision + ':docker-compose.karakeep.yml'])
@@ -286,9 +326,15 @@ class KarakeepEffects:
         reader = cfg.reader()
         contract = load_host_secret_contract()
         cache: dict[Any, Any] = {}
-        return {consumer: _resolve_bws_consumer_values(cfg.channel, consumer, contract, reader,
-                                                     lookup_cache=cache)
-                for consumer in SERVICE_CONSUMERS}
+        values = {consumer: _resolve_bws_consumer_values(cfg.channel, consumer, contract, reader,
+                                                       lookup_cache=cache)
+                  for consumer in SERVICE_CONSUMERS}
+        web = values['karakeep-service-web']
+        if self.sso is None:
+            web.pop(KARAKEEP_SSO_SECRET, None)  # a stored secret alone never turns SSO on
+        elif KARAKEEP_SSO_SECRET not in web:
+            raise KarakeepDeployError()
+        return values
 
     def materialize(self, values: dict[str, dict[str, str]]) -> None:
         # /run is owner-controlled tmpfs on the qualified Linux host. The
@@ -297,6 +343,7 @@ class KarakeepEffects:
 
         if (set(values) != set(SERVICE_CONSUMERS)
             or set(values['karakeep-service-web']) != {'karakeep.session-token', 'karakeep.search-token'}
+            | ({KARAKEEP_SSO_SECRET} if self.sso else set())
             or set(values['karakeep-service-search']) != {'karakeep.search-token'}
             or values['karakeep-service-web']['karakeep.search-token'] != values['karakeep-service-search']['karakeep.search-token']
             or any(not validate_secret_value(secret.split('.', 1)[1], value)
@@ -316,6 +363,8 @@ class KarakeepEffects:
                             'MEILI_MASTER_KEY': web['karakeep.search-token'], 'NEXTAUTH_URL': self.server_url},
                 'search.env': {'MEILI_MASTER_KEY': search['karakeep.search-token']},
             }
+            if self.sso:
+                fields['web.env'].update(self.sso.environment(web[KARAKEEP_SSO_SECRET]))
             for name, bindings in fields.items():
                 descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                                      0o600, dir_fd=directory)
@@ -571,7 +620,10 @@ def deploy_from_host(admin: SecretAdmin, remote: SshKarakeepRemote, plan: Karake
                 response = remote.request('karakeep-status', operation.operation_id, plan)
             else:
                 statuses = admin.check_selected(operation, plan.channel, SERVICE_CONSUMERS)
-                if any(row['status'] != 'ok' for row in statuses):
+                # Only the host knows whether SSO is on, so its preflight requires
+                # the SSO secret. Nothing else may be absent here.
+                if any(row['status'] not in ({'ok', 'skipped'} if row['secret'] == KARAKEEP_SSO_SECRET
+                                             else {'ok'}) for row in statuses):
                     raise KarakeepDeployError()
                 if remote.request('karakeep-preflight', operation.operation_id, plan) != {'ready': True}:
                     raise KarakeepDeployError()
