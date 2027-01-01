@@ -451,11 +451,23 @@ class ReviewDecisionStore:
         return conn
 
 
+def agent_memory_state_path(default: Path) -> Path:
+    """Place a store in ``AGENT_MEMORY_STATE_DIR``, or at its default path when that is not set.
+
+    The review decisions and the materialization receipts share this one setting, because
+    decisions without their receipts make every later approval fail. A version that does not
+    know the setting keeps both at their default paths, so a rollback cannot separate them.
+    """
+
+    configured = os.getenv("AGENT_MEMORY_STATE_DIR")
+    return Path(configured).expanduser() / default.name if configured else default
+
+
 def _default_db_path() -> Path:
     configured = os.getenv("AGENT_MEMORY_REVIEW_DECISION_DB")
     if configured:
         return Path(configured).expanduser()
-    return (
+    return agent_memory_state_path(
         Path(os.getenv("RUNTIME_TRACE_DIR", "runtime/agent_memory")).expanduser()
         / "review_decisions.sqlite3"
     )

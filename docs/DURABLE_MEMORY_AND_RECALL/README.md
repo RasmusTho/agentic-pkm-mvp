@@ -78,6 +78,15 @@ from review with no artifact and no retry path. The invariant is shared by `PERS
 (represents terminal vs. non-terminal), `MATERIALIZE_PROMOTED_MEMORY_TO_VAULT` (marks terminal only
 on success), and `RECONCILE_REVIEW_QUEUE_ON_START` (suppresses only terminal decisions).
 
+## Cross-task invariant: decisions and receipts are kept together
+
+Recall finds an approved memory only through its materialization receipt, and a new approval requires
+the receipts of every earlier one. The review decisions and the materialization receipts must
+therefore survive the same events. In the channels both are on the `instance-state` volume; see
+`docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: What survives an installation`.
+
+Verify: `tests/invariants/test_user_decisions_survive_installation.py::test_an_approved_memory_is_still_recalled`
+
 ## Non-Goals
 
 - making pending (undecided) candidates durable across restart;

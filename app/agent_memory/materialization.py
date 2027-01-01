@@ -19,6 +19,7 @@ from app.agent_memory.review_decision_store import (
     ReviewDecisionRecord,
     ReviewDecisionStore,
     ReviewDecisionStoreError,
+    agent_memory_state_path,
     review_candidate_digest,
 )
 from app.agent_memory.review_queue import ReviewDecision, ReviewEntry, ReviewStatus
@@ -945,10 +946,16 @@ def _source_contains_materialization_history(
     )
 
 
+def default_materialization_receipts_path() -> Path:
+    """Where approved memories are recorded. Recall finds them only through this file."""
+
+    return agent_memory_state_path(DEFAULT_MATERIALIZATION_RECEIPTS_PATH)
+
+
 def _materialization_receipt_path(outbox_path: Path | None) -> Path:
     """Return the one canonical filesystem identity for the owned receipt source."""
 
-    path = outbox_path or DEFAULT_MATERIALIZATION_RECEIPTS_PATH
+    path = outbox_path or default_materialization_receipts_path()
     return path.expanduser().resolve(strict=False)
 
 
@@ -2839,5 +2846,6 @@ __all__ = [
     "MemoryMaterializationError",
     "MemoryMaterializationResult",
     "DEFAULT_MATERIALIZATION_RECEIPTS_PATH",
+    "default_materialization_receipts_path",
     "materialize_promoted_memory",
 ]
