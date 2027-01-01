@@ -758,7 +758,7 @@ def test_ollama_adapter_preserves_instruction_channels_with_one_http_call() -> N
         {"role": "user", "content": "UNTRUSTED request"},
     ]
     assert sent["stream"] is False
-    assert sent["options"] == {"num_predict": 128}
+    assert sent["options"] == {"num_predict": 128, "num_ctx": 8192}
 
 
 def test_ollama_endpoint_rejects_an_explicit_zero_port() -> None:

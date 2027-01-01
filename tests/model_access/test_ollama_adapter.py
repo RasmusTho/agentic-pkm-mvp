@@ -167,3 +167,59 @@ def test_preflight_transport_failure_is_typed_and_secret_free() -> None:
     assert error.value.failure_code == "ollama_unavailable"
     assert "127.0.0.1" not in str(error.value)
     assert "secret" not in str(error.value)
+
+
+def _complete(handler, user_input: str, max_output_tokens: int | None = None) -> str:
+    adapter = _adapter(handler)
+    try:
+        return adapter.complete(
+            model=MODEL,
+            trusted_instructions="Answer from the sources.",
+            user_input=user_input,
+            output_schema=None,
+            literal_system_role_required=True,
+            max_output_tokens=max_output_tokens,
+        )
+    finally:
+        adapter.close()
+
+
+@pytest.mark.parametrize(
+    ("characters", "refused", "windows"),
+    [(200, (), [8192]), (16000, (), [8192]), (16000, (8192,), [8192, 16384]), (32000, (), [16384])],
+)
+def test_complete_requests_a_window_that_holds_the_prompt(
+    characters: int, refused: tuple[int, ...], windows: list[int]
+) -> None:
+    sent: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if body["options"]["num_ctx"] in refused:
+            return httpx.Response(400, json={"error": "the input length exceeds the context length"})
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "ok"}})
+
+    assert _complete(respond, "x" * characters) == "ok"
+    assert [body["options"]["num_ctx"] for body in sent] == windows
+    assert all(body["truncate"] is False for body in sent)
+
+
+def test_complete_rejects_a_prompt_that_cannot_fit() -> None:
+    def refuse(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "the input length exceeds the context length"})
+
+    with pytest.raises(OllamaHttpError, match="ollama_prompt_too_long"):
+        _complete(refuse, "x" * 90000)
+
+
+def test_complete_does_not_repeat_other_rejected_requests() -> None:
+    calls: list[httpx.Request] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(400, json={"error": "invalid format"})
+
+    with pytest.raises(OllamaHttpError, match="ollama_request_failed"):
+        _complete(reject, "short")
+    assert len(calls) == 1

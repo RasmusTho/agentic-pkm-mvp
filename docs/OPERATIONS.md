@@ -876,6 +876,15 @@ locally and never changes the ASK response or authorizes a write.
 
 Use this section only when the issue is specifically about watcher deployment, config, or execution mode.
 
+### Local model context window
+
+Chat requests to Ollama state their context window: 8192 tokens, or 16384 for longer prompts
+(`app/llm/ollama_window.py`). They also ask the server to refuse a prompt that does not fit, because
+Ollama otherwise cuts the start of it without a warning. A prompt that exceeds the largest window
+fails with `ollama_prompt_too_long`. With `llama3.1:8b` the model takes about 6.5 GB at 8192 and
+8.1 GB at 16384. For routed requests the rule runs in the model access service, so it takes effect
+when that service is updated, not when a channel is deployed.
+
 ### Process restart inside the container
 
 The worker ends itself on a transient failure and expects to be started again. On the managed

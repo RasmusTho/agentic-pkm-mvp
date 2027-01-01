@@ -12,6 +12,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+
+from app.llm.ollama_window import candidate_windows, is_window_refusal
 from app.model_access.remote_contract import inline_schema_validator
 
 
@@ -350,33 +352,29 @@ class OllamaHttpAdapter:
                 {"role": "user", "content": user_input},
             ],
             "stream": False,
+            "truncate": False,
         }
         if output_schema is not None:
             payload["format"] = output_schema
+        options: dict[str, Any] = {}
         if max_output_tokens is not None:
             if max_output_tokens < 1:
                 raise OllamaHttpError("ollama_request_invalid")
-            payload["options"] = {"num_predict": max_output_tokens}
+            options["num_predict"] = max_output_tokens
 
-        try:
-            with self._client.stream("POST", self._url, json=payload) as response:
-                if response.status_code != 200:
-                    raise OllamaHttpError("ollama_request_failed")
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    if len(body) + len(chunk) > self._max_output_bytes:
-                        raise OllamaHttpError("ollama_output_too_large")
-                    body.extend(chunk)
-        except OllamaHttpError:
-            raise
-        except httpx.TimeoutException as exc:
-            raise OllamaHttpError("ollama_timeout") from exc
-        except httpx.HTTPError as exc:
-            raise OllamaHttpError("ollama_unavailable") from exc
+        for window in candidate_windows(payload["messages"], max_output_tokens):
+            payload["options"] = {**options, "num_ctx": window}
+            status, body = self._chat(payload)
+            if not is_window_refusal(status, body):
+                break
+        else:
+            raise OllamaHttpError("ollama_prompt_too_long")
+        if status != 200:
+            raise OllamaHttpError("ollama_request_failed")
 
         try:
             result = json.loads(
-                bytes(body).decode("utf-8", errors="strict"),
+                body.decode("utf-8", errors="strict"),
                 object_pairs_hook=_strict_json_object_pairs,
                 parse_constant=_reject_json_constant,
             )
@@ -407,6 +405,22 @@ class OllamaHttpAdapter:
                 raise OllamaHttpError("ollama_schema_violation") from exc
         # Ollama's chat endpoint always maps trusted instructions to the explicit system role.
         return content
+
+    def _chat(self, payload: dict[str, Any]) -> tuple[int, bytes]:
+        try:
+            with self._client.stream("POST", self._url, json=payload) as response:
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(body) + len(chunk) > self._max_output_bytes:
+                        raise OllamaHttpError("ollama_output_too_large")
+                    body.extend(chunk)
+                return response.status_code, bytes(body)
+        except OllamaHttpError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise OllamaHttpError("ollama_timeout") from exc
+        except httpx.HTTPError as exc:
+            raise OllamaHttpError("ollama_unavailable") from exc
 
     def close(self) -> None:
         self._client.close()
