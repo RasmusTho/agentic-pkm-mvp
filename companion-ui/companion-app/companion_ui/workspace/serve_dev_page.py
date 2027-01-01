@@ -2596,6 +2596,26 @@ def _note_view_position_script(fields: dict | None) -> str:
   </script>""".replace("CONFIG_JSON", encoded)
 
 
+def _note_opened_script(fields: dict | None) -> str:
+    """Tell the runtime which note the browser showed, so the user can return to it.
+
+    ``pageshow`` also fires when the browser restores the page on Back. Only the
+    note path is sent; the view position above stays in the browser.
+    """
+    if not fields or not fields.get("artifact_id") or not fields.get("note_path"):
+        return ""
+    body = json.dumps(json.dumps({"note_path": fields["note_path"]})).replace("<", "\\u003c")
+    return """
+  <script>
+  window.addEventListener('pageshow', function () {
+    fetch('/api/companion/note/opened', {
+      method: 'POST', keepalive: true,
+      headers: {'Content-Type': 'application/json'}, body: BODY_JSON
+    }).catch(function () { /* the note is usable without a saved place */ });
+  });
+  </script>""".replace("BODY_JSON", body)
+
+
 def _note_editor_script() -> str:
     """Direct human note editor: Read <-> Edit toggle over a plain textarea.
 
@@ -9258,6 +9278,24 @@ def _render_reentry_resume_line(orientation: dict, *, stale: bool = False) -> st
     )
 
 
+def _entry_capture_line(region: str) -> str:
+    """The start page's one capture field. It opens the shared capture modal.
+
+    A click, Enter or typing opens it, not focus: closing the modal gives the
+    focus back to this field, which would open the modal again at once.
+    """
+    return f"""      <div data-region="{region}" class="cold-start-capture-line">
+        <span class="cold-start-capture-glyph" aria-hidden="true"></span>
+        <input type="text" class="cold-start-capture-input"
+               data-testid="{region}-input"
+               data-intent="capture.open"
+               placeholder="Leave a note for future-you…"
+               onclick="overlayHost.mount('capture');"
+               onkeydown="if (event.key === 'Enter') event.preventDefault(); else if (event.key.length !== 1 || event.metaKey || event.ctrlKey || event.altKey) return; overlayHost.mount('capture');"
+               autocomplete="off" aria-label="Leave a note for future-you" />
+      </div>"""
+
+
 def _render_orientation_vault_entry(
     vault_browser: Optional[dict],
     *,
@@ -9372,6 +9410,7 @@ def _render_orientation_index_html(
     reasons = _orientation_degraded_reasons(orientation)
     degraded = bool(guards.get("degraded")) or bool(reasons)
     is_cold = entry_resolution.state == "cold_start"
+    capture_available = entry_resolution.state in ("cold_start", "orienting")
     is_no_vault = entry_resolution.state == "no_vault"
     title_suffix = "PROD" if production_profile else "DEV"
     dev_chip = "" if production_profile else '<span class="dev-chip">DEV / not production</span>'
@@ -9622,19 +9661,20 @@ def _render_orientation_index_html(
         # the `capture` occupant via overlayHost.mount('capture').  The modal
         # must be present on the cold_start orientation substrate so ⌘N /
         # capture.open mounts a real governed occupant instead of silently
-        # no-oping.  Only cold_start needs it on the orientation page — the
-        # workspace shell (#1785) ships the modal for shell_active, and the
-        # orienting/no_vault states carry no capture affordance.
-        + (capture_modal_markup() if is_cold else "")
+        # no-oping.  orienting needs it too: every opened note leaves a leave
+        # point (#7206), so that is the usual state of the start page. The
+        # workspace shell (#1785) ships the modal for shell_active, and
+        # no_vault carries no capture affordance.
+        + (capture_modal_markup() if capture_available else "")
         + operations_workspace_markup()
         + overlay_host_script()
         + operations_client_script()
         + operations_workspace_script()
         + memory_drawer_script_html
         + system_map_overlay_script()
-        + (capture_modal_script() if is_cold else "")
-        + (_refused_write_draft_restore_script() if is_cold else "")
-        + (_refused_write_draft_restore_boot_script() if is_cold else "")
+        + (capture_modal_script() if capture_available else "")
+        + (_refused_write_draft_restore_script() if capture_available else "")
+        + (_refused_write_draft_restore_boot_script() if capture_available else "")
         # Guidance layer (#1788, SEP-06): the re-entry card and the map head
         # carry the ⓘ affordance on the entry surfaces, so the visibility
         # gate and the UI-local toggle controller ship with the substrate.
@@ -9643,7 +9683,7 @@ def _render_orientation_index_html(
         # NAV-3 (#2611): ?overlay=<id> deep-link on the entry/orientation shell.
         # Emitted as the genuinely LAST script — after every occupant-
         # registration script above (overlay host, memory drawer, system map,
-        # capture modal on cold_start) — so a declared+shipped id (e.g.
+        # capture modal) — so a declared+shipped id (e.g.
         # ?overlay=map) auto-mounts only once its occupant has registered. An
         # id whose occupant is not registered on this shell (e.g. ?overlay=
         # memory when the drawer is absent) is an inert host no-op and degrades
@@ -9740,7 +9780,7 @@ def _render_orientation_index_html(
         <button type="button" class="btn btn--secondary cold-start-verb" data-intent="map.open" onclick="overlayHost.mount('map'); return false;">See the map</button>
       </p>{_cold_recents_html}
       <!-- Inline capture field (design item 4, #2172; #2562 Ask 2/3): the door's
-           single capture affordance. On focus / ⌘N it mounts the shipped
+           single capture affordance. On click / ⌘N it mounts the shipped
            governed capture occupant verbatim (capture.open). The warmth rule:
            the caret is the one saturated element; the door stays monochrome.
            A leading circle-dot glyph (#2562) marks it as the capture move; the
@@ -9749,15 +9789,7 @@ def _render_orientation_index_html(
            Suppressed on no_vault: no honest landing for an offline write.
            #2562: the capture verb was dropped (not made to focus this line) so
            capture is genuinely one entry point, not two visible controls. -->
-      <div data-region="cold-start-capture" class="cold-start-capture-line">
-        <span class="cold-start-capture-glyph" aria-hidden="true"></span>
-        <input type="text" class="cold-start-capture-input"
-               data-testid="cold-start-capture-input"
-               data-intent="capture.open"
-               placeholder="Leave a note for future-you…"
-               onfocus="overlayHost.mount('capture'); this.blur();"
-               autocomplete="off" aria-label="Leave a note for future-you" />
-      </div>
+{_entry_capture_line("cold-start-capture")}
       <!-- #2525: the provenance line (trajectory / leave_point / read-only /
            server-declared) is no longer on the door — it leaked raw runtime
            tokens. It is relocated behind the System map as a read-only
@@ -10447,6 +10479,7 @@ def _render_orientation_index_html(
     {rail_fade_html}
     {whisper_html}
     {cold_start_threshold_html}
+    {_entry_capture_line("orienting-capture") if entry_resolution.state == "orienting" else ""}
     {vault_unreachable_threshold_html}
     {day_start_card_html}
     <div class="orientation-grid">
@@ -16486,6 +16519,7 @@ def render_index_html(
   {_voice_push_to_talk_script()}
   {_note_editor_script()}
   {_note_view_position_script(fields)}
+  {_note_opened_script(fields)}
   {_refused_write_draft_restore_boot_script()}
   {_note_chrome_script()}
   {_reflection_offer_script()}
@@ -17607,6 +17641,8 @@ def make_handler(
                 "/api/companion/capture/scoped",
                 "/api/companion/note/save",  # direct human note edit
                 "/api/companion/note/save/compatibility",
+                "/api/companion/note/opened",
+                "/api/companion/note/opened/compatibility",
                 "/api/companion/tts/plan",
                 "/api/companion/tts/synthesize",
                 "/api/ask/voice",
@@ -17629,6 +17665,7 @@ def make_handler(
                 "/api/companion/workspace", "/api/companion/orientation",
                 "/api/companion/capture/compatibility",
                 "/api/companion/capture/scoped", "/api/companion/note/save/compatibility",
+                "/api/companion/note/opened/compatibility",
                 "/api/companion/active-context/selection",
                 "/api/companion/vault/notes/scoped",
                 VAULT_INITIALIZE_ENDPOINT,

@@ -109,6 +109,12 @@ def _serve_card(
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(length)
             payload = json.loads(body.decode("utf-8") or "{}")
+            if self.path == "/api/companion/note/opened":
+                # The page reports the note it shows (#7206), not a card action.
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             posts.append(payload)
             first_response = not dropped
             if first_response:

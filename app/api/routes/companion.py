@@ -142,7 +142,7 @@ from app.api.read_operation_owners import (
 )
 from app.journaling.day_context import assemble_day_context
 from app.observability.status_service import OrientationSignals, get_orientation_signals
-from app.orientation.leave_point_cursor import latest_leave_point_projection
+from app.orientation.leave_point_cursor import capture_note_leave_point, latest_leave_point_projection
 from app.orientation.runtime import build_orientation_frame
 from app.panel.checkbox_projection import (
     PanelSelectableOption,
@@ -202,7 +202,10 @@ from app.vault.settings_service import (
 )
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
 from app.config.database import runtime_database_is_named
-from app.instance.compatibility_binding import compatibility_binding_for_root
+from app.instance.compatibility_binding import (
+    CompatibilityBindingUnavailableError,
+    compatibility_binding_for_root,
+)
 from app.standing_questions.projection import rebuild_standing_questions_projection
 from app.standing_questions.registration import register_question_explicitly
 
@@ -6253,6 +6256,8 @@ def save_note_body(
     )
 
     written = note_path.read_text(encoding="utf-8")
+    # The save changed the hash, which would turn the note's own leave point stale.
+    _capture_note_as_leave_point(vault_root, note_path, "artifact_interaction")
     return NoteSaveResponse(
         status="ok",
         note_path=safe_note_path,
@@ -6271,6 +6276,84 @@ def save_note_body_compatibility(
     """Callable migrated route; shipped client activation belongs to #3860."""
 
     return save_note_body(req, request)
+
+
+class NoteOpenedRequest(BaseModel):
+    note_path: str
+
+
+class NoteOpenedResponse(BaseModel):
+    captured: bool
+
+
+def _capture_note_as_leave_point(
+    vault_root: Path, note_path: Path, reason: Literal["artifact_focus", "artifact_interaction"]
+) -> bool:
+    """Append the leave-point trace (ADR-0008). Optional: it never fails the caller."""
+
+    try:
+        try:
+            binding_id = compatibility_binding_for_root(vault_root)
+        except CompatibilityBindingUnavailableError:
+            # Visible only to a read without a scoped selection, as for Canvas.
+            binding_id = None
+        identity = _orientation_identity(vault_root)
+        return capture_note_leave_point(
+            note_path=note_path,
+            vault_root=vault_root,
+            vault_id=identity.vault_name,
+            channel=identity.channel,
+            capture_reason=reason,
+            vault_binding_id=binding_id,
+        )
+    except Exception:
+        logger.warning("leave point was not captured", exc_info=True)
+        return False
+
+
+@router.post(
+    "/note/opened",
+    response_model=NoteOpenedResponse | VaultSelectionRequiredResponse,
+)
+def record_note_opened(
+    req: NoteOpenedRequest, request: Request
+) -> NoteOpenedResponse | VaultSelectionRequiredResponse:
+    """The browser showed this note to the user: make it the leave point.
+
+    Separate from ``GET /workspace``, which stays read-only, so a health check or
+    an agent that reads a note never moves the user's place. Writes operational
+    trace only, never the vault.
+    """
+    safe_note_path = _validate_workspace_markdown_note_path(req.note_path)
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_note_path,
+        require_initialized=True,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
+    require_compatibility_write_root(request, vault_root)
+    note_path = _find_workspace_note(vault_root, safe_note_path)
+    if note_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "note_not_found", "message": "No note exists for the requested note_path"},
+        )
+    return NoteOpenedResponse(
+        captured=_capture_note_as_leave_point(vault_root, note_path, "artifact_focus")
+    )
+
+
+@router.post(
+    "/note/opened/compatibility",
+    response_model=NoteOpenedResponse,
+    dependencies=[Depends(require_compatibility_mutation)],
+)
+def record_note_opened_compatibility(
+    req: NoteOpenedRequest, request: Request
+) -> NoteOpenedResponse | VaultSelectionRequiredResponse:
+    """The same action for a document that carries its own write proof."""
+
+    return record_note_opened(req, request)
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ description: Runtime note-independent read-side contract for the Companion UI wo
 doc_role: API contract / spec
 authority: Binding read-side contract for `GET /api/companion/orientation` and downstream Companion UI re-entry integration.
 owner: Companion UI / product architecture
-last_reviewed: 2026-06-02
+last_reviewed: 2027-01-01
 source_contracts:
   - docs/adr/ADR-0007-workspace-state-contract-scope-split.md
   - companion-ui/docs/WORKSPACE_STATE_CONTRACT.md
@@ -378,6 +378,24 @@ state.
 
 The orientation endpoint may read and project that cursor, but the read path
 must not write it. Orientation must remain correct without the cursor.
+
+A note becomes the leave point when one of these happens:
+
+- The browser shows the note. The page then calls `POST /api/companion/note/opened`
+  (`artifact_activation`, `artifact_focus`). Canvas is not needed.
+- The user saves the note with the direct editor (`artifact_activation`,
+  `artifact_interaction`). Without this, the user's own edit would make the leave point `stale`.
+- A Canvas session opens, edits or ends.
+
+Reading a note with `GET /api/companion/workspace` never moves the leave point, so health checks
+and agents do not change the user's place. A note is captured only if its own frontmatter has the
+identity that the projection looks up. Other notes leave the earlier leave point in place. The call
+is optional: if it fails, opening and saving still work. A document with a write proof uses
+`POST /api/companion/note/opened/compatibility`; a scoped selection without one is refused and
+captures nothing.
+
+Each capture deletes trace rows older than seven days. `LEAVE_POINT_TRACE_DB` names the store. In
+Compose it is on the shared runtime volume, so it survives an installation.
 
 The structured `leave_point` shape is:
 

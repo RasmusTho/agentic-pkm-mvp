@@ -268,6 +268,11 @@ def capture_leave_point_cursor(
     if binding_id is not None:
         event["vault_binding_id"] = binding_id
     with _connect() as conn:
+        # Past the hard maximum lifetime a row can never be read again (ADR-0008).
+        conn.execute(
+            "DELETE FROM leave_point_trace_events WHERE captured_at < ?",
+            (_iso(_now() - MAX_TTL),),
+        )
         conn.execute(
             """
             INSERT INTO leave_point_trace_events (
@@ -288,6 +293,38 @@ def capture_leave_point_cursor(
         )
         conn.commit()
     return event
+
+
+def capture_note_leave_point(
+    *,
+    note_path: Path,
+    vault_root: Path,
+    vault_id: str,
+    channel: str,
+    capture_reason: Literal["artifact_focus", "artifact_interaction"],
+    vault_binding_id: str | None = None,
+) -> bool:
+    """Make a note the leave point, if the projection can find that note again.
+
+    The identity and hash come from the same reader as the projection, so a
+    fresh capture is never projected as missing or stale.
+    """
+    artifact_uuid, logical_ref, _, content_hash = _artifact_metadata(
+        note_path.resolve(), vault_root.resolve()
+    )
+    if artifact_uuid is None:
+        return False
+    capture_leave_point_cursor(
+        vault_id=vault_id,
+        channel=channel,
+        artifact_uuid=artifact_uuid,
+        source_kind="artifact_activation",
+        source_ref_id=logical_ref,
+        capture_reason=capture_reason,
+        content_hash_at_capture=content_hash,
+        vault_binding_id=vault_binding_id,
+    )
+    return True
 
 
 def _valid_cursor_event(
@@ -485,6 +522,7 @@ __all__ = [
     "LeavePointProjection",
     "append_raw_leave_point_trace",
     "capture_leave_point_cursor",
+    "capture_note_leave_point",
     "clear_leave_point_trace",
     "latest_leave_point_projection",
 ]

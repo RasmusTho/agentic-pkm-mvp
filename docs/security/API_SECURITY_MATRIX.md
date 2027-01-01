@@ -5,7 +5,7 @@ Owner: Security architecture / runtime API
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-06-04
+Last reviewed: 2027-01-01
 Last verified against: app/api/routes/*, docs/SECURITY_ARCHITECTURE.md, docs/SECURITY_TRUST_BOUNDARIES.md, docs/SECURITY_DATA_FLOWS.md, companion-ui/docs/LOCAL_ACCESS_MODEL.md
 
 # API Security Matrix
@@ -62,6 +62,7 @@ Routes below use reachable mounted paths from `app/api/app.py` plus each route m
 | `app/api/routes/companion.py` | `POST /api/companion/workspace/update` | Update active note body through workspace update flow. | Trusted-device server default; enabled only when Canvas/writeguard posture permits. | body co-authoring | Active/target scope match, WriteGuard, content hash option, frontmatter block rejection. | accountability evidence via body-edit/update path; not governance receipt | vault body | Level 2 |
 | `app/api/routes/companion.py` | `POST /api/companion/workspace/body` | Update workspace note body through flagged flow. | Trusted-device server default; disabled unless `WORKSPACE_UPDATE_FLOW_ENABLED`. | body co-authoring | Feature flag, WriteGuard, markdown note path validation, frontmatter rejection. | accountability evidence via update response; no governance receipt | vault body | Level 2 |
 | `app/api/routes/companion.py` | `POST /api/companion/note/save` | Human-initiated direct note body save. | Trusted-device server default; loopback opt-out; public unsupported. | human body edit | WriteGuard health guard only, hash option, markdown path validation, frontmatter preservation. | human edit accountability via response/current content; no governance receipt | vault body | Level 2 |
+| `app/api/routes/companion.py` | `POST /api/companion/note/opened`, `POST /api/companion/note/opened/compatibility` | Record which note the browser showed, as the leave point for the start page. | Trusted-device server default; loopback opt-out; public unsupported. | runtime-only | Markdown path validation inside the selected vault; scoped selections are refused on the first route, and the second needs the document's write proof. | trace; rows are deleted after seven days | note identity, path and content hash in the leave-point trace; no note text | Level 1 |
 | `app/api/routes/context_bundles.py` | `GET /api/context-bundles/{bundle_id}` | Return inspectable context bundle; optional query emits bundle from retrieval. | Trusted-device server default; optional provider exposure through retrieval stack. | read/projection | No route auth/rate-limit. | context-bundle receipt/provenance where retrieval emits it | context bundles, retrieval, DB/index mirrors | Level 2 |
 | `app/api/routes/debug.py` | `GET /api/debug/panel` | Parse Panel state for a vault note and return diagnostics. | Localhost/dev diagnostic; public unsupported. | diagnostic read | No route auth/rate-limit; path containment validation. | none | vault content, panel diagnostics | Level 2 |
 | `app/api/routes/events_tail.py` | `GET /api/events/tail` | Return recent outbox JSONL events with filters. | Localhost diagnostic; public unsupported. | diagnostic read | No route auth/rate-limit; limit cap applies. | trace exposure | outbox traces/audit-supporting records | Level 2 |
