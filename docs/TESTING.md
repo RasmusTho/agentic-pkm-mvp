@@ -932,7 +932,9 @@ the Deep Review (#5958) and Daily Briefing (#5959) wrappers.
 
 The candidate runs its baked Product API and Companion UI with an operation-owned pgvector
 database, vault and synthetic configuration. The API child performs canonical vault/source
-bootstrap and fills its own memory review queue before normal startup. The fixed child
+bootstrap and fills its own memory review queue before normal startup. It then registers that vault
+with disposable instance state through the production registry, principal and rebind producers;
+otherwise no served page receives write permission and every capture is refused. The fixed child
 `app.api.native_web_qualification` composes the real API queue and normal capture formatter with
 the lower-layer fixture and acknowledgement observer; `app.ops` never imports interaction routes.
 A private loopback CalDAV service supplies real REPORT responses to the selected reader.
