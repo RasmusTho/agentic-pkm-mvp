@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 from collections.abc import Iterator
 from http.server import HTTPServer, ThreadingHTTPServer
@@ -20,7 +19,7 @@ from fastapi.testclient import TestClient
 from companion_ui.workspace.scoped_session import scoped_session_script
 from companion_ui.workspace.serve_dev_page import make_handler
 from companion_ui.workspace.workspace_http_client import WorkspaceClientHTTPError
-from tests.companion_ui.rendered_html import elements_with_test_id
+from tests.companion_ui.rendered_html import elements_with_test_id, script_texts
 
 NOTE = "Projects/Solar 'panels' </script>.md"
 
@@ -98,7 +97,7 @@ global.window = {location: {href: 'http://page.test/', origin: 'http://page.test
 global.document = {cookie: '', querySelector: function() { throw new Error('asked for a vault again'); }};
 """
     done = "\nglobal.fetch = window.fetch;\n" + run + "\nsetTimeout(function() { console.log(JSON.stringify(calls)); }, 20);"
-    code = setup + re.sub(r"</?script>", "", script) + done
+    code = setup + script + done
     result = subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True, timeout=15)
     return json.loads(result.stdout)
 
@@ -114,7 +113,7 @@ def test_opening_a_note_makes_the_start_page_offer_it(client: _ApiClient, page_u
     assert opened.status_code == 200
     # Serving the page is a read. Only the page's own script reports the note.
     assert client.posts == []
-    [script] = [s for s in re.findall(r"<script>.*?</script>", opened.text, re.S) if "/note/opened'" in s and "pageshow" in s]
+    [script] = [s for s in script_texts(opened.text) if "/note/opened'" in s and "pageshow" in s]
     [call] = _calls_from(script, SHOW)
     assert (call["path"], call["method"]) == ("/api/companion/note/opened", "POST")
 
@@ -133,12 +132,14 @@ def test_opening_a_note_makes_the_start_page_offer_it(client: _ApiClient, page_u
 def test_opened_note_uses_the_documents_write_proof() -> None:
     send = "window.fetch('/api/companion/note/opened', {method: 'POST', body: '{}', headers: {'Content-Type': 'application/json'}});"
 
-    [plain] = _calls_from(scoped_session_script(None), send)
+    [unproven] = script_texts(scoped_session_script(None))
+    [plain] = _calls_from(unproven, send)
     assert plain["path"] == "/api/companion/note/opened"
     assert "x-compatibility-write-precondition" not in plain["headers"]
 
     for scoped in (False, True):
-        [proven] = _calls_from(scoped_session_script("proof.signature", scoped_document=scoped), send)
+        [script] = script_texts(scoped_session_script("proof.signature", scoped_document=scoped))
+        [proven] = _calls_from(script, send)
         assert proven["path"] == "/api/companion/note/opened/compatibility"
         assert proven["headers"]["x-compatibility-write-precondition"] == "proof.signature"
         assert proven["headers"]["content-type"] == "application/json"
