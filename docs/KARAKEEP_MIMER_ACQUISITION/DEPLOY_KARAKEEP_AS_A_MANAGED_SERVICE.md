@@ -239,15 +239,17 @@ a channel needs the owner's approval for that channel.
 
 3. Renew `qualified_at` and `qualification_ref`, then run the normal `scripts/karakeep-deploy` command.
    An incomplete `sso` object, a discovery address without HTTPS or a missing client secret is refused
-   before any container changes.
-4. Sign in once with SSO and once with the local password. Check that both open the same account with its
+   before any container changes. The button text may hold letters, digits, spaces, `.`, `_` and `-`.
+4. Sign out of Karakeep first, or use a private window: a browser that is already signed in links the SSO
+   identity to that open account, whatever its address is. Then sign in once with SSO and once with the local password. Check that both open the same account with its
    existing bookmarks.
 
 The web container then gets the OAuth settings, `OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING=true` and
 `DISABLE_SIGNUPS=true`. The search container gets none of them.
 
-**Accounts.** An existing local account is linked at the first SSO sign-in if the addresses match
-exactly. SSO never creates an account, because sign-ups are off. To add a person, a
+**Accounts.** An existing local account is linked at the first SSO sign-in if its stored address is the
+SSO address in lower case. Karakeep compares exactly but lowercases the SSO address, so an account stored
+with capital letters is refused until its address is corrected. SSO never creates an account, because sign-ups are off. To add a person, a
 Karakeep administrator creates the account with the same address in the admin page; this works while
 sign-ups are off.
 
@@ -256,11 +258,14 @@ sets `DISABLE_PASSWORD_AUTH`, and the host settings have no field for it. Keep e
 
 **Turn it off:** remove the `sso` object, renew the qualification and deploy again. Both container files
 return to their earlier content. Accounts, bookmarks and volumes are kept, and the stored client secret
-may stay.
+may stay. Also remove `sso` before rolling the
+deployment tooling back to a version without SSO support; that version refuses the unknown field.
+If the client secret is stored in only one project, or the copies differ, deployment is refused even when
+SSO is off. Import it again to repair the copies.
 
 **Ending one person's access.** Removing a person in the sign-in service, or turning SSO off, stops new
 SSO sign-ins only. An open Karakeep session is a signed cookie that lasts until it expires, and the local
-password still works. To end access at once, remove the person's route to the loopback service. Do not
+password and the person's Karakeep API keys still work. To end access at once, remove the person's route to the loopback service. Do not
 delete the Karakeep account for this purpose: that also deletes the person's bookmarks.
 
 ## Acceptance Criteria

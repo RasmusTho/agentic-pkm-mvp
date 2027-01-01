@@ -80,17 +80,22 @@ class KarakeepSso:
     @classmethod
     def parse(cls, raw: object) -> KarakeepSso:
         # The values are written to a Compose env_file. Accept only characters
-        # that Compose cannot read as quoting, comments or interpolation.
+        # that Compose cannot read as quoting, comments or interpolation. Karakeep
+        # exits at startup on an unparseable URL, so require a DNS name and valid port.
         patterns = {
-            'discovery_url': r'https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?'
+            'discovery_url': r'https://(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}'
+                             r'(?::(?P<port>[1-9][0-9]{0,4}))?'
                              r'(?:/[A-Za-z0-9._~-]+)*/\.well-known/openid-configuration',
             'client_id': r'[A-Za-z0-9._~-]{1,255}',
-            'provider_name': r'[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,62}[A-Za-z0-9])?',
+            'provider_name': r'\w(?:[\w .-]{0,62}\w)?',
         }
         if not isinstance(raw, dict) or set(raw) != set(patterns) or any(
             not isinstance(raw[name], str) or not re.fullmatch(pattern, raw[name])
             for name, pattern in patterns.items()
         ):
+            raise KarakeepDeployError()
+        url = re.fullmatch(patterns['discovery_url'], raw['discovery_url'])
+        if url and url['port'] and int(url['port']) > 65535:
             raise KarakeepDeployError()
         return cls(**raw)
 

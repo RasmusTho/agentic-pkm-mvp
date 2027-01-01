@@ -33,7 +33,7 @@ SEARCH = 'canary_search_' + 'k' * 40
 API = 'canary-issued-karakeep-api-key-123456789'
 SSO_SECRET = 'canary_sso_' + 'c' * 40
 SSO = {'discovery_url': 'https://sso.example.test/application/o/karakeep-dev/.well-known/openid-configuration',
-       'client_id': 'fixture-karakeep-client', 'provider_name': 'Family sign-in'}
+       'client_id': 'fixture-karakeep-client', 'provider_name': 'Vår familj'}
 SSO_KEYS = [(project, 'shared/karakeep.oauth-client-secret') for project in ('non-prod', 'prod')]
 
 
@@ -432,7 +432,11 @@ def test_sso_settings_reach_only_the_web_container_and_keep_local_sign_in(runtim
         'https://user:pass@sso.example.test/.well-known/openid-configuration',
         'https://sso.example.test/.well-known/openid-configuration?x=1',
         'https://sso.example.test/${HOME}/.well-known/openid-configuration',
-        'https://sso.example.test/.well-known/openid-configuration\n', 'https:///.well-known/openid-configuration')),
+        'https://sso.example.test/.well-known/openid-configuration\n', 'https:///.well-known/openid-configuration',
+        'https://sso.example.test:84433/.well-known/openid-configuration',
+        'https://sso.example.test:0/.well-known/openid-configuration',
+        'https://999.999.999.999/.well-known/openid-configuration',
+        'https://sso..example.test/.well-known/openid-configuration')),
     'client_id=', 'client_id=a b', 'client_id=$HOME', 'client_id=a\nDISABLE_PASSWORD_AUTH=true',
     'provider_name=', 'provider_name= padded', 'provider_name=a #b', 'provider_name="quoted"',
     'provider_name=a\nDISABLE_PASSWORD_AUTH=true',
