@@ -66,6 +66,8 @@ FRESH_EXECUTION_DEPENDENCIES = frozenset({
     "app/builderops/control_plane/models.py",
     "app/builderops/control_plane/routing.py",
     "app/builderops/control_plane/auth.py",
+    "app/builderops/control_plane/agent_sso.py",
+    "app/middleware/sso_tokens.py",
     "app/dispatcher/verification_merge.py",
     "app/dispatcher/verification_github.py",
     "app/builderops/verification_request.py",
