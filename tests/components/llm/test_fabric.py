@@ -1079,6 +1079,103 @@ def test_product_remote_fallback_is_selected_before_one_completion(monkeypatch) 
     assert len(remote.completion_requests) == 1
 
 
+def _busy_service(monkeypatch, *, busy: dict[str, list[str]]):
+    """A service that refuses the next checks with the given codes, then answers."""
+    primary = LLMRoute(
+        provider="openai", model="gpt-6-luna", mode="chat", reason="settings",
+        transport_id="codex_cli_tailscale", reasoning_effort="low",
+    )
+    fallback = LLMRoute(
+        provider="ollama", model="llama3.1:8b", mode="chat", reason="fallback",
+        degraded=True, transport_id="ollama_http_tailscale",
+    )
+
+    class _Router:
+        def candidate_routes(self, _intent: LLMTaskIntent) -> list[LLMRoute]:
+            return [primary, fallback]
+
+        def route(self, _intent: LLMTaskIntent) -> LLMRoute:
+            return primary
+
+    class _Remote(_FixtureProductRemoteTransport):
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def catalog(self, request):
+            self.calls.append("catalog")
+            if busy["catalog"]:
+                raise RemoteCatalogError(busy["catalog"].pop(0))
+            return super().catalog(request)
+
+        def preflight(self, request):
+            self.calls.append("preflight " + request.provider)
+            if busy["preflight"]:
+                raise RemotePreflightError(busy["preflight"].pop(0))
+            return super().preflight(request)
+
+    remote = _Remote()
+    monkeypatch.setattr(fabric, "LLMRouter", _Router)
+    monkeypatch.setattr(fabric, "CodexRemoteTransport", lambda **_kwargs: remote)
+    monkeypatch.setattr(fabric, "_PRODUCT_CATALOG_CACHE", CatalogCache())
+    monkeypatch.setattr(fabric, "_sleep", remote.sleeps.append)
+    return remote, primary
+
+
+def test_chat_waits_out_a_briefly_busy_service(monkeypatch) -> None:
+    remote, _primary = _busy_service(
+        monkeypatch, busy={"catalog": ["executor_busy"], "preflight": ["executor_busy"] * 2}
+    )
+
+    client = get_chat_client(LLMTaskIntent(task_kind="qa"))
+
+    # The selected model answers; a brief refusal does not select the fallback.
+    assert client.model_access_route is not None
+    assert client.model_access_route.provider == "openai"
+    assert client.model_access_route.fallback_provenance.used is False
+    assert remote.calls == ["catalog"] * 2 + ["preflight openai"] * 3
+    first, second, _third = fabric._EXECUTOR_BUSY_CHECK_DELAYS_SECONDS
+    assert remote.sleeps == [first, first, second]
+
+
+def test_busy_checks_are_bounded_and_then_keep_their_outcome(monkeypatch) -> None:
+    delays = fabric._EXECUTOR_BUSY_CHECK_DELAYS_SECONDS
+    attempts = len(delays) + 1
+    assert sum(delays) < 5
+    remote, _primary = _busy_service(
+        monkeypatch, busy={"catalog": ["executor_busy"] * attempts, "preflight": []}
+    )
+    with pytest.raises(CatalogError, match="catalog_invalid"):
+        get_chat_client(LLMTaskIntent(task_kind="qa"))
+    assert remote.calls == ["catalog"] * attempts
+    assert remote.sleeps == list(delays)
+
+    remote, _primary = _busy_service(
+        monkeypatch, busy={"catalog": [], "preflight": ["executor_busy"] * attempts}
+    )
+    client = get_chat_client(LLMTaskIntent(task_kind="qa"))
+    assert client.model_access_route.fallback_provenance.reason_code == "executor_unreachable"
+    assert remote.calls[-attempts - 1:] == ["preflight openai"] * attempts + ["preflight ollama"]
+
+
+@pytest.mark.parametrize(
+    ("task_kind", "code"), [("qa", "session_expired"), ("health", "executor_busy")]
+)
+def test_other_refusals_and_health_keep_a_single_attempt(
+    monkeypatch, task_kind: str, code: str
+) -> None:
+    remote, primary = _busy_service(monkeypatch, busy={"catalog": [], "preflight": [code]})
+
+    with pytest.raises(RemotePreflightError) as error:
+        get_chat_client_for_route(
+            LLMTaskIntent(task_kind=task_kind), selected_route=primary,
+            allow_catalog_promotion=False, allow_fallback=False,
+        )
+
+    assert error.value.code == code
+    assert remote.calls == ["preflight openai"]
+    assert remote.sleeps == []
+
+
 def test_product_remote_preflight_can_forbid_fallback(monkeypatch) -> None:
     primary = LLMRoute(
         provider="openai",
