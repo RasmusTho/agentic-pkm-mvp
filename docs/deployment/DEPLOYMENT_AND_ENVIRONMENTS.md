@@ -1257,7 +1257,10 @@ The outer result consumer also requires complete contact/source/derived hashes, 
 Moment restoration and the healthy/degraded/restored note lineage. Agreement between the original
 report and observer cannot supply a missing hash or admit a foreign replay version.
 The finite wrappers retain their original reports/trace/JUnit under private
-`native-web-results/` beside the existing journal, with separate web evidence. Cleanup re-reads
+`native-web-results/` beside the existing journal, with separate web evidence. The candidate writes
+them to one operation-owned host directory, its only writable mount, because Docker cannot copy files
+out of a tmpfs. The host admits regular files of at most 128 MiB and cleanup removes the directory.
+Cleanup re-reads
 exact container IDs and matching operation/generation labels and the external owner marker before
 removal. Foreign resources are preserved. Abrupt interruption can be retried only through the
 existing inode/flock channel-lock reconciliation, same committed request and exact owned cleanup;
