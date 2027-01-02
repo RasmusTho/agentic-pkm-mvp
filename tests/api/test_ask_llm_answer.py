@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.app import app
 from app.api.routes import ask as ask_module
 from app.retrieval.hybrid import get_store
+from app.settings.models import LLMRoutingSettings, SettingsBundle
 
 
 def _stub_embeddings(monkeypatch) -> None:
@@ -145,3 +147,58 @@ def test_ask_no_hits_returns_empty_sources(monkeypatch) -> None:
         assert data["sources"] == []
     finally:
         ask_module._HYBRID_WARMED = False
+
+
+def _ask_with_routing(monkeypatch, *, channel: str, routing: LLMRoutingSettings):
+    _stub_embeddings(monkeypatch)
+    monkeypatch.setenv("PKM_ENVIRONMENT", channel)
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_PROVIDER_ENFORCE", "0")
+    for name in ("LLM_FORCE_PROVIDER", "LLM_FORCE_MODEL", "REASONING_PROVIDER", "REASONING_MODEL", "CI"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("app.config.llm._ACTIVE_PROVIDER", None)
+    monkeypatch.setattr(
+        "app.components.llm.router.get_settings_bundle", lambda: SettingsBundle(llm_routing=routing)
+    )
+    hybrid = get_store()
+    hybrid.set_documents(
+        [
+            {
+                "doc_id": "vault-heron",
+                "text": "The purple heron nests beside the lagoon.",
+                "source_ref": "vault/heron",
+                "payload": {"origin": "vault", "zone": "hot", "title": "Heron"},
+            }
+        ]
+    )
+    monkeypatch.setattr(ask_module, "_HYBRID_WARMED", True)
+    try:
+        return TestClient(app).post("/api/ask", json={"question": "purple heron"})
+    finally:
+        hybrid.set_documents([])
+
+
+def _assert_model_refusal(response) -> None:
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail["error"] == "ask_model_not_configured"
+    assert detail["trace_id"]
+    assert "MOCK" not in response.text
+
+
+def test_prod_ask_without_a_model_fails_visibly(monkeypatch) -> None:
+    _assert_model_refusal(_ask_with_routing(monkeypatch, channel="prod", routing=LLMRoutingSettings()))
+
+
+def test_prod_ask_with_only_task_rules_fails_visibly(monkeypatch) -> None:
+    routing = LLMRoutingSettings.model_validate(
+        {"tasks": {"extract.synthesis": {"primary": {"provider": "openai", "model": "gpt-6-luna"}}}}
+    )
+    _assert_model_refusal(_ask_with_routing(monkeypatch, channel="prod", routing=routing))
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_mock_ask_is_allowed_outside_prod(monkeypatch, channel: str) -> None:
+    response = _ask_with_routing(monkeypatch, channel=channel, routing=LLMRoutingSettings())
+    assert response.status_code == 200
+    assert "MOCK_ASK_ANSWER" in response.json()["answer"]

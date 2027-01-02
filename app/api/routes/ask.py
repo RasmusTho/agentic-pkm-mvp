@@ -32,6 +32,7 @@ from app.instance.context_settings import IncompatibleBindingSettingsError, reso
 from app.instance.vault_registry import VaultRegistryStore
 from app.agents.ask.utils import get_ask_settings
 from app.components.llm.fabric import LLMBackendTimeout
+from app.reasoning.provider import ReasoningModelNotConfigured
 from app.events.models import new_trace_id
 from app.observability.status_service import record_ask_error, record_ask_query
 from app.agents.ask.orientation import is_return_orientation_question
@@ -352,6 +353,16 @@ def _run_ask(
                 "error": "llm_backend_timeout",
                 "provider": exc.provider,
                 "timeout_seconds": exc.timeout_seconds,
+                "trace_id": trace_id,
+                "message": str(exc),
+            },
+        ) from exc
+    except ReasoningModelNotConfigured as exc:
+        record_ask_error()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "ask_model_not_configured",
                 "trace_id": trace_id,
                 "message": str(exc),
             },

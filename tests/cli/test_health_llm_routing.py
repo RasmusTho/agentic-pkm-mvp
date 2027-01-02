@@ -7,6 +7,8 @@ from threading import Barrier, Event
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from app.config import llm as llm_config
 from app.model_access.codex_remote_transport import RemotePreflightError
 from app.model_access.health_observer import ProductHealthObserver
@@ -835,3 +837,21 @@ def test_sync_health_timeout_only_adjusts_unconfigured_codex_transport(monkeypat
     assert health_module._health_probe_timeout("other") == 2
     monkeypatch.setenv("HEALTH_PROBE_TIMEOUT", "1.25")
     assert health_module._health_probe_timeout("codex_cli_tailscale") == 1.25
+
+
+@pytest.mark.parametrize(
+    ("channel", "provider", "ok"),
+    [("prod", "mock", False), ("prod", "openai", True), ("dev", "mock", True), ("test", "mock", True)],
+)
+def test_health_reports_a_missing_model_for_questions(monkeypatch, channel, provider, ok) -> None:
+    monkeypatch.setenv("PKM_ENVIRONMENT", channel)
+    monkeypatch.setattr(
+        health_module, "resolve_effective_reasoning_route", lambda: SimpleNamespace(provider=provider)
+    )
+
+    check = health_module._annotate_required(health_module._check_ask_model(), required=False)
+
+    assert check["ok"] is ok
+    assert health_module._required_checks_ok({"ask_model": check}) is True
+    actions = health_module._suggested_actions({"ask_model": check}, {})
+    assert ("ask_model_not_configured" in {action["id"] for action in actions}) is not ok

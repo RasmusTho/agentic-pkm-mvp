@@ -32,6 +32,16 @@ class ReasoningRouteExecutionError(RuntimeError):
         super().__init__(str(cause))
 
 
+class ReasoningModelNotConfigured(RuntimeError):
+    """PROD has no real model for the task, so there is no answer to give (#7212)."""
+
+
+def mock_answers_forbidden() -> bool:
+    # Only an explicitly selected PROD channel; ``active_environment`` also
+    # defaults to prod when nothing is set, as in local runs and tests.
+    return os.getenv("PKM_ENVIRONMENT", "").strip().lower() == "prod"
+
+
 def _log_route_failure(
     route: LLMRoute, *, agent: str | None, kind: str | None, trace_id: str | None
 ) -> None:
@@ -556,6 +566,10 @@ def run_reasoning(
                 result={"answer": ""},
             )
         if backend == "mock" or is_mock_provider:
+            if mock_answers_forbidden():
+                raise ReasoningModelNotConfigured(
+                    "No model is configured for questions. Set default_reasoning in settings/llm_routing.md."
+                )
             preview = _simple_preview(context or "", 160)
             answer_text = f"MOCK_ASK_ANSWER: {question}"
             if preview:

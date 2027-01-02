@@ -79,6 +79,13 @@ Product `api`, `worker`, and `watcher` callers, defaulting to `mock` when the ch
 provider selection. Each channel pins that import-time default to `mock` and sets
 `LLM_PROVIDER_ENFORCE=0` for those callers, allowing explicit `llm_routing` task policies to use
 their configured provider. The value `mock` remains the fallback when a task has no explicit policy.
+
+A routing note that holds only task-specific rules (`tasks.*`) leaves every other task without a
+model. Questions need `default_reasoning` or `tasks.reasoning`. On `prod` a question without a
+configured model is refused with HTTP 503 `ask_model_not_configured` instead of a mock answer, and
+health reports it in the optional check `ask_model`. Other chat tasks use `default_chat` and still
+fall back to `mock`. `dev` and `test` keep mock answers.
+
 These overlays also accept the optional host-local
 `/etc/yggdrasil/model-access/runtime.env` path-reference file and mount
 `/etc/yggdrasil/model-access/codex-client` read-only for those callers only. The host-managed file
