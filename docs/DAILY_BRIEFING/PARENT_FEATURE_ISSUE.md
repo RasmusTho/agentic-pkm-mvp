@@ -1,9 +1,9 @@
-State: FILED — #3314 is the live validation hub. Qualified automated TARS TEST acceptance and owner-doc promotion remain pending. GitHub is authoritative for child lifecycle, automation work and evidence; this file is the local contract pointer.
+State: DELIVERED — #3314 is the validation hub. Qualified automated TARS TEST acceptance passed on 2027-01-02 ([#3314 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3314#issuecomment-8305973431)). GitHub is authoritative for child lifecycle, automation work and evidence; this file is the local contract pointer.
 Doc role: Parent feature issue draft (feature-breakdown lane)
 Temporal class: operational
 Review cadence: event-driven (issue lifecycle)
 Source of truth: GitHub issue #3314; this file is the archived draft + local pointer
-Last reviewed: 2026-10-11
+Last reviewed: 2027-01-02
 
 # [Daily Briefing] parent: compose, schedule, speak, and surface one day-start briefing artifact
 
@@ -94,7 +94,7 @@ Run the applicable deterministic briefing/UI/TTS targets and the intended
 `tests/companion_ui/test_live_daily_briefing_contract.py` suite. Execute
 `tests/companion_ui/test_companion_ui_live_daily_briefing.py::test_daily_briefing_live_acceptance`
 only against the qualified TEST fixture/candidate, following the capability acceptance path.
-These intended automation targets remain pending until implemented and actually passed.
+Both targets are implemented; the live target passed on TEST on 2027-01-02 ([#3314 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3314#issuecomment-8305973431)).
 
 ## Source Docs
 

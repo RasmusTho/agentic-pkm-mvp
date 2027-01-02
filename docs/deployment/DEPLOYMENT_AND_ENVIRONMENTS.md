@@ -1268,8 +1268,8 @@ unknown cleanup stays unknown.
 
 This result cannot replace PG gates, a deployment receipt, current long-lived channel health or
 production eligibility. The existing native PG contract is unchanged. Live browser/audio/source
-qualification and complete #5958/#5959 scenario execution are post-merge parent evidence on
-#2443/#3314; code/test success alone makes no supported live deployment or parent all-PASS claim.
+qualification and complete #5958/#5959 scenario execution are parent evidence on #2443/#3314, where
+the first all-PASS TEST run (2027-01-02) is recorded; code/test success alone makes no such claim.
 See [CI Roles](../TESTING.md#ci-roles) for the fixed wrapper/fixture proof boundary and
 [Local-First TTS](../../companion-ui/docs/LOCAL_FIRST_TTS_CONTRACT.md) for selected voice semantics.
 Historical Mac mini paths in that TTS contract do not override the current TARS native deployment

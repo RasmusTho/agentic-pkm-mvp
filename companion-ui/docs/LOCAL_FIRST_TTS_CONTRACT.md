@@ -5,7 +5,7 @@ Owner: Companion UI / runtime integration
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: code + local runtime setup
-Last reviewed: 2027-01-01
+Last reviewed: 2027-01-02
 Last verified against: `app/tts/**`, `tests/tts/test_tts_planning.py`, `tests/tts/test_tts_synthesis_mixed.py`, `tests/tts/test_tts_model_reuse.py`, `tests/tts/test_tts_cache.py`, `tests/api/test_companion_tts_api.py`, `tests/companion_ui/test_tts_readback.py`, `tests/companion_ui/test_tts_synthesis_timeout.py`
 
 # Local-First TTS Contract
@@ -40,6 +40,11 @@ entry is synthesized with its own language's resolved voice and the per-segment 
 concatenated into one audio artifact (see Provider Selection). A sentence that occurs more than once
 in the same text is synthesized once and joined every time it occurs. Single-language notes are unchanged —
 one voice, one provider call, and the same cache key as before.
+
+Mixed Swedish/English synthesis and browser playback passed on TARS TEST on 2027-01-02 for the Daily
+Briefing: Piper `sv_SE-lisa-medium` and Kokoro `bf_isabella` segments in one audio artifact, started
+by one tap ([#3314 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3314#issuecomment-8305973431)). This proves that image and those voices on TEST. It sets no speed
+guarantee and does not claim PROD.
 
 The audio route serves only cache-key-addressed WAV files from `TTS_CACHE_DIR`. It does not expose
 absolute filesystem paths.

@@ -481,6 +481,15 @@ promote public internet readiness.
 - The Heimdal time-spend projection's vault writes (#4609, repairing PR #4586 P1 residuals) quarantine observed bucket labels through the HEIM-9 path before materialization, replace owned notes only by expected-version compare-and-swap, create absent targets atomically no-clobber, and clear owned weekly notes the rebuild fold no longer targets — a racing human edit or creation always wins with a loud, item-scoped `blocked` receipt entry (`docs/HEIMDAL_SCREEN_STREAM/PROJECT_TIME_SPEND_ANALYSIS.md`).
 
 ## Runtime verification
+- Daily Briefing (#3314) and the Companion UI deep-review remediation (#2443) passed qualified
+  automated acceptance on TARS TEST on 2027-01-02: 8 of 8 and 13 of 13 scenarios in one
+  `qualify-web test` run of source `05340547bb07af7d4caf68fbb6da3fcab18468e6`, image
+  `sha256:f4762179b516b5adf78cab5dc2a4df26e4f3ddaa29f519f9af2973aed32cfbf6`
+  ([#3314 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3314#issuecomment-8305973431), [#2443 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/2443#issuecomment-8305973758)). The run used the installed
+  TEST image in a disposable, network-isolated instance with synthetic data. It proves neither PROD,
+  long-lived channel health, the owner's own calendar, nor that a language model answers. The owner
+  contracts are `docs/DAILY_BRIEFING/README.md` and
+  `docs/COMPANION_UI_DEEP_REVIEW_REMEDIATION/README.md`.
 - SCREEN-06 (#3342) exposes authenticated host pause/exclusion/tunable controls through the existing
   Settings Spine, live Markdown ingestion, and durable actor-tagged receipts. Source version-CAS
   preserves concurrent edits; invalid or unaccepted changes are visible and deny capture permission.

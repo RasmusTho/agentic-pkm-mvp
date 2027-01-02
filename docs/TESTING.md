@@ -1019,8 +1019,8 @@ or uncertain cleanup never produce a feature PASS. Correct the named prerequisit
 existing owner, then retry the same admitted native operation; exact owned ID/generation readback
 precedes cleanup and a fresh disposable generation. Real uncached synthesis, WAV decoding and
 browser playback belong to the Daily wrapper. Unit/contract tests prove envelope and refusal
-behavior only. Actual post-merge all-scenario qualification remains on #2443/#3314; repository
-delivery establishes neither their acceptance nor currently healthy deployment.
+behavior only. The first all-scenario PASS is the 2027-01-02 TEST run recorded on #2443 and #3314; it
+holds for that image only and does not establish a currently healthy deployment.
 
 The separate fixed `native-journaling.v1` extension is invoked with
 `app.ops.postgres_deploy_linux qualify-journaling test <committed-operation-uuid>`.
