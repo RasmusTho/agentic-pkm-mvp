@@ -1591,8 +1591,7 @@ content limit including its bold subject wrapper; the sender itself does not tru
 step points to the fixed incident runbook URL rather than echoing runtime URL configuration.
 Use the raw health surface separately for investigation; the alert does not reproduce diagnostics.
 The template's production installation is recorded in the 2026-10-30 receipt below. The existing
-incident continued suppressing duplicate alerts; controlled TEST acceptance remains open under
-#4076. The dated receipts retain their exact source and observation scope.
+incident continued suppressing duplicate alerts. The dated receipts retain their exact source and observation scope.
 
 The [2026-10-30 TEST first-preflight receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6493#issuecomment-6535859691)
 records operation `230149723a60e4c497a04f8efc07a9a9` as `REFUSED` before qualified-worker or drill
@@ -1602,7 +1601,13 @@ supervisor/cgroup were positively contained and the watch/TEST probe units were 
 SHA-256 is `542a4448014fc00b91b3cf0a830f4dcdb8a8860febe5325ba4498fcb9a4c7b71`; its separate
 reconciliation SHA-256 is `6a71c89eeaecfd53acc2e16315c8aa153bf0b07529d4a30a27fa6138cacdbfa0`.
 Earlier `UNKNOWN` results remain preserved. No controlled down/recovery or live TEST acceptance
-is claimed; #6493's actual acceptance and final receipt mapping remain open.
+is claimed.
+
+The controlled TEST drill and its tool were retired on 2027-01-02 by owner decision (#6493); the
+earlier receipts stay as history. Normal PROD monitoring has shown what the drill was to prove. The
+installed probe's journal on `ygg-prod` records, in UTC on 2027-01-01: one down alert at 16:51:20
+with delivery confirmed by Discord, one suppressed duplicate at 16:52:20, and one recovery at
+16:53:21 with delivery confirmed. The alert path is not proven on TEST, where no probe is installed.
 
 The Linux service uses the `heimdal-external-alerts` BWS consumer and the `discord.webhook`
 binding. The BWS token is read through systemd credentials and is removed from the probe child's
@@ -1622,7 +1627,7 @@ The original service and state were absent and were restored absent; configurati
 and temporary artifacts were restored, the independent guard was disarmed, and all original
 processes, resources and transport were positively closed. Normal incident/controller/ACK history
 was not rewound. This proves the bounded DEV drill, not a permanent installation, future health,
-an application upgrade, or #4076's still-pending controlled live TEST AC4. The dated production
+or an application upgrade. The dated production
 installation below retains its separate source and observation scope.
 The service has no Docker startup dependency and reads the worker heartbeat from the host volume.
 The prior Mac LaunchAgent and plist remain legacy templates. The installer
@@ -1649,7 +1654,7 @@ at `start_intent/main_process_boundary`, with its helper/cgroup reaped and immut
 request/program/result/handle still followable through preserved pinned tooling. The linked actual
 postcondition receipt does not adopt lifecycle ownership or relabel the executor. Its original
 resource guard remains intact and fences later #6457 apply requests; no guard clearance or further
-host compensation was performed. The separate #4076 controlled TEST acceptance remains open.
+host compensation was performed.
 
 The [2026-10-30 readable-rendering installation](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6476#issuecomment-6512944547)
 changed only the probe script to renderer source `7436ca29b863fca98faeb8e729d00e9832a71c22`, SHA-256
@@ -1668,7 +1673,7 @@ Both original5b47 and successor request/program/phase/handle/result bytes and re
 intact, including the original pinned follow tooling. The actual read-only qualification made no
 lifecycle/metadata/incident/cache write; no additional compensation was indicated by its verified
 postconditions. The original installation, subsequent 43-cycle proof and Mac retirement remain
-historical facts above and below. #4076's separate controlled TEST acceptance stays open.
+historical facts above and below.
 
 The fixed successor source support came from
 [#6475](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6475), merge
@@ -1703,7 +1708,7 @@ admission. A lost response follows the same successor handle; unresolved start o
 stays UNKNOWN. Existing finite helper limits, descriptor custody and code-only compensation apply,
 retaining current incident acknowledgments, correlation/history and qualified caches.
 The linked actual receipt verifies installation and completed normal cycles while preserving the
-executor's UNKNOWN status. The source prerequisite does not gate #4076's accepted TEST lane.
+executor's UNKNOWN status.
 
 **Two distinct Makefile targets — do not confuse them:**
 
@@ -1722,16 +1727,13 @@ intentionally re-arming notifications; the installed Linux state path is under
 
 **Install:** `python3 scripts/install_host_probe.py --channel test` prints the TEST plan;
 `--apply` writes the host from the exact merged `origin/main` checkout. Production installation
-uses `--channel prod`. The installer is deliberately separate from the TEST outage/recovery drill;
-the parent Issue #4076 owns both live host operations and disabling the legacy Mac LaunchAgent after
-the Linux production service is active. Linux activation is verified by the receipt above.
+uses `--channel prod`. Linux activation is verified by the receipt above.
 After a fresh check of the same active Linux invocation, the exact legacy
 `com.yggdrasil.prod-probe` job was
 [disabled and unloaded on 2026-10-29](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6449#issuecomment-6491766335)
 in the qualified current user's GUI domain. Readback confirmed the disabled override, absent job
 and preserved original plist metadata/selected identity. No legacy program was invoked and no
-physical-asset identity is claimed. The separately qualified isolated TEST
-down/repeat/recovery/restoration drill remains open under #4076. Existing catalog acceptance and
+physical-asset identity is claimed. Existing catalog acceptance and
 the #6347 shared webhook import must not be requested or repeated again.
 
 ## Prod backup watcher (stale or failed nightly dump)
