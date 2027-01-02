@@ -43,9 +43,10 @@ import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from app.events.schema import OutboxEvent
+from app.events.types import HEIMDAL_OBSERVATION_PUBLISHED
 from app.heimdal._backend import resolve_heimdal_backend
 
 _TABLE = "heimdal_observation_log"
@@ -91,6 +92,42 @@ def _normalize_envelope(event: OutboxEvent | Dict[str, Any]) -> Dict[str, Any]:
     raise TypeError(f"expected OutboxEvent or dict envelope, got {type(event)!r}")
 
 
+def _attributed_observation(topic: str, envelope: Dict[str, Any]) -> Dict[str, Any] | None:
+    payload = envelope.get("payload")
+    if topic != HEIMDAL_OBSERVATION_PUBLISHED or not isinstance(payload, dict):
+        return None
+    if not payload.get("observation_id") or not (payload.get("attributions") or payload.get("entity_mentions")):
+        return None
+    return payload
+
+
+def _check_attribution_upgrade(history: Iterable[dict], incoming: dict) -> None:
+    """Compare each stable mention to its last appearance, even across omissions.
+
+    History is newest first. A correction or revision has a new observation_id
+    (HEIM-1), so a self-referential lineage field cannot authorize an upgrade.
+    """
+    pending = {}
+    for family in ("attributions", "entity_mentions"):
+        for mention in incoming.get(family) or ():
+            key = (family, mention["mention_id"])
+            if key in pending:
+                raise ValueError("duplicate mention ID in observation attribution")
+            pending[key] = mention
+    for previous in history:
+        for family in ("attributions", "entity_mentions"):
+            for old in previous.get(family) or ():
+                mention = pending.pop((family, old["mention_id"]), None)
+                if mention is None:
+                    continue
+                resolved = mention["resolution"] == "resolved" and old["resolution"] != "resolved"
+                confidence = mention.get("confidence")
+                if resolved or (confidence is not None and confidence > (old.get("confidence") or 0)):
+                    raise ValueError("attribution upgrade requires a new revision or correction event")
+        if not pending:
+            break
+
+
 class _MemoryObservationLog:
     """In-process append-only log. Test/dev backend; volatile by design."""
 
@@ -103,6 +140,15 @@ class _MemoryObservationLog:
         with self._lock:
             if idempotency_key in self._keys:
                 return None
+            incoming = _attributed_observation(topic, envelope)
+            if incoming:
+                history = (
+                    previous
+                    for prior in reversed(self._rows)
+                    if (previous := _attributed_observation(prior.topic, prior.envelope))
+                    and previous["observation_id"] == incoming["observation_id"]
+                )
+                _check_attribution_upgrade(history, incoming)
             row = ObservationRow(
                 id=idempotency_key,
                 topic=topic,
@@ -243,28 +289,44 @@ class _PgObservationLog:
         conn = _pg_connect()
         try:
             _assert_pg_schema(conn)
-            cur = conn.cursor()
-            cur.execute(
-                f"""
-                INSERT INTO {_TABLE} (id, topic, payload, created_at)
-                VALUES (%s, %s, %s::jsonb, now())
-                ON CONFLICT (id) DO NOTHING
-                RETURNING id, created_at, sequence
-                """,
-                (idempotency_key, topic, json.dumps(envelope)),
-            )
-            row = cur.fetchone()
-            if row is None:
-                return None
-            row_id, created_at, sequence = row[0], row[1], row[2]
-            return ObservationRow(
-                id=str(row_id),
-                topic=topic,
-                idempotency_key=idempotency_key,
-                envelope=dict(envelope),
-                created_at=created_at,
-                sequence=int(sequence),
-            )
+            with conn.transaction(), conn.cursor() as cur:
+                incoming = _attributed_observation(topic, envelope)
+                if incoming:
+                    # Serialize the read/check/insert for this observation, including its first write.
+                    obs_id = incoming["observation_id"]
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (obs_id,))
+                    cur.execute(f"SELECT 1 FROM {_TABLE} WHERE id = %s", (idempotency_key,))
+                    if cur.fetchone():
+                        return None
+                    cur.execute(
+                        f"""SELECT payload->'payload' FROM {_TABLE}
+                            WHERE topic = %s AND payload->'payload'->>'observation_id' = %s
+                              AND (payload->'payload' ? 'attributions' OR payload->'payload' ? 'entity_mentions')
+                            ORDER BY sequence DESC""",
+                        (topic, obs_id),
+                    )
+                    _check_attribution_upgrade((row[0] for row in cur), incoming)
+                cur.execute(
+                    f"""
+                    INSERT INTO {_TABLE} (id, topic, payload, created_at)
+                    VALUES (%s, %s, %s::jsonb, now())
+                    ON CONFLICT (id) DO NOTHING
+                    RETURNING id, created_at, sequence
+                    """,
+                    (idempotency_key, topic, json.dumps(envelope)),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                row_id, created_at, sequence = row[0], row[1], row[2]
+                return ObservationRow(
+                    id=str(row_id),
+                    topic=topic,
+                    idempotency_key=idempotency_key,
+                    envelope=dict(envelope),
+                    created_at=created_at,
+                    sequence=int(sequence),
+                )
         finally:
             conn.close()
 
