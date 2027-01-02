@@ -105,7 +105,7 @@ IDs. Missing, malformed, oversized or mismatched confirmation is a redacted deli
 the source probe retains its existing incident/retry state. Response bodies and credential URLs
 are never logged. This transport confirmation grants no workflow authority and does not imply
 exactly-once delivery across uncertain network outcomes. Source delivery does not update an
-installed host package or replace the separate catalog-acceptance and live TEST drill gates.
+installed host package.
 
 The channel, webhook, provider account, and host-native credential reference are not shipped by
 this document. They require the bounded delivery work tracked by the observability Issues and a
@@ -152,6 +152,16 @@ This boundary is considered enacted only when:
    host (macOS Keychain on Mac or an approved Linux/Proxmox secure store) and a redacted outage /
    recovery drill receipt; and
 4. each host or VM integration names the Platform and Operations execution boundary separately.
+
+Evidence for the shared Discord alert:
+
+- The owner [accepted the operational catalog](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5506#issuecomment-6488533372)
+  on 2026-10-29.
+- A controlled outage and recovery [passed on DEV](https://github.com/RasmusTho/agentic-pkm-mvp/pull/6509#issuecomment-6572302498)
+  on 2026-11-02.
+- PROD sent a confirmed down alert and a confirmed recovery in normal operation on 2027-01-01; see
+  [the runbook](../OPERATIONS.md#prod-probe-and-push-alert-scheduled-backstop). The owner retired the
+  TEST drill on that basis on 2027-01-02 (#6493).
 
 Changes to ownership, credential custody, provider exposure, or channel authority require an
 architecture/owner decision before implementation. Routine provider configuration remains an
