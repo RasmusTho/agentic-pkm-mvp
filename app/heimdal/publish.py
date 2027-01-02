@@ -51,7 +51,11 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
-from app.events.topic_schema_registry import validate_topic_payload
+from app.events.topic_schema_registry import (
+    TopicSchemaViolation,
+    current_schema_ref,
+    validate_topic_payload,
+)
 from app.services.outbox import derive_idempotency_key, payload_fingerprint
 
 from .cursor_store import advance_cursor, get_cursor
@@ -123,6 +127,28 @@ def observation_fingerprint(
     return payload_fingerprint(source, exclude=("trace_id",))
 
 
+# The schema allows extensions, including structured content and metadata.
+# Reserve raw capture fields even when their bytes have been encoded as JSON.
+_RAW_CAPTURE_FIELDS = {"raw", "raw_payload", "raw_bytes", "raw_data", "audio_bytes", "video_bytes", "image_bytes"}
+
+
+def _reject_raw_capture(topic: str, value: Any) -> None:
+    if isinstance(value, Mapping):
+        if _RAW_CAPTURE_FIELDS.isdisjoint(value):
+            for item in value.values():
+                _reject_raw_capture(topic, item)
+            return
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_raw_capture(topic, item)
+        return
+    elif not isinstance(value, (bytes, bytearray, memoryview)):
+        return
+    raise TopicSchemaViolation(
+        topic=topic, schema_ref=current_schema_ref(topic), reason="raw capture must stay behind raw_ref"
+    )
+
+
 def publish_observation(
     *,
     topic: str,
@@ -152,6 +178,9 @@ def publish_observation(
     if not isinstance(observation_id, str) or not observation_id.strip():
         raise ValueError(f"observation_id must be a non-empty string, got {observation_id!r}")
 
+    _reject_raw_capture(topic, payload)
+    _reject_raw_capture(topic, meta)
+    _reject_raw_capture(topic, stage_versions)
     fingerprint = observation_fingerprint(payload, stage_versions=stage_versions)
     idempotency_key = derive_observation_idempotency_key(
         topic=topic,
