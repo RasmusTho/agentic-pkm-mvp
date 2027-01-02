@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -107,13 +108,13 @@ class _MemoryObservationLog:
                 id=idempotency_key,
                 topic=topic,
                 idempotency_key=idempotency_key,
-                envelope=dict(envelope),
+                envelope=deepcopy(envelope),
                 created_at=datetime.now(timezone.utc),
                 sequence=len(self._rows),
             )
             self._rows.append(row)
             self._keys.add(idempotency_key)
-            return row
+            return deepcopy(row)
 
     def read_from(self, sequence: int, *, limit: int | None = None) -> List[ObservationRow]:
         with self._lock:
@@ -121,7 +122,7 @@ class _MemoryObservationLog:
         rows.sort(key=lambda r: r.sequence)
         if limit is not None:
             rows = rows[:limit]
-        return rows
+        return deepcopy(rows)
 
     def count(self) -> int:
         with self._lock:
