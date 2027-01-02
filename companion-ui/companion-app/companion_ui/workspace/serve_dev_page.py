@@ -11584,9 +11584,10 @@ def _render_help_drawer() -> str:
        pill (~36-40px) so the two boxes never overlap at any tested width.
        Calm tone (--fg-3 + info glyph) by default; only data-tone="error"
        (a true error, not a benign disabled-feature note) uses the destructive
-       tone + glyph. Collapsed entirely (renders "") when there is no status. */
+       tone + glyph. Collapsed entirely (renders "") when there is no status.
+       Keep the notice below the overlay scrim (900) so it cannot cover drawer actions. */
     .workspace-status-slot{position:fixed;bottom:calc(18px + 44px);right:18px;
-      z-index:999;display:inline-flex;align-items:center;gap:6px;
+      z-index:899;display:inline-flex;align-items:center;gap:6px;
       max-width:280px;padding:4px 2px;font:400 12px/1.3 'JetBrains Mono',monospace;
       color:var(--fg-2);text-align:right}
     .workspace-status-slot[data-tone="error"]{color:var(--destructive)}
