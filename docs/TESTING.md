@@ -1039,10 +1039,13 @@ Canonical settings compilation and runtime ingestion precede provider admission 
 scratch runtime. Every original Product model call is reserved and observed at its real call
 seam, with successful remote preflight/response and undegraded actual route. Draft cognition
 provider failures or missing model calls refuse even if the original wrapper's degraded collation
-remains useful; preflight alone cannot attest model execution.
+remains useful. A source that the model answers with nothing to claim is a completed call; a draft
+where no source yields anything refuses; preflight alone cannot attest model execution.
 
 The existing protected `/etc/yggdrasil/model-access/runtime.env` four-key binding must select
-an actual private IPv4 HTTPS Product executor with existing mTLS material. Only finite private
+an actual private IPv4 HTTPS Product executor with existing mTLS material. The file names the
+certificates as the service containers see them (`/run/model-access/codex-client`); the runner reads
+them from the host directory that Compose mounts there. Only finite private
 certificate snapshots enter the image. The candidate retains its configured endpoint/model/TLS
 identity; a native-owned bounded ciphertext relay on an operation-local loopback /32 connects
 only that same executor. The candidate remains network-none, with no socket mount or general
@@ -1052,6 +1055,8 @@ The loopback alias uses an open descriptor of the exact owned Docker namespace i
 recyclable PID pathname. Relay worker exit is part of cleanup; container absence cannot confirm
 an unknown host relay exit.
 
+The candidate writes its report, JUnit and review outbox to one operation-owned host directory, its
+only writable mount, because Docker cannot copy a file out of a tmpfs.
 Private report/JUnit retention is complete-before-rename under `native-journaling-results/`,
 outside the disposable vault. Separate terminal evidence binds operation, SHA/digest, generation,
 fixture/actor, exact wrapper, report hashes, transport budget and cleanup readback. Partial
