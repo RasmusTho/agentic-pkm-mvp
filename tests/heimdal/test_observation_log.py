@@ -112,6 +112,34 @@ def test_append_only_enforced() -> None:
     assert mutating_names == set(), f"unexpected mutation surface exported: {mutating_names}"
 
 
+def test_memory_observation_snapshots_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    envelope = {"event": "heimdal.observation.published", "payload": {"items": [{"text": "original"}]}}
+    expected = {"event": "heimdal.observation.published", "payload": {"items": [{"text": "original"}]}}
+    first = append_observation(envelope, idempotency_key="first")
+    assert first is not None
+
+    envelope["payload"]["items"][0]["text"] = "input edit"
+    assert read_observations_from(0)[0].envelope == expected
+
+    first.envelope["payload"]["items"][0]["text"] = "append result edit"
+    assert read_observations_from(0)[0].envelope == expected
+
+    previous_read = read_observations_from(0)
+    another_read = read_observations_from(0)
+    previous_read[0].envelope["payload"]["items"][0]["text"] = "read edit"
+    assert another_read[0].envelope == expected
+    assert read_observations_from(0)[0].envelope == expected
+
+    assert append_observation(envelope, idempotency_key="first") is None
+    second = append_observation(envelope, idempotency_key="second")
+    assert second is not None
+    rows = read_observations_from(0)
+    assert [(row.idempotency_key, row.sequence) for row in rows] == [("first", 0), ("second", 1)]
+    assert rows[0].envelope == expected
+    assert rows[1].envelope == envelope
+
+
 def test_append_only_enforced_direct_backend_has_no_mutation_method() -> None:
     """The resolved backend object itself carries no update/delete method.
 
