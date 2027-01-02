@@ -1576,9 +1576,8 @@ repository file that is not in the list, install the updated `scripts/deploy_cha
 `tests/architecture/test_channel_compose_files.py` fails until the list names the file.
 
 PROD keeps its installed Compose files, and so does every deployment that the supervisor did not
-start. The behavior begins on a host with the first source installation that contains it. Until then,
-and as long as any DEV or TEST installation lacks it, the check in
-`docs/development/TEST_STRATEGY_HOT_PATH.md :: Pinned Compose entrypoints` stays necessary.
+start. Both DEV and TEST have deployed with versioned Compose files (#7153), so changing the
+installed deploy root no longer requires regenerating a PR snapshot of its launch commands.
 
 ### Explicit native principal cutover (DEV/TEST)
 

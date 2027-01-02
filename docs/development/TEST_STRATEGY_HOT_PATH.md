@@ -876,19 +876,6 @@ effort improved before adopting further changes.
 - Failing required checks must be classified, not ignored as out-of-scope.
 - A required check that is stale, missing, or unrelated to the current head SHA is a blocking classification problem, not a silent pass.
 
-## Pinned Compose entrypoints
-
-`tests/architecture/test_pinned_compose_entrypoints.py` is an always-run PR target
-(`scripts/select_pr_tests.py :: ALWAYS_TARGETS`). It checks the tree against the launch
-commands of the Compose roots that DEV and TEST pin, recorded in
-`config/deploy/pinned_compose_entrypoints.json` (#6992). It catches before merge the entrypoint
-rename that made eleven DEV deploys fail at the health stage on 2026-12-25. The census reads
-source and runs `--help` for the pinned `app.cli` command paths, so it takes a few seconds.
-
-Since #7153 a DEV or TEST deployment installs the deployed version's own Compose files. This check
-stays until every DEV and TEST installation has that behavior; see
-`docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Compose files follow the deployed version`.
-
 ## Post-merge heavy tests
 
 Owner decision (verbal, 2026-10-16, recorded in #6154): heavy test sets do not run on the PR path. They run after merge on the ygg verification VM (option B, #6158), with the repository controller now qualifying `dev` before test promotion (#6227); a GitHub-hosted run remains only as the missing-verdict fallback.
