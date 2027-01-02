@@ -422,7 +422,9 @@ class CoreFlow:
         self.results: list[dict[str, Any]] = []
         self.marker = "PW-" + d["channel"] + "-" + d["run_id"]
         token = hashlib.sha256(self.marker.encode()).hexdigest()
-        self.facts = ["Person" + token[:8], "Place" + token[8:16], str(int(token[16:22], 16))]
+        # The names must not repeat a word from the question: a model can take "Place"
+        # as a label and answer "Place: b5a2a830" for "Placeb5a2a830".
+        self.facts = ["Alma" + token[:8], "Harbor" + token[8:16], str(int(token[16:22], 16))]
         self.text = f"{self.marker}: Testperson {self.facts[0]} has booking {self.facts[2]} at {self.facts[1]}."
         self.question = f"For {self.marker}, what is {self.facts[0]}'s booking number and place?"
         self.context.route("**/*", self._guard_request)
