@@ -514,18 +514,17 @@ def test_heim_11_resolution_shape_admits_only_refs_in_schema() -> None:
 
 
 def test_heim_11_attribution_resolves_in_register() -> None:
-    # future_runtime half (reserved): referential-integrity probe joining the
-    # observation log against the entity register (every resolved ref
-    # actually resolves, through merge redirects, in the shared register) is
-    # not built as a cross-store probe. Note: app.heimdal.entity_register
-    # already implements the register side (A1, #3019); the missing piece is
-    # the LOG x REGISTER join probe itself.
-    runtime = require_future_heimdal_runtime(
-        "referential_integrity_probe",
-        "Log x register referential-integrity probe not implemented yet; protects "
-        "heim_attribution_resolves_in_register / HEIM-11 (#3033).",
-    )
-    assert runtime.every_resolved_ref_resolves_in_register() is True
+    from tempfile import TemporaryDirectory
+
+    from app.heimdal.observation_log import reset_memory_observation_log
+    from tests.heimdal.test_register_attribution_refs import assert_registered_refs_survive_publication
+
+    reset_memory_observation_log()
+    try:
+        with TemporaryDirectory() as root:
+            assert_registered_refs_survive_publication(Path(root))
+    finally:
+        reset_memory_observation_log()
 
 
 # ---------------------------------------------------------------------------
@@ -710,6 +709,7 @@ HEIM_REGISTRY: dict[str, dict[str, str]] = {
 # A5, A6). Their skeleton test in THIS module must PASS -- an xfail here
 # would mean an already-built enforcement silently regressed.
 DISCHARGED_HEIM_TEST_NAMES = {
+    "HEIM-11": "test_heim_11_attribution_resolves_in_register",
     "HEIM-2": "test_heim_2_provenance_survives",
     "HEIM-3": "test_heim_3_consent_gated_capture",
     "HEIM-7": "test_heim_7_decay_event_triggered",
@@ -734,7 +734,6 @@ RESERVED_HEIM_XFAIL_NAMES = {
     "HEIM-5": "test_heim_5_policy_gated_raw_access",
     "HEIM-6": "test_heim_6_attribution_honesty",
     "HEIM-10": "test_heim_10_bitemporal_honesty",
-    "HEIM-11": "test_heim_11_attribution_resolves_in_register",
     "HEIM-12": "test_heim_12_declared_egress",
     "HEIM-13": "test_heim_13_revocation_propagates",
     "HEIM-14": "test_heim_14_replay_is_stage_local",

@@ -171,7 +171,7 @@ def test_run_attribution_stage_yields_exactly_one_speaker(tmp_path: Path) -> Non
 
     result = run_attribution_stage(
         TRANSCRIPT_TEXT,
-        operator_entity_id="ent:operator-fixed-id",
+        operator_entity_id=register.mint_canonical("Operator", kind=KIND_PERSON),
         register=register,
         complete=empty_mentions,
     )
@@ -191,7 +191,7 @@ def test_run_attribution_stage_multi_speaker_guard_adds_unresolved_present(tmp_p
 
     result = run_attribution_stage(
         TRANSCRIPT_TEXT,
-        operator_entity_id="ent:operator-fixed-id",
+        operator_entity_id=register.mint_canonical("Operator", kind=KIND_PERSON),
         register=register,
         multi_speaker_detected=True,
         complete=empty_mentions,
@@ -216,7 +216,7 @@ def test_no_multi_speaker_guard_means_no_present_attribution(tmp_path: Path) -> 
 
     result = run_attribution_stage(
         TRANSCRIPT_TEXT,
-        operator_entity_id="ent:operator-fixed-id",
+        operator_entity_id=register.mint_canonical("Operator", kind=KIND_PERSON),
         register=register,
         multi_speaker_detected=False,
         complete=empty_mentions,
@@ -254,6 +254,7 @@ def test_mentions_resolve_three_state(tmp_path: Path) -> None:
     raw3 = [{"surface_form": "Anna Svensson", "kind_hint": "person"}]
     mentions3 = resolve_extracted_mentions(raw3, register=register)
     assert mentions3[0].resolution == RESOLUTION_AMBIGUOUS
+    assert mentions3[0].entity_id is None
 
     # Exhaustive: every mention's resolution is one of exactly three values.
     all_states = {m.resolution for m in mentions + mentions2 + mentions3}
@@ -290,7 +291,7 @@ def test_run_attribution_stage_full_pipeline_resolves_mentions(tmp_path: Path) -
 
     result = run_attribution_stage(
         TRANSCRIPT_TEXT,
-        operator_entity_id="ent:operator-fixed-id",
+        operator_entity_id=register.mint_canonical("Operator", kind=KIND_PERSON),
         register=register,
         complete=_stub_completion(raw_response),
     )
@@ -304,13 +305,12 @@ def test_run_attribution_stage_full_pipeline_resolves_mentions(tmp_path: Path) -
         # minted provisional refs), never a bare string.
         assert mention.resolution == RESOLUTION_UNRESOLVED
 
-    # Re-resolving the same surface form now finds the just-minted provisional
-    # entry as a single exact match -> resolved, proving this ran against the
-    # real, stateful register (A1), not a stubbed dependency-only shortcut.
+    # A second match reuses the provisional identity without confirming it.
     second_pass = resolve_extracted_mentions(
         [{"surface_form": "Anna Svensson", "kind_hint": "person"}], register=register
     )
-    assert second_pass[0].resolution == RESOLUTION_RESOLVED
+    assert second_pass[0].resolution == RESOLUTION_UNRESOLVED
+    assert second_pass[0].entity_id == result.entity_mentions[0].entity_id
 
 
 # ---------------------------------------------------------------------------
