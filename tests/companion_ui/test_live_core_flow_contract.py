@@ -1593,6 +1593,8 @@ def test_vault_browser_search_reuse_accessibility_modes(tmp_path: Path) -> None:
     note_path = "Inbox/captured-note.md"
     note = {"path": note_path, "title": "Captured note"}
     fields = _workspace_fields() | {
+        # Search starts with no open note. An inherited note would post a resume marker on pageshow.
+        "note_path": "",
         "vault_browser_notes": [
             {"note_path": note_path, "title": note["title"], "uuid": d["capture_note_uuid"]}
         ],
