@@ -95,6 +95,19 @@ def _bottom_bar_region(html: str) -> str:
     return m.group(0)
 
 
+def test_workspace_status_stays_below_the_overlay_scrim() -> None:
+    """The background editing notice must not intercept memory review clicks."""
+    html = _shell(guard_update_flow_available=False)
+    assert _status_slot(html)
+
+    def layer(selector: str) -> int:
+        rule = re.search(re.escape(selector) + r"\s*\{[^}]*z-index:\s*(\d+)", html)
+        assert rule, selector
+        return int(rule.group(1))
+
+    assert layer(".workspace-status-slot") < layer(".overlay-host-scrim")
+
+
 def test_status_slot_reserved_above_pills() -> None:
     # Benign disabled-feature note: guard_update_flow_available=False while
     # guard_workspace_update_available stays True. This is the exact silent
