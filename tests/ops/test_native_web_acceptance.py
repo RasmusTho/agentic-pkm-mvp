@@ -172,30 +172,13 @@ class WebBoundary(DockerBoundary):
             if self.fault == 'missing_scenario':
                 result['pilots']['deep-review']['scenarios'].pop()
                 result['report_hash'] = web.hash_json(result['pilots'])
+            for mount in row.get('Mounts', []):
+                if mount['Destination'] == str(web.REPORT_DIRECTORY):
+                    self._write_artifacts(Path(mount['Source']))
             return ('YGGDRASIL_NATIVE_WEB=' + json.dumps(result)).encode()
         if arguments[0] == 'cp':
-            self.commands.append((arguments, timeout))
-            pilot, filename = arguments[1].split('/')[-2:]
-            target = Path(arguments[-1])
-            if self.fault == 'artifacts_text' and filename != 'report.json':
-                target.write_text('actual transport artifact')
-                return b''
-            if filename == 'report.json':
-                target.write_text(json.dumps(self.pilots[pilot]))
-            elif filename == 'junit.xml':
-                suite = ET.Element('testsuite')
-                for name in web.SCENARIOS[pilot]:
-                    ET.SubElement(suite, 'testcase', name=name)
-                if self.fault == 'junit_foreign':
-                    suite[0].set('name', 'unrelated_test')
-                ET.ElementTree(suite).write(target, encoding='utf-8')
-            else:
-                events = [{'type': 'context-options'}]
-                for i in range(len(web.SCENARIOS[pilot])):
-                    events.extend([{'type': 'before', 'callId': str(i), 'params': {'url': web.UI_URL}}, {'type': 'after', 'callId': str(i)}])
-                with zipfile.ZipFile(target, 'w') as trace:
-                    trace.writestr('test.trace', '\n'.join(json.dumps(x) for x in events))
-            return b''
+            # Docker refuses this for a path on a tmpfs, running or stopped.
+            raise pg.PgAcceptanceError()
         if arguments[0] == 'rm' and self.fault == 'cleanup':
             raise pg.PgAcceptanceError()
         output = super().command(*arguments, timeout=timeout)
@@ -210,7 +193,41 @@ class WebBoundary(DockerBoundary):
             if name.endswith('-tests'):
                 self.containers[name]['Config']['Entrypoint'] = ['/usr/bin/env']
                 self.containers[name]['Config']['Cmd'] = list(arguments[arguments.index(self.runner.image) + 1:])
+                # As Docker reports it: writable unless the mount says readonly.
+                options = [arguments[i + 1].split(',') for i, value in enumerate(arguments) if value == '--mount']
+                for mount, option in zip(self.containers[name]['Mounts'], options, strict=True):
+                    mount['RW'] = 'readonly' not in option or self.fault == 'writable_source'
         return output
+
+    def _write_artifacts(self, reports: Path) -> None:
+        """The candidate's own evidence files, through its one writable mount."""
+        for pilot, report in self.pilots.items():
+            output = reports / pilot
+            output.mkdir()
+            (output / 'caller-junit.xml').write_text('not evidence')
+            (output / 'report.json').write_text(json.dumps(report))
+            if self.fault == 'artifacts_text':
+                for name in ('junit.xml', 'trace.zip'):
+                    (output / name).write_text('actual transport artifact')
+                continue
+            suite = ET.Element('testsuite')
+            for name in web.SCENARIOS[pilot]:
+                ET.SubElement(suite, 'testcase', name=name)
+            if self.fault == 'junit_foreign':
+                suite[0].set('name', 'unrelated_test')
+            ET.ElementTree(suite).write(output / 'junit.xml', encoding='utf-8')
+            events = [{'type': 'context-options'}]
+            for i in range(len(web.SCENARIOS[pilot])):
+                events.extend([{'type': 'before', 'callId': str(i), 'params': {'url': web.UI_URL}}, {'type': 'after', 'callId': str(i)}])
+            with zipfile.ZipFile(output / 'trace.zip', 'w') as trace:
+                trace.writestr('test.trace', '\n'.join(json.dumps(x) for x in events))
+            if self.fault == 'artifact_missing':
+                (output / 'trace.zip').unlink()
+            if self.fault == 'artifact_link':
+                (output / 'trace.zip').rename(reports / 'elsewhere.zip')
+                (output / 'trace.zip').symlink_to(reports / 'elsewhere.zip')
+            if self.fault == 'artifact_large':
+                os.truncate(output / 'trace.zip', runners.ARTIFACT_BYTES + 1)
 
 
 def _consumer_result():
@@ -405,7 +422,13 @@ def test_fixed_native_entrypoint_owns_actual_product_service(tmp_path, monkeypat
     assert '-i' in create and '--read-only' in create and 'foreign-secret' not in json.dumps(commands)
     assert all('/app/app' not in value and 'docker.sock' not in value and '/existing-models' not in value
                for value in create if value.startswith('type=bind'))
-    assert result['artifacts']['daily-briefing']['files'].keys() == {'report.json', 'trace.zip', 'junit.xml'}
+    for pilot, artifacts in result['artifacts'].items():
+        assert artifacts['files'].keys() == {'report.json', 'trace.zip', 'junit.xml'}
+        assert {path.name for path in Path(artifacts['directory']).iterdir()} == set(artifacts['files'])
+        assert json.loads((Path(artifacts['directory']) / 'report.json').read_text()) == result['pilots'][pilot]
+    writable = [value for value in create if value.startswith('type=bind') and not value.endswith(',readonly')]
+    assert [value.split(',dst=')[1] for value in writable] == ['/scratch/native-web-reports']
+    assert not runner.directory.exists()
     assert journal.read().pg_acceptance == _result(plan.revision, 'test', operation)
     for lock, wrong_operation in ((None, operation), (123, str(uuid4()))):
         effects.lock_fd = lock
@@ -767,6 +790,17 @@ def test_index_exemption_matches_the_real_health_check(monkeypatch):
     payload['checks']['embedding_index'] = {**health._check_embedding_index(), 'required': True}
     assert web.isolated_health(payload)[1] == ['embedding_index']
     assert web.isolated_health({'ok': False})[1] == ['runtime.db', 'runtime.worker']
+
+
+@pytest.mark.parametrize(('fault', 'reason'), [
+    ('artifact_missing', 'pilot_artifacts_incomplete'), ('artifact_link', 'pilot_artifact_unqualified'),
+    ('artifact_large', 'pilot_artifact_unqualified'), ('writable_source', 'service_containment_mismatch')])
+def test_evidence_directory_admits_only_complete_regular_files(tmp_path, monkeypatch, fault, reason):
+    runner, boundary = _runner(tmp_path, monkeypatch)
+    boundary.fault = fault
+    result = runner.verify()
+    assert (result['result'], result['reason'], result['cleanup']) == ('refused', reason, 'confirmed')
+    assert not boundary.containers and not runner.directory.exists()
 
 
 @pytest.mark.parametrize('health', [None, {'full_health': True, 'without_model_access': ['llm_access']},
