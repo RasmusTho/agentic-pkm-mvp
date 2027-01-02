@@ -1,9 +1,9 @@
-State: Specification directory — FILED; parent #3314 is the validation hub. Qualified automated TARS TEST acceptance and current-state owner-doc promotion remain pending. Grounded in `docs/research/yggdrasil-closed-loops-ideation.md`; GitHub owns live delivery evidence, and this spec remains the contract.
+State: Specification directory — DELIVERED and accepted on TARS TEST 2027-01-02 ([#3314 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3314#issuecomment-8305973431), 8 of 8 scenarios); parent #3314 is the validation hub. PROD use is not claimed. Grounded in `docs/research/yggdrasil-closed-loops-ideation.md`; GitHub owns live delivery evidence, and this spec remains the contract.
 Doc role: Capability specification (feature-breakdown lane)
 Temporal class: strategic
 Review cadence: event-driven (task merges, parent-issue lifecycle)
 Source of truth: this directory + the ideation capture it grounds; GitHub issues (#3314–#3319) are execution artifacts, this spec is the contract
-Last reviewed: 2026-10-13
+Last reviewed: 2027-01-02
 
 # Daily Briefing — Specification
 
@@ -28,7 +28,7 @@ Strategically, this capability is also the **distribution seam** the Episode Res
 | commitments (`next_action` / `waiting` / `review_return`) | **live** | `app/services/commitment_persistence.py::load_commitments` → `app/domain/commitments.py::query_next_and_waiting_commitments` | `commitment_id`, `target_ref` |
 | CRE relevance picks (materialized Moments) | **live** | `app/relevance/now_surface.py::collect_now_moments` | `moment_id`, `surfaced_refs[].ref` |
 | decision receipts | **live** | `app/receipts/decision_receipt_log.py::iter_decision_receipts` | `receipt` entry (`object_id`, `vault_uuid`, `key`, `created_at`) |
-| calendar entries / today's episodes | **implemented interface; qualified deployed proof pending** | `docs/EPISODE_RESOLUTION_ENGINE/CALENDAR_STREAM_ADAPTER.md` registered source-selected stream + episode-note projection | episode note ref / calendar UID |
+| calendar entries / today's episodes | **live; proven on TEST with a synthetic CalDAV source** | `docs/EPISODE_RESOLUTION_ENGINE/CALENDAR_STREAM_ADAPTER.md` registered source-selected stream + episode-note projection | episode note ref / calendar UID |
 | future: decision-revisit prompts, standing-question updates, episode debriefs | **not designed here** | named as future input seams only — their spec directories (`docs/DECISION_CALIBRATION/`, `docs/STANDING_QUESTIONS/`, `docs/EPISODE_DEBRIEF/`) ship in the same closed-loops wave and each names the briefing as its delivery seam; wiring them in is future work owned by those capabilities | n/a |
 
 A source absent from this table (OS push, email, wake-word/always-listening, briefing-as-write-authority) is excluded deliberately — see Out of Scope.
@@ -68,23 +68,23 @@ Multiple tasks read or write the same briefing-note substrate; these invariants 
 
 ## Capability acceptance criteria
 
-- [ ] A briefing note composes from all three live sources (commitments, CRE picks, decision receipts), each item carrying a resolvable provenance reference, written through the governed vault-write path. Verify: `tests/briefing/test_compose_briefing.py::test_composes_full_briefing_with_provenance` (BRIEF-01)
-- [ ] A partial source failure degrades to a briefing with an explicitly named missing section — never a silently thin briefing. Verify: `tests/briefing/test_compose_briefing.py::test_partial_source_failure_names_missing_section` (BRIEF-01)
-- [ ] Generation happens once per day via a scheduled morning tick, with an on-first-contact-of-day fallback when the schedule is missed, idempotent under both paths firing. Verify: `tests/briefing/test_schedule_trigger.py::test_scheduled_tick_generates_once_per_day`, `tests/briefing/test_schedule_trigger.py::test_first_contact_of_day_falls_back_when_schedule_missed`, `tests/briefing/test_schedule_trigger.py::test_duplicate_trigger_same_day_is_idempotent_at_call_site` (BRIEF-02)
-- [ ] The briefing renders to mixed sv/en per-segment audio via the existing SpeechPlan/TTS pipeline, one-tap listen, degrading to text-only when TTS is unavailable. Verify: `tests/briefing/test_briefing_audio.py::test_briefing_text_produces_valid_speech_plan`, `tests/companion_ui/test_briefing_listen_affordance.py::test_degrades_to_text_only_when_tts_unavailable` (BRIEF-03)
-- [ ] The companion UI surfaces one day-start card (listen + read), zero typing required, read-only, honestly distinguishing "not yet generated" from a degraded or full briefing. Verify: `tests/companion_ui/test_day_start_card.py::test_day_start_card_renders_todays_briefing`, `tests/companion_ui/test_day_start_card.py::test_missing_todays_briefing_shows_pending_state_not_blank` (BRIEF-04)
-- [ ] The briefing's today's-calendar/episodes section consumes the existing ERE calendar stream
+- [x] A briefing note composes from all three live sources (commitments, CRE picks, decision receipts), each item carrying a resolvable provenance reference, written through the governed vault-write path. Verify: `tests/briefing/test_compose_briefing.py::test_composes_full_briefing_with_provenance` (BRIEF-01)
+- [x] A partial source failure degrades to a briefing with an explicitly named missing section — never a silently thin briefing. Verify: `tests/briefing/test_compose_briefing.py::test_partial_source_failure_names_missing_section` (BRIEF-01)
+- [x] Generation happens once per day via a scheduled morning tick, with an on-first-contact-of-day fallback when the schedule is missed, idempotent under both paths firing. Verify: `tests/briefing/test_schedule_trigger.py::test_scheduled_tick_generates_once_per_day`, `tests/briefing/test_schedule_trigger.py::test_first_contact_of_day_falls_back_when_schedule_missed`, `tests/briefing/test_schedule_trigger.py::test_duplicate_trigger_same_day_is_idempotent_at_call_site` (BRIEF-02)
+- [x] The briefing renders to mixed sv/en per-segment audio via the existing SpeechPlan/TTS pipeline, one-tap listen, degrading to text-only when TTS is unavailable. Verify: `tests/briefing/test_briefing_audio.py::test_briefing_text_produces_valid_speech_plan`, `tests/companion_ui/test_briefing_listen_affordance.py::test_degrades_to_text_only_when_tts_unavailable` (BRIEF-03)
+- [x] The companion UI surfaces one day-start card (listen + read), zero typing required, read-only, honestly distinguishing "not yet generated" from a degraded or full briefing. Verify: `tests/companion_ui/test_day_start_card.py::test_day_start_card_renders_todays_briefing`, `tests/companion_ui/test_day_start_card.py::test_missing_todays_briefing_shows_pending_state_not_blank` (BRIEF-04)
+- [x] The briefing's today's-calendar/episodes section consumes the existing ERE calendar stream
   and episode note store with fail-legible degradation, adding no new episode/calendar logic.
   Successful source-selected integration remains required by the deployed acceptance criterion.
   Verify: `tests/briefing/test_briefing_calendar_section.py::test_briefing_includes_todays_calendar_episodes_when_stream_live` (BRIEF-05)
-- [ ] Deployed technical acceptance: one automated qualified TARS TEST journey generates today's
+- [x] Deployed technical acceptance: one automated qualified TARS TEST journey generates today's
   briefing from isolated synthetic commitments/moments/receipts and source-selected calendar/episode
   inputs, follows working provenance links, opens one day-start card and plays mixed sv/en audio via
   the source-selected local TTS plan/synthesis/audio path. It proves pending/degraded/full and
   text-only failure states separately; no required scenario may be missing, blocked, skipped or xfailed.
   - Verify: `tests/companion_ui/test_companion_ui_live_daily_briefing.py::test_daily_briefing_live_acceptance`
   - Verify: runtime receipt: parent #3314 qualified TEST per-scenario report with actual SHA/digest, trace and source/provider evidence
-- [ ] Owner-doc promotion only after qualified live PASS: update this local capability owner and the
+- [x] Owner-doc promotion only after qualified live PASS: update this local capability owner and the
   applicable Companion UI local-first TTS contract, then record the bounded supported capability in
   `docs/STATUS.md`. The ideation capture remains grounding history, not runtime status authority.
   - Verify: doc writeback at `docs/DAILY_BRIEFING/README.md :: Validation / acceptance path`
@@ -92,6 +92,14 @@ Multiple tasks read or write the same briefing-note substrate; these invariants 
   - Verify: doc writeback at `docs/STATUS.md :: Runtime verification`
 
 ## Validation / acceptance path
+
+**Accepted 2027-01-02.** All eight scenarios passed in one `qualify-web test` run of source
+`05340547bb07af7d4caf68fbb6da3fcab18468e6`, image
+`sha256:f4762179b516b5adf78cab5dc2a4df26e4f3ddaa29f519f9af2973aed32cfbf6` ([#3314 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3314#issuecomment-8305973431)). The run used the
+installed TEST image in the disposable, network-isolated instance with synthetic data. It proves
+neither PROD, the owner's own calendar, nor that a language model answers: the owner exempted the
+model from the health requirement of this instance on 2027-01-01. The rest of this section is the
+contract for any later run.
 
 ### Governed identity-only migration batch
 
@@ -174,11 +182,11 @@ result and parent closure. Future observation may move to a separate follow-up a
 
 ## Relationship to GitHub issues
 
-**Filed 2026-07-07.** Parent feature issue **#3314** remains the live validation hub; see
+**Filed 2026-07-07.** Parent feature issue **#3314** is the validation hub; see
 [PARENT_FEATURE_ISSUE.md](PARENT_FEATURE_ISSUE.md). Original implementation children are BRIEF-01 →
 **#3315**, BRIEF-02 → **#3318**, BRIEF-03 → **#3317**, BRIEF-04 → **#3319**, BRIEF-05 → **#3316**.
 GitHub owns their current lifecycle and the linked automation child/results. Implementation PRs can
-close separately; #3314 closes only after the scoped acceptance and owner-doc proof above.
+close separately; #3314 closes on the scoped acceptance and owner-doc proof above.
 
 ## Related Docs
 

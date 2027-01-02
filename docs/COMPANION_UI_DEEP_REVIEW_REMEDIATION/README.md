@@ -2,7 +2,7 @@
 name: Companion UI Deep-Review Remediation
 description: Specification directory remediating the 2026-06-22 Claude Design "Deep Design Review" of the Companion UI, across three leverage-ordered waves.
 parent_capability: Companion UI Deep-Review Remediation
-state: Filed — parent #2443 is the validation hub; qualified automated TARS TEST acceptance remains pending
+state: Delivered — accepted on TARS TEST 2027-01-02, 13 of 13 scenarios; parent #2443 is the validation hub
 ---
 
 # Companion UI Deep-Review Remediation
@@ -115,21 +115,27 @@ deployed acceptance. The split mirrors the review's own Verify column.
 
 ## Validation / acceptance path (capability level)
 
-The parent feature issue is the live validation hub. Acceptance criteria for claiming the capability
+**Accepted 2027-01-02.** All thirteen scenarios passed in one `qualify-web test` run of source
+`05340547bb07af7d4caf68fbb6da3fcab18468e6`, image
+`sha256:f4762179b516b5adf78cab5dc2a4df26e4f3ddaa29f519f9af2973aed32cfbf6` ([#2443 TEST receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/2443#issuecomment-8305973758)). The run used the
+installed TEST image in a disposable, network-isolated instance with synthetic data; PROD is not
+claimed.
+
+The parent feature issue is the validation hub. Acceptance criteria for claiming the capability
 supported:
 
-- [ ] Every Wave-1 and Wave-2 task is merged with its `static` ACs verified on a rendered capture.
+- [x] Every Wave-1 and Wave-2 task is merged with its `static` ACs verified on a rendered capture.
   - Verify: PR receipts linked on the parent issue; capture diffs attached per task.
-- [ ] The `live` ACs (A1 caret-restore, A2 post-apply state, B4 focus/Esc, populated flows) pass
+- [x] The `live` ACs (A1 caret-restore, A2 post-apply state, B4 focus/Esc, populated flows) pass
   one automated qualified TARS TEST journey against the actual same-SHA/digest Companion UI/API
   candidate, using an isolated synthetic actor and approved source data. The report records each
   required scenario; missing/blocked/skip/xfail is not PASS.
   - Verify: `tests/companion_ui/test_companion_ui_live_deep_review.py::test_deep_review_live_acceptance`
   - Verify: runtime receipt: parent #2443 qualified TEST scenario report with trace/screenshots and candidate identity
-- [ ] No user-facing surface shows a raw transport error, runtime enum, or internal identifier
+- [x] No user-facing surface shows a raw transport error, runtime enum, or internal identifier
   (capability-wide regression scan).
   - Verify: render scan across shell + entry + degraded fixtures.
-- [ ] The owner decision in task 9 (E1/E2) is recorded before that task is built.
+- [x] The owner decision in task 9 (E1/E2) is recorded before that task is built.
   - Verify: decision note on the parent issue or task-9 issue.
 
 Owner docs (the Companion UI surface specs) are promoted only once acceptance is met — one owner-doc
@@ -137,7 +143,7 @@ PR at the end, not per task.
 
 Apply `docs/TESTING.md :: Automated Technical Acceptance`: a short same-candidate DEV smoke uses
 the existing core-flow check; additional DEV scenarios need a specific contract/failure reason.
-The intended live entry target above is automation work until implemented and executed. Reuse
+The live entry target above is implemented and has passed on TEST. Reuse
 `tests/companion_ui/test_live_deep_review_contract.py` for deterministic fixture/admission/failure
 coverage and the existing core-flow native identity/evidence boundary. Qualify deep-review effects
 separately; an existing passive or capture/ASK manifest does not authorize apply, editing or
@@ -148,7 +154,7 @@ Missing journey automation is a bounded Builder child of #2443. Missing qualifie
 fixture or source binding is concrete restore-environment work with owner and `unblocks_when`.
 The policy does not require a general operator walkthrough. Preserve any real unresolved E1/E2
 choice through its existing decision contract and evidence; those choices are distinct from running
-the technical journey. Current-state support remains pending qualified TEST PASS.
+the technical journey.
 
 ### #5958 executable proof and invocation
 
@@ -192,7 +198,7 @@ The deployed entry point is
 with `COMPANION_UI_LIVE_DEEP_REVIEW=1` and a private
 `COMPANION_UI_DEEP_REVIEW_MANIFEST` from the qualified operation. Run it only through
 the fixed native lifecycle supplied by #5969 after its delivered interface and
-fixture qualification are integrated. The current harness prototype is not proof
+fixture qualification are integrated. A merged harness is not proof
 that source/model/TTS/browser prerequisites are available. The delivered native
 envelope supplies `native-web-pilot-manifest.v1` and the private
 `native-web-context.v1` through its fixed caller. Deep consumes those identities,
@@ -221,14 +227,14 @@ trace/backend observations and explicit expected-identity gaps. Without an
 admitted manifest, that attempt uses a new private directory under the caller's
 Builder `.codex-tmp/`; it does not create a native context or claim qualification.
 The recorded attempt can support the declared code-slice evidence rule after
-mandatory code proof, while every required deployed outcome remains pending.
+mandatory code proof; it never establishes a deployed outcome.
 
 ## Relationship to GitHub issues
 
 This directory is the source of truth for *what to build*. GitHub owns live execution/lifecycle
 state and evidence. Original implementation relationships:
 
-- Parent feature issue (validation hub): **#2443**; remains open until all scoped ACs pass.
+- Parent feature issue (validation hub): **#2443**; all scoped ACs passed on 2027-01-02.
 - Wave-1 children **#2444–#2448**.
 - Wave-2 children **#2450** (CUIDR-06), **#2451** (CUIDR-07), **#2452** (CUIDR-08).
 - Wave-3 child **#2453** (CUIDR-09); recorded E1/E2 decisions remain in its Issue history.
