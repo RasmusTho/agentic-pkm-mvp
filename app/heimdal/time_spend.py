@@ -96,6 +96,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
+from app.heimdal.consent_ledger import list_revoked_grant_refs
 from app.heimdal.observation_log import ObservationRow, read_observations_from
 from app.heimdal.quarantine import quarantine_observed_content
 from app.knowledge.errors import KnowledgeWriteConflict
@@ -148,7 +149,7 @@ class TimeSpendRollup:
     """The deterministic fold result over one observation stream read."""
 
     spans: Tuple[TimeSpendSpan, ...]
-    #: Screen-span log rows considered (including revisions that later folded
+    #: Visible screen-span log rows considered (including revisions that later folded
     #: away) -- the "rebuilt_from" provenance count.
     source_row_count: int
 
@@ -261,7 +262,7 @@ def _build_span(row: ObservationRow, payload: Mapping[str, Any]) -> Optional[Tim
 def fold_time_spend(rows: Sequence[ObservationRow]) -> TimeSpendRollup:
     """Fold observation rows into the time-spend rollup, deterministically.
 
-    Pure function of ``rows``: filters to screen spans, groups by
+    Uses one revocation snapshot for the entire fold. It filters to screen spans, groups by
     ``observation_id`` (per-span identity -- see the module docstring on
     ``KD-FBDBDAD4C052``), lets the highest log ``sequence`` win within a
     group (a revision republish of the same evidence), then drops winners
@@ -289,16 +290,29 @@ def fold_time_spend(rows: Sequence[ObservationRow]) -> TimeSpendRollup:
             if isinstance(target, str) and target.strip():
                 corrected.add(target.strip())
 
+    # Resolve corrections before suppressing their content. Discarding a revoked
+    # replacement first would revive the very observation it corrected.
+    revoked = set(list_revoked_grant_refs())
+
+    def visible(payload: Mapping[str, Any]) -> bool:
+        consent = payload.get("consent")
+        if not isinstance(consent, Mapping):
+            return False
+        ref = consent.get("grant_ref")
+        return isinstance(ref, str) and bool(ref.strip()) and ref not in revoked
+
     spans: List[TimeSpendSpan] = []
     for observation_id, (row, payload) in winners.items():
-        if observation_id in corrected:
+        if observation_id in corrected or not visible(payload):
             continue
         span = _build_span(row, payload)
         if span is not None:
             spans.append(span)
     spans.sort(key=lambda span: span.sequence)
 
-    return TimeSpendRollup(spans=tuple(spans), source_row_count=len(screen_rows))
+    return TimeSpendRollup(
+        spans=tuple(spans), source_row_count=sum(visible(payload) for _, payload in screen_rows)
+    )
 
 
 # ---------------------------------------------------------------------------
