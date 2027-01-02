@@ -26,7 +26,7 @@ and prod-backup probes and supports the existing `ntfy`, Telegram, mail, and `no
 contains a Discord one-way webhook adapter whose credential is accepted only through the declared
 host-native runtime secret binding `discord.webhook` / `DISCORD_WEBHOOK`; it does not log or persist
 the webhook value. Discord provider/account/channel/webhook enactment, host bootstrap wiring, and
-the redacted live drill remain external delivery work bounded by #5506 and #4076.
+the redacted live drill were external delivery work bounded by #5506 and #4076.
 
 ## Owner decision (2026-09-12)
 
@@ -61,7 +61,7 @@ permit same-correlation recovery; text-capture remains cache-only and unqualifie
 60-second iteration starts by sleeping the remaining interval after work. Source tests cover slow
 25/50/85/100-second synthetic samples and readiness/HTTP delay; slow delivery or scheduling can
 still postpone the nominal cadence, and no arbitrary latency or current-health guarantee is made.
-The bounded production upgrade is recorded below; #4076's controlled TEST receipt remains open.
+The bounded production upgrade is recorded below.
 
 The production service reads only the declared `heimdal-external-alerts` BWS binding
 `shared/discord.webhook`; its child receives a short-lived mode-0600 runtime file and never inherits
@@ -128,7 +128,6 @@ responses follow the same new handle, with finite, code-only recovery preserving
 incident. Missing, changed, foreign or incomplete proof refuses admission. See
 [the operator prerequisites](../OPERATIONS.md#prod-probe-and-push-alert-scheduled-backstop).
 The linked #6476 receipt verifies the actual installation; #6475 remains source/protocol support.
-#4076's accepted TEST drill remains independent.
 
 The existing shared webhook import is committed under #6347, catalog standing is owner-accepted
 under #5506, and the declared consuming-host BWS launch succeeded. No credential was created or
@@ -137,8 +136,7 @@ rotated. After fresh verified Linux activity, the exact legacy `com.yggdrasil.pr
 in the qualified current user's GUI domain. The disabled override, absent loaded job and preserved
 original plist metadata/selected identity were verified; no legacy arguments were executed.
 This retires only the named local consumer and does not assert physical-asset or program-source
-equivalence. Issue #4076 remains open for the qualified isolated TEST outage/recovery drill;
-production installation and local retirement are not the TEST acceptance receipt.
+equivalence.
 
 The [2026-10-30 TEST first-preflight receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6493#issuecomment-6535859691)
 records operation `230149723a60e4c497a04f8efc07a9a9` as `REFUSED`: its same-project running-worker
@@ -148,7 +146,12 @@ and TEST probe units were absent, and no qualified-worker or drill entry occurre
 `542a4448014fc00b91b3cf0a830f4dcdb8a8860febe5325ba4498fcb9a4c7b71` and reconciliation SHA-256
 `6a71c89eeaecfd53acc2e16315c8aa153bf0b07529d4a30a27fa6138cacdbfa0` identify that evidence.
 Earlier attempts retain their separate `UNKNOWN` results and positive containment receipts.
-Controlled down/recovery acceptance and its final owner-doc mapping remain open under #6493.
+
+The controlled TEST drill and its tool were retired on 2027-01-02 by owner decision (#6493). The
+confirmed down alert, suppressed duplicate and confirmed recovery from normal PROD monitoring on
+2027-01-01 replace it; see
+[the runbook](../OPERATIONS.md#prod-probe-and-push-alert-scheduled-backstop).
+The alert path is not proven on TEST, where no probe is installed.
 
 ## Purpose
 
@@ -178,7 +181,7 @@ with the same correlation. It restored the original absent service and state, co
 runtime paths, removed the temporary probe artifacts, and positively closed the original processes,
 resources and transport without rewinding normal history. This is bounded DEV acceptance, not a
 permanent DEV installation or a continuing health guarantee. Each later operation still requires its
-own qualified baseline and compatible keeper window; #4076's controlled live TEST AC4 remains pending.
+own qualified baseline and compatible keeper window.
 The source template leads with `DEV hälsoproblem`, `TEST hälsoproblem`, or `PROD hälsoproblem`, not a
 claim of total outage. It names failed required checks from the finite health-producer mapping
 and mandatory runtime database, worker and model components. Optional failures are excluded;
@@ -196,9 +199,8 @@ correlation metadata below the human text. The finite template fits Discord's 2,
 content limit including its bold subject wrapper; the sender itself does not truncate. The next
 step points to the fixed incident runbook URL rather than echoing runtime URL configuration.
 Use the raw health surface separately for investigation; the alert does not reproduce diagnostics.
-This source change does not upgrade an already installed probe. The #4076 owner retains deployed
-upgrade and controlled TEST acceptance; the dated installation receipts below remain historical
-facts for their exact source versions.
+This source change does not upgrade an already installed probe. The dated installation receipts
+below remain historical facts for their exact source versions.
 
 Relabel the existing Makefile targets
 `verify-prod-channel` (line 210) and `verify-test-channel` (line 204) so their
@@ -208,12 +210,11 @@ add a distinct `live-prod-probe` target that invokes the probe script directly.
 ## Concretely
 
 ```
-# The first end-to-end outage/recovery drill runs in TEST after its BWS reader is configured.
-sudo systemctl is-active yggdrasil-host-probe@test.service
+sudo systemctl is-active yggdrasil-host-probe@prod.service
 
 # Verify service and recent delivery outcome without printing credential material:
-sudo systemctl status yggdrasil-host-probe@test.service --no-pager
-sudo journalctl -u yggdrasil-host-probe@test.service --since -10min --no-pager
+sudo systemctl status yggdrasil-host-probe@prod.service --no-pager
+sudo journalctl -u yggdrasil-host-probe@prod.service --since -10min --no-pager
 
 # Relabelled Makefile targets:
 make check-prod-channel   # was: verify-prod-channel — runs pytest isolation suite
@@ -231,7 +232,7 @@ changing callers.
 
 ## Acceptance Criteria
 
-- [ ] A sustained TEST outage results in one down alert, and the first healthy
+- [ ] A sustained outage results in one down alert, and the first healthy
       run sends one recovery signal.
   - Verify: `tests/ops/test_prod_probe_alert_state.py::test_sustained_outage_alerts_once_and_recovers`
 - [ ] A distinct outage after recovery re-alerts.
@@ -245,7 +246,7 @@ changing callers.
 - [ ] BWS launch is limited to Linux DEV/TEST/PROD and the fixed `heimdal-external-alerts` consumer;
       DEV/TEST use `non-prod` / `shared/discord.webhook`, and the child receives only the temporary
       Discord binding with reader credential/project environment bindings removed. Source support
-      does not establish native DEV qualification or the pending live TEST acceptance.
+      does not establish native DEV qualification.
   - Verify: `tests/ops/test_host_secret_bootstrap.py::test_bws_probe_launch_is_narrowly_scoped`
   - Verify: `tests/ops/test_host_secret_bootstrap.py::test_dev_bws_probe_uses_non_prod_temporary_webhook_only`
 - [ ] `verify-prod-channel` and `verify-test-channel` are relabelled (e.g.
