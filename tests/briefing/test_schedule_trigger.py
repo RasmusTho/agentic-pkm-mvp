@@ -100,7 +100,8 @@ def test_duplicate_trigger_same_day_is_idempotent_at_call_site(tmp_path: Path) -
     assert calls == 1
     assert sum(result.triggered for result in results) == 1
     production_calls = {
-        ("app/cli/watcher.py", "watcher_run"): "scheduled_briefing_tick",
+        # The CLI delegates both direct and supervised runs to the registry owner.
+        ("app/cli/watcher.py", "_run_watcher"): "scheduled_briefing_tick",
         (
             "app/api/routes/companion.py",
             "trigger_first_contact_briefing",
@@ -113,7 +114,7 @@ def test_duplicate_trigger_same_day_is_idempotent_at_call_site(tmp_path: Path) -
             for node in ast.walk(tree)
             if isinstance(node, ast.FunctionDef) and node.name == function_name
         )
-        if function_name == "watcher_run":
+        if function_name == "_run_watcher":
             run_registry = next(
                 node
                 for node in ast.walk(function)
