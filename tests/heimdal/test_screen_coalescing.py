@@ -10,6 +10,7 @@ while a spurious one is a cheap re-cut.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Dict, List
 
 import pytest
@@ -71,6 +72,23 @@ SHIFTS: List[tuple[str, Dict[str, Any], List[str]]] = [
     ("scope", {"scope": "private"}, ["same goal", "same goal"]),
     ("goal", {}, ["draft the ERE spec", "review PR #3185"]),
 ]
+
+
+def test_spans_never_coalesce_across_consent_grants() -> None:
+    first = land_frame(frame="prior", observed_at="2026-07-11T11:00:00Z")
+    second = land_frame(frame="next", observed_at="2026-07-11T11:01:00Z")
+    # Same activity, but each published span can carry only one grant reference.
+    second = replace(second, consent={**second.consent, "grant_ref": "separate-grant"})
+    tick = derive_activity_observations(
+        [first, second],
+        episode_id="screen-grant-boundary",
+        vision_runner=_goal_runner(["same goal", "same goal"]),
+        key=RAW_STORE_KEY,
+    )
+    assert tick.observations_published == 2
+    assert [row.envelope["payload"]["consent"]["grant_ref"] for row in read_observations_from(0)] == [
+        first.consent["grant_ref"], second.consent["grant_ref"]
+    ]
 
 
 def test_span_boundaries_survive_on_dimension_shift(monkeypatch: pytest.MonkeyPatch) -> None:

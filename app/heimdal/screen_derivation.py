@@ -1057,6 +1057,8 @@ def derive_activity_observations(
         )
         if (
             open_span is not None
+            # A span carries its first frame's consent. Never lose a grant boundary.
+            and open_span.frame.consent.get("grant_ref") == frame.consent.get("grant_ref")
             and _coalesces_into(open_span.dimensions, dimensions)
             and not _runs_backwards(open_span.observed_at_end, frame.observed_at)
         ):

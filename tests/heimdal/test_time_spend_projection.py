@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pytest
 
+from app.heimdal.consent_ledger import grant_consent, reset_memory_consent_ledger, revoke_consent
 from app.heimdal.cursor_store import reset_memory_cursor_store
 from app.heimdal.observation_log import (
     read_observations_from,
@@ -52,6 +53,7 @@ from app.heimdal.time_spend import (
     render_time_spend_note,
     rollup_axes,
     time_spend_note_path,
+    time_spend_summary,
 )
 from app.vault.manager import VaultContext
 from app.write_guard import WriteGuard
@@ -63,9 +65,11 @@ TOPIC = "heimdal.observation.published"
 
 @pytest.fixture(autouse=True)
 def _reset_heimdal_stores():
+    reset_memory_consent_ledger()
     reset_memory_observation_log()
     reset_memory_cursor_store()
     yield
+    reset_memory_consent_ledger()
     reset_memory_observation_log()
     reset_memory_cursor_store()
 
@@ -226,6 +230,69 @@ def _publish_week_fixture() -> None:
 # --- AC1: rollup by every axis, correct sums, idle gaps excluded --------------
 
 
+def test_revocation_suppresses_time_spend(tmp_path: Path) -> None:
+    vault = _vault(tmp_path / "vault")
+    guard = _allowing_guard()
+    note = Path(vault.active_vault_path) / time_spend_note_path("2026-W28")
+    for idx, app in enumerate(("RevokedApp", "KeptApp")):
+        ref = f"test-grant-{idx}"
+        grant_consent(grant_ref=ref, basis="session_optin", scope=f"screen:{idx}", granted_by="operator")
+        payload = _span_payload(
+            observation_id=f"obs-{idx}",
+            start=f"2026-07-06T1{idx}:00:00+00:00",
+            end=f"2026-07-06T1{idx}:10:00+00:00",
+            app=app,
+            content_identity="sha256:" + str(idx) * 64,
+        )
+        payload["consent"].update(grant_ref=ref, basis="session_optin")
+        _publish(payload)
+
+    rebuild_time_spend(vault_context=vault, write_guard=guard)
+    assert "RevokedApp" in note.read_text()
+    revoke_consent(grant_ref="test-grant-0", revoked_by="operator")
+    assert [span.app for span in build_time_spend_rollup().spans] == ["KeptApp"]
+    summary = time_spend_summary()
+    assert summary["span_count"] == summary["rebuilt_from"] == 1
+    assert "RevokedApp" not in str(summary)
+    rebuild_time_spend(vault_context=vault, write_guard=guard)
+    assert "KeptApp" in note.read_text() and "RevokedApp" not in note.read_text()
+
+    revoke_consent(grant_ref="test-grant-1", revoked_by="operator")
+    result = rebuild_time_spend(vault_context=vault, write_guard=guard)
+    assert result["weeks"]["2026-W28"]["status"] == "cleared"
+    assert "span_count: 0" in note.read_text() and "KeptApp" not in note.read_text()
+    assert time_spend_summary()["span_count"] == 0
+    assert len(read_observations_from(0)) == 2
+
+
+def test_revoked_correction_does_not_restore_replaced_span() -> None:
+    old = _span_payload(
+        observation_id="prior", start="2026-07-06T10:00:00Z", end="2026-07-06T10:10:00Z"
+    )
+    _publish(old)
+    current = _span_payload(
+        observation_id="corrected", start="2026-07-06T10:00:00Z", end="2026-07-06T10:12:00Z",
+        supersedes="prior", content_identity="sha256:" + "d" * 64,
+    )
+    grant_consent(grant_ref="correction", basis="session_optin", scope="screen:correction", granted_by="operator")
+    current["consent"].update(grant_ref="correction", basis="session_optin")
+    _publish(current)
+    assert [s.observation_id for s in build_time_spend_rollup().spans] == ["corrected"]
+    revoke_consent(grant_ref="correction", revoked_by="operator")
+    assert not build_time_spend_rollup().spans
+
+
+def test_time_spend_fails_closed_when_consent_cannot_be_read(monkeypatch) -> None:
+    _publish_week_fixture()
+
+    def unavailable():
+        raise RuntimeError("ledger unavailable")
+
+    monkeypatch.setattr("app.heimdal.time_spend.list_revoked_grant_refs", unavailable)
+    with pytest.raises(RuntimeError, match="ledger unavailable"):
+        time_spend_summary()
+
+
 def test_rollup_by_all_axes():
     _publish_week_fixture()
 
@@ -372,6 +439,7 @@ def test_time_spend_rebuilds_from_observations(tmp_path):
     # one go; a fresh vault gets one rebuild. Same observations -> the
     # projection must be byte-identical. No cursor, no run counter, no
     # wall-clock stamp may leak in.
+    reset_memory_consent_ledger()
     reset_memory_observation_log()
     reset_memory_cursor_store()
     _publish_week_fixture()
