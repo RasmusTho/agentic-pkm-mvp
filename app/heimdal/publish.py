@@ -129,7 +129,7 @@ def observation_fingerprint(
 
 # The schema allows extensions, including structured content and metadata.
 # Reserve raw capture fields even when their bytes have been encoded as JSON.
-_RAW_CAPTURE_FIELDS = {"raw_payload", "raw_bytes", "raw_data", "audio_bytes", "video_bytes", "image_bytes"}
+_RAW_CAPTURE_FIELDS = {"raw", "raw_payload", "raw_bytes", "raw_data", "audio_bytes", "video_bytes", "image_bytes"}
 
 
 def _reject_raw_capture(topic: str, value: Any) -> None:
@@ -180,6 +180,7 @@ def publish_observation(
 
     _reject_raw_capture(topic, payload)
     _reject_raw_capture(topic, meta)
+    _reject_raw_capture(topic, stage_versions)
     fingerprint = observation_fingerprint(payload, stage_versions=stage_versions)
     idempotency_key = derive_observation_idempotency_key(
         topic=topic,

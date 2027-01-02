@@ -22,12 +22,15 @@ def test_raw_payload_rejected(field: str) -> None:
     assert count_observations() == 1
 
 
-@pytest.mark.parametrize("container", ["content_structure", "meta"])
+@pytest.mark.parametrize("container", ["content_structure", "meta", "content"])
 def test_nested_capture_cannot_bypass_full_publish(container: str) -> None:
     payload = _build_payload(observation_id="obs-nested")
     meta = {}
     target = meta if container == "meta" else payload[container]
-    target["segments"] = [{"raw_payload": "capture"}]
+    if container == "content":
+        payload["content"] = b"capture"
+    else:
+        target["segments"] = [{"raw": {"frame": "capture"}}]
     with pytest.raises(TopicSchemaViolation):
         publish_observation(
             topic=HEIMDAL_OBSERVATION_PUBLISHED,
