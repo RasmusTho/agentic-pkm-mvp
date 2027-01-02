@@ -897,7 +897,7 @@ def test_effect_budget_is_consumed_before_forwarding(tmp_path: Path) -> None:
 def _audio() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
     routes = {"sv-SE": {"provider": "piper", "voice_id": "sv-test", "available": True},
               "en-US": {"provider": "kokoro", "voice_id": "en-test", "available": True}}
-    segments = [{"language": language, "provider_available": True} | {k: route[k] for k in ("provider", "voice_id")} for language, route in routes.items()]
+    segments = [{"language": language} | {k: route[k] for k in ("provider", "voice_id")} for language, route in routes.items()]
     plan = {"enabled": True, "local_only": True, "allow_cloud_fallback": False, "allow_browser_fallback": False,
             "normalized_text": "Jag läser i dag. We will review today.",
             "mixed_language": True, "cached": False, "segments": segments, "cache_key": "a" * 64,
@@ -927,6 +927,23 @@ def test_audio_fallback_and_fabricated_lineage_cannot_pass(fault: str) -> None:
         raw = b"" if fault == "empty" else b"not WAV"
     with pytest.raises(AssertionError):
         pilot.validate_audio(plan, synth, routes, raw, source_text="Jag läser i dag. We will review today.")
+
+
+def test_audio_validator_accepts_the_served_segment_shape_and_requires_available_voices() -> None:
+    from app.api.routes.companion import CompanionTTSSegment
+
+    source_text = "Jag läser i dag. We will review today."
+    plan, synth, routes, raw = _audio()
+    # Exactly what the real route serializes for each sentence.
+    plan["segments"] = [CompanionTTSSegment(index=index, text="sentence", **segment).model_dump()
+                        for index, segment in enumerate(plan["segments"])]
+    assert pilot.validate_audio(plan, synth, routes, raw, source_text=source_text)["frames"] > 0
+    unavailable = {language: {**route, "available": not language.startswith("en")} for language, route in routes.items()}
+    with pytest.raises(AssertionError, match="selected_segment_route_not_proven"):
+        pilot.validate_audio(plan, synth, unavailable, raw, source_text=source_text)
+    plan["segments"][0]["provider_available"] = False
+    with pytest.raises(AssertionError, match="selected_segment_route_not_proven"):
+        pilot.validate_audio(plan, synth, routes, raw, source_text=source_text)
 
 
 def test_audio_validator_checks_decoding_and_source_selected_segments() -> None:
@@ -1030,6 +1047,42 @@ def test_real_passive_fixture_admission_needs_no_capture_ask_or_producer_effect(
     assert result["fixture_verified"] and result["binding_verified"]
     assert result["briefing_exists"] is False
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+def test_injected_text_only_reason_is_one_the_product_returns_and_disables_listen() -> None:
+    from app.tts.config import load_tts_config
+    from app.tts.service import synthesize_tts
+    from dataclasses import replace
+    from tests.companion_ui.test_briefing_listen_affordance import _run_affordance_script
+    produced = synthesize_tts(text="I dag.", config=replace(load_tts_config(), enabled=False))
+    assert produced["reason"] == pilot.PERMANENT_TTS_REASON
+    # The served script, executed by Node against the injected response.
+    result = _run_affordance_script([{"ok": False, "body": {"detail": {"reason": pilot.PERMANENT_TTS_REASON}}}])
+    assert result["disabled"] is True and result["status"] == pilot.PERMANENT_TTS_REASON
+
+
+def test_only_acknowledged_rewrite_recoveries_are_admitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.knowledge.write_ops import write_note_relative
+    d = _native_fixture(tmp_path, monkeypatch)
+    moment, before = d["moment_path"], d["source_files"][d["moment_path"]]
+    degraded = "---\ninvalid: [\n---\nSynthetic unavailable source.\n"
+    # The actual version-bound writer, not a hand-made file name.
+    write_note_relative(moment, degraded, vault_root=tmp_path, expected_version=before, writer_identity="synthetic.native-web")
+    d["source_files"][moment] = pilot._hash(degraded.encode())
+    recoveries = sorted((tmp_path / moment).parent.glob("_conflicts/*"))
+    assert recoveries
+    acknowledged = {"degrade_source": {"target": moment, "pre_sha256": before, "post_sha256": d["source_files"][moment]}}
+    assert pilot._local_fixture_read(d, acknowledged)["date"] == d["date"]
+    with pytest.raises(pilot.Blocked, match="synthetic_source_inventory_changed"):
+        pilot._local_fixture_read(d)  # No acknowledged rewrite explains them.
+    original = recoveries[0].read_bytes()
+    recoveries[0].write_bytes(b"bytes no acknowledged rewrite produced")
+    with pytest.raises(pilot.Blocked, match="synthetic_source_inventory_changed"):
+        pilot._local_fixture_read(d, acknowledged)
+    recoveries[0].write_bytes(original)
+    recoveries[0].rename(recoveries[0].with_name("owner.md"))
+    with pytest.raises(pilot.Blocked, match="synthetic_source_inventory_changed"):
+        pilot._local_fixture_read(d, acknowledged)
 
 
 @pytest.mark.parametrize("fault", ["marker", "undeclared_note", "source_hash", "calendar"])

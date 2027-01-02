@@ -23,9 +23,27 @@ from app.ops.native_web_acceptance import (
     API_URL, CALDAV_URL, CONTEXT_PATH, DAILY_SOURCE_SUBEFFECTS, EFFECT_LIMITS, NativeWebRefusal, PILOT_ORDER, REPORT_DIRECTORY,
     RequiredWebResults, UI_URL, WRAPPERS, hash_json, require_reports,
 )
-from app.ops.native_web_fixture import SCOPE_ID
+from app.ops.native_web_fixture import INSTANCE_STATE, SCOPE_ID, instance_environment
 from app.ops.native_web_reports import pilot_manifest, report_binding
 from app.ops.native_web_daily import DailyBriefingState
+
+# Every identity readback re-hashes the complete baked/source/browser/voice
+# inventory. That proof takes seconds on the qualified hosts, so a request gets
+# room for it while the readiness deadline still bounds a stuck service.
+READBACK_TIMEOUT = 30
+SERVICE_DEADLINE = 120
+# Host-qualified browser OS libraries. Only the pilot/browser process sees them;
+# the Product API and UI keep the image's own library resolution.
+BROWSER_LIBRARIES = Path('/web-assets/lib')
+# Same UI-to-API budgets as the deployed TEST UI (docker-compose.test.yml). The
+# UI's bare 2 s default cannot carry a real local speech synthesis.
+UI_TIMEOUTS = {'COMPANION_API_TIMEOUT_SECONDS': '30.0', 'COMPANION_CAPTURE_TIMEOUT_SECONDS': '120.0'}
+# The two wrappers are opt-in outside this fixed operation.
+PILOT_OPT_IN = {'deep-review': 'COMPANION_UI_LIVE_DEEP_REVIEW', 'daily-briefing': 'COMPANION_UI_LIVE_DAILY_BRIEFING'}
+
+
+# The served page sends a capture to the second route, with its write permission.
+CAPTURE_ROUTES = frozenset({'/api/companion/capture', '/api/companion/capture/compatibility'})
 
 
 class AcknowledgedFixtureState:
@@ -61,7 +79,7 @@ class AcknowledgedFixtureState:
         self.grants[effect] = current
 
     def begin_request(self, route: str, payload: dict[str, Any]) -> dict[str, Any]:
-        effect = 'capture' if route == '/api/companion/capture' else 'panel_confirm'
+        effect = 'capture' if route in CAPTURE_ROUTES else 'panel_confirm'
         path = self.fixture['capture_note_path' if effect == 'capture' else 'review_note_path']
         if (effect not in self.grants or effect in self.requests or effect in self.acknowledgements
             or self.effects['deep-review'][effect] != 1):
@@ -127,7 +145,7 @@ class AcknowledgedFixtureState:
             effect = 'panel_confirm'
             note_path = self.fixture['review_note_path']
             expected = self._expected_panel(admitted, receipt['timestamp'])
-        elif route == '/api/companion/capture':
+        elif route in CAPTURE_ROUTES:
             receipt = response.get('governed_write', {}).get('authority_receipt', {})
             if (response.get('outcome') != 'written' or response.get('operation') != 'append_note'
                 or response.get('adapter') != 'fs_vault' or not receipt.get('receipt_id')
@@ -292,7 +310,7 @@ def _private_json(path: Path, value: Any) -> None:
 
 
 def _get_json(url: str) -> dict[str, Any]:
-    with urlopen(url, timeout=5) as response:
+    with urlopen(url, timeout=READBACK_TIMEOUT) as response:
         value = json.loads(response.read(1024 * 1024))
     if not isinstance(value, dict):
         raise NativeWebRefusal('service_readback_unknown')
@@ -313,7 +331,7 @@ def scheduled_replay() -> dict[str, Any]:
     """Fixed zero-write scheduled producer in the actual API process."""
     from urllib.request import Request
     request = Request(API_URL + '/__native_web_fixture/scheduled-replay', data=b'', method='POST')
-    with urlopen(request, timeout=10) as response:
+    with urlopen(request, timeout=READBACK_TIMEOUT) as response:
         result = json.loads(response.read(1024 * 1024))
     if not isinstance(result, dict):
         raise NativeWebRefusal('daily_scheduled_result_unknown')
@@ -381,20 +399,32 @@ def _service(command: list[str], environment: dict[str, str]) -> Iterator[subpro
             process.wait(timeout=5)
 
 
+@contextmanager
+def _worker(api: subprocess.Popen[bytes], environment: dict[str, str]) -> Iterator[subprocess.Popen[bytes]]:
+    # Operator health requires the Product's own worker, as on a channel. It
+    # must start after the API child has registered the disposable vault.
+    _wait_service(API_URL + '/__native_web_identity', api)
+    with _service([sys.executable, '-m', 'app.cli.outbox_worker'],
+                  {**environment, **instance_environment(INSTANCE_STATE)}) as process:
+        yield process
+
+
 def _wait_service(url: str, process: subprocess.Popen[bytes]) -> None:
-    for _ in range(60):
+    deadline = time.monotonic() + SERVICE_DEADLINE
+    while time.monotonic() < deadline:
         if process.poll() is not None:
             raise NativeWebRefusal('actual_product_service_unavailable')
         try:
-            with urlopen(url, timeout=1):
+            with urlopen(url, timeout=READBACK_TIMEOUT):
                 return
         except Exception:
             time.sleep(1)
     raise NativeWebRefusal('actual_product_service_unavailable')
 
 
-def _observations(manifest: dict[str, Any], api: subprocess.Popen[bytes], ui: subprocess.Popen[bytes]) -> dict[str, Any]:
-    if api.poll() is not None or ui.poll() is not None:
+def _observations(manifest: dict[str, Any], api: subprocess.Popen[bytes], ui: subprocess.Popen[bytes],
+                  worker: subprocess.Popen[bytes]) -> dict[str, Any]:
+    if any(process.poll() is not None for process in (api, ui, worker)):
         raise NativeWebRefusal('actual_product_service_stopped')
     identity = _get_json(API_URL + '/__native_web_identity')['identity']
     if identity['api_pid'] != api.pid:
@@ -434,12 +464,14 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
         sys.executable, '-m', 'app.api.native_web_qualification', '--api-process', '--manifest', '/native-web-manifest.json',
     ], environment) as api, _service([
         sys.executable, '-m', 'companion_ui.workspace.serve_dev_page',
-    ], {**environment, 'HOST': '127.0.0.1', 'PORT': '8090', 'COMPANION_API_BASE_URL': API_URL}) as ui:
-        _wait_service(API_URL + '/__native_web_identity', api)
+    ], {**environment, **UI_TIMEOUTS, 'HOST': '127.0.0.1', 'PORT': '8090', 'COMPANION_API_BASE_URL': API_URL}) as ui, _worker(api, environment) as worker:
         _wait_service(UI_URL + '/healthz', ui)
         daily_sources = _get_json(API_URL + '/__native_web_identity')['identity']['fixture']['daily']
         calendar.update({key: daily_sources[key] for key in ('calendar_uid', 'calendar_etag', 'calendar_ics')})
         calendar['calendar_ics_hash'] = hashlib.sha256(calendar['calendar_ics'].encode()).hexdigest()
+        # Both services already own their environment; this reaches only the
+        # pilot process, its Playwright driver and the browser.
+        os.environ['LD_LIBRARY_PATH'] = str(BROWSER_LIBRARIES)
         from playwright.sync_api import sync_playwright
         # This is a real launch with actual OS libraries, not payload existence.
         try:
@@ -448,7 +480,7 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
                 browser.close()
         except Exception:
             raise NativeWebRefusal('actual_browser_launch_unavailable') from None
-        start = _observations(manifest, api, ui)
+        start = _observations(manifest, api, ui, worker)
         binding = report_binding(manifest, start)
         context = {'schema': 'native-web-context.v1', 'report_binding': binding, 'native_identity': {
             key: manifest[key] for key in ('source_sha', 'image_digest', 'channel', 'operation_id',
@@ -463,6 +495,7 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
             path = Path('/scratch') / (pilot + '-manifest.json')
             _private_json(path, pilot_manifest(pilot, binding))
             os.environ[variable] = str(path)
+            os.environ[PILOT_OPT_IN[pilot]] = '1'
         for pilot, wrapper in zip(PILOT_ORDER, WRAPPERS, strict=True):
             if pilot == 'daily-briefing':
                 probe = _get_json(API_URL + '/__native_web_identity')
@@ -485,7 +518,7 @@ def qualify(manifest: dict[str, Any]) -> dict[str, Any]:
                 os.rename(caller_junit, output / 'junit.xml')
         reports = {pilot: json.loads(Path(path).read_text()) for pilot, path in context['reports'].items()}
         require_reports(reports, binding)
-        end = _observations(manifest, api, ui)
+        end = _observations(manifest, api, ui, worker)
         if start != end or calendar['report_count'] == 0 or Path('/scratch/calendar-unavailable').exists():
             raise NativeWebRefusal('service_assets_or_fixture_drift')
         final_probe = _get_json(API_URL + '/__native_web_identity')

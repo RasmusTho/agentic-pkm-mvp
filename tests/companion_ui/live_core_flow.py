@@ -389,6 +389,20 @@ def validate_capture_ack(ack: dict[str, Any], expected_path: str, posts: int) ->
         raise AssertionError("capture_acknowledgement_invalid")
 
 
+def reports_opened_note(request: Any) -> bool:
+    """The page tells the runtime which note it shows, so the start page can offer it again.
+
+    This is a trace and no vault write. Only the note in the page's own address is admitted.
+    """
+    if request.method != "POST" or urlparse(request.url).path not in {
+        "/api/companion/note/opened", "/api/companion/note/opened/compatibility",
+    }:
+        return False
+    page = urlparse(request.frame.url)
+    shown = parse_qs(page.query).get("note_path", [])
+    return page.path in {"/", "/workspace"} and len(shown) == 1 and request.post_data_json == {"note_path": shown[0]}
+
+
 class CoreFlow:
     """One bounded journey, with independent status for full or capture-only steps."""
 
@@ -590,8 +604,13 @@ class CoreFlow:
         ):
             if self.page.get_by_test_id(name).count():
                 raise AssertionError("gateway_error_entry_state")
-        if health.get("ok") is not True and not text_capture:
-            raise AssertionError("required_health_failed:" + ",".join(failed))
+        blocking = self._blocking_health(health, failed)
+        if blocking is not None and not text_capture:
+            raise AssertionError("required_health_failed:" + ",".join(blocking))
+
+    def _blocking_health(self, health: dict[str, Any], failed: list[str]) -> list[str] | None:
+        # Full operator health is the rule on a real channel; None admits.
+        return None if health.get("ok") is True else failed
 
     def _open_note(self, page: Any, path: str) -> None:
         self._admit_navigation()

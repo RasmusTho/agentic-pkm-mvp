@@ -932,7 +932,10 @@ the Deep Review (#5958) and Daily Briefing (#5959) wrappers.
 
 The candidate runs its baked Product API and Companion UI with an operation-owned pgvector
 database, vault and synthetic configuration. The API child performs canonical vault/source
-bootstrap and fills its own memory review queue before normal startup. The fixed child
+bootstrap and fills its own memory review queue before normal startup. It then registers that vault
+with disposable instance state through the production registry, principal and rebind producers;
+otherwise no served page receives write permission and every capture is refused. The Product's own
+outbox worker then starts on that registration, because operator health requires it. The fixed child
 `app.api.native_web_qualification` composes the real API queue and normal capture formatter with
 the lower-layer fixture and acknowledgement observer; `app.ops` never imports interaction routes.
 A private loopback CalDAV service supplies real REPORT responses to the selected reader.
@@ -940,6 +943,17 @@ Fixed read-only snapshots contain
 the already-installed native Playwright 1.63.0/Chromium 1243 and the selected Piper sv-SE/Kokoro
 en-US assets; cache/audio and other mutable data stay disposable. There are no channel credentials,
 persistent channel mounts, host/Docker sockets, arbitrary commands or selectable test profiles.
+The candidate therefore has no model access, and full operator health cannot pass inside it. By owner
+decision (2027-01-01) Deep Review's `native_admission` excuses exactly `llm_access`, `llm_task_routes`
+and `embedding_index`, the last only when its reason is the missing model configuration. Every other
+required check, the database and the worker must be healthy, and the proof names each excused check in
+`health.without_model_access`. A PASS here is therefore no evidence of model access or index health;
+channel acceptance still requires full health.
+The Product image has no browser OS libraries. The runner resolves them with `ldd` from the host's
+installed browser, adds the NSS modules it opens by name, and binds them as hash-checked read-only
+assets for the pilot/browser process only; libc and the compiler runtime stay the image's own. An
+unresolved library refuses before the candidate starts. The UI gets the deployed TEST UI's API and
+capture time budgets, and the runtime sets both wrappers' opt-in variables itself.
 Fresh web admission is retained on unknown cleanup or an interrupted/missing result, despite the
 already-committed PG receipt. Only confirmed worker cleanup plus the same directory/owner inode,
 held reconciliation flock and matching operation permit retirement; retries use that existing
@@ -960,6 +974,20 @@ normal API first-contact. Later first-contact, Daily navigation and Deep root re
 replay that acknowledged present note without changing bytes. `scheduled_replay()` calls the
 fixed zero-write native hook in the actual API process; a missing note refuses before the normal
 scheduled producer is called. Original first_contact2/navigation4 and all13+8 outcomes remain.
+
+The version-bound writer keeps recovery copies beside a note it rewrites. Daily's source inventory
+admits such a copy only when its location and generated name match a target that the API acknowledged
+rewriting, and its bytes are that rewrite's recorded before or after version. Any other added,
+changed or missing file still blocks.
+
+The Product offers Resume only after two hours away. The pilot cannot wait that long, so Deep
+Review simulates the absence. First the served page must save the place itself, when it shows the
+note. Then `POST /__native_web_fixture/simulate-absence` makes that saved place three hours older in
+the disposable store, once for each operation. It changes only the times, and it refuses if the
+browser saved no place for that note. The Resume proof names the absence as simulated, with both
+times, and is rejected without that statement. The request guards admit the page's
+`/api/companion/note/opened` call for the note in the page's own address; it is a trace, not a
+budgeted effect.
 
 Native readbacks bind API process, image, resources, UI program, configuration and fixture
 identities at start/before-effect/end. A consumed hook binds a declared mutable target version;

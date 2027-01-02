@@ -14,8 +14,10 @@ from typing import Any
 
 from app.ops.native_web_acceptance import EFFECT_LIMITS, NativeWebRefusal, verify_resources
 from app.ops.native_web_daily import DailyBriefingState
-from app.ops.native_web_fixture import bootstrap_fixture, fixture_readback, prepare_daily_sources
-from app.ops.native_web_runtime import AcknowledgedFixtureState, DailySourceFault, _asset_readback
+from app.ops.native_web_fixture import (
+    INSTANCE_STATE, NOTE_UUID, bootstrap_fixture, fixture_readback, prepare_daily_sources, prepare_instance, simulate_absence,
+)
+from app.ops.native_web_runtime import CAPTURE_ROUTES, AcknowledgedFixtureState, DailySourceFault, _asset_readback
 
 
 def create_native_web_app(manifest: dict[str, Any]) -> Any:
@@ -27,6 +29,7 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
     from app.api.routes import companion
     fixture = bootstrap_fixture(vault, manifest['resource_generation'],
                                 review_queue=companion._MEMORY_CANDIDATE_REVIEW_QUEUE)
+    os.environ.update(prepare_instance(vault, INSTANCE_STATE, channel=manifest['channel']))
     fixture['daily'] = prepare_daily_sources(fixture, manifest['resource_tree'])
     from app.main import app
     baseline = fixture_readback(vault, fixture)
@@ -43,8 +46,10 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
         daily_admitted = None
         if request.method == 'POST' and request.url.path == '/api/companion/briefing/first-contact':
             daily_fault.require_current()
-            daily_admitted = daily_briefing.begin_contact(await request.json())
-        if request.method == 'POST' and request.url.path in {'/api/panel/confirm', '/api/companion/capture'}:
+            # The Product route takes no body; an empty one is its normal request.
+            body = await request.body()
+            daily_admitted = daily_briefing.begin_contact(json.loads(body) if body else {})
+        if request.method == 'POST' and request.url.path in {'/api/panel/confirm', *CAPTURE_ROUTES}:
             admitted = acknowledged.begin_request(request.url.path, await request.json())
         response = await call_next(request)
         if admitted is None and daily_admitted is None or response.status_code != 200:
@@ -123,6 +128,15 @@ def create_native_web_app(manifest: dict[str, Any]) -> Any:
     @app.post('/__native_web_fixture/restore-source', include_in_schema=False)
     def restore_source() -> dict[str, Any]:
         return daily_fault.write(True)
+
+    absences: list[dict[str, Any]] = []
+
+    @app.post('/__native_web_fixture/simulate-absence', include_in_schema=False)
+    def fixed_absence() -> dict[str, Any]:
+        if absences:
+            raise NativeWebRefusal('simulated_absence_replayed')
+        absences.append(simulate_absence(NOTE_UUID))
+        return absences[0]
 
     return app
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -25,6 +25,10 @@ CAPTURE_NOTE_UUID = '59690000-0000-4000-8000-000000000005'
 CAPTURE_NOTE_PATH = 'Inbox/native-web-capture.md'
 SCOPE_ID = 'work'
 CANDIDATE_IDS = tuple('native-web-' + name for name in ('promote', 'reject', 'defer', 'revise'))
+# Shown to the reader, so they are ordinary words and never the candidate id.
+CANDIDATE_TITLES = dict(zip(CANDIDATE_IDS, (
+    'Synthetic memory to keep', 'Synthetic memory to decline', 'Synthetic memory to postpone',
+    'Synthetic memory to reword'), strict=True))
 
 
 def bootstrap_fixture(vault_root: Path, generation: str, *, review_queue: MemoryCandidateReviewQueue) -> dict[str, Any]:
@@ -52,7 +56,7 @@ def bootstrap_fixture(vault_root: Path, generation: str, *, review_queue: Memory
     now = datetime.now(UTC)
     content = ('---\nuuid: ' + NOTE_UUID + '\ntitle: Synthetic native acceptance\n'
                'scope: ' + SCOPE_ID + '\n---\n# Synthetic native acceptance\n'
-               'This source is disposable and belongs to operation generation ' + generation + '.\n')
+               'This source is disposable and belongs to one synthetic acceptance run.\n')
     write_note_relative(NOTE_PATH, content, vault_root=vault_root, writer_identity='synthetic.native-web', create_once=True)
     mutable = []
     from app.vault.paths import get_vault_capture_note_rel
@@ -87,9 +91,11 @@ def bootstrap_fixture(vault_root: Path, generation: str, *, review_queue: Memory
         'time': {'start': now.isoformat(), 'closed': False}, 'space': [], 'protagonists': [],
         'goal': [], 'causation': [], 'parent_episode': None, 'segmentation': 'proposed', 'derived_from': [ref],
     }), vault_root=vault_root, writer_identity='synthetic.native-web', create_once=True)
+    # An inferred semantic memory needs more than one source before the Product
+    # lets a reviewer accept it.
     candidates = {candidate_id: MemoryCandidate(
-        candidate_id=candidate_id, title='Synthetic ' + candidate_id, memory_type=MemoryType.SEMANTIC_MEMORY,
-        source_refs=[ref], derived_from=REVIEW_NOTE_UUID, generated_by='synthetic.native-web',
+        candidate_id=candidate_id, title=CANDIDATE_TITLES[candidate_id], memory_type=MemoryType.SEMANTIC_MEMORY,
+        source_refs=[ref, 'vault://' + NOTE_PATH], derived_from=REVIEW_NOTE_UUID, generated_by='synthetic.native-web',
         scope_id=SCOPE_ID, content='A synthetic proposal awaiting explicit review.',
     ) for candidate_id in CANDIDATE_IDS}
     queue = review_queue
@@ -111,17 +117,71 @@ def bootstrap_fixture(vault_root: Path, generation: str, *, review_queue: Memory
     }
 
 
-def _daily_helper() -> Any:
+def _test_resource(name: str, label: str) -> Any:
     # The helper is an exact-SHA read-only test resource, with Product imports
     # still baked. Missing delivered helper remains a recovery fact.
     from importlib import import_module
     try:
-        helper = import_module('tests.companion_ui.live_daily_briefing')
+        helper = import_module('tests.companion_ui.' + name)
     except ImportError:
-        raise NativeWebRefusal('daily_source_helper_missing') from None
-    if not isinstance(helper.__file__, str) or Path(helper.__file__).resolve() != Path('/app/tests/companion_ui/live_daily_briefing.py'):
-        raise NativeWebRefusal('daily_source_helper_origin_mismatch')
+        raise NativeWebRefusal(label + '_helper_missing') from None
+    if not isinstance(helper.__file__, str) or Path(helper.__file__).resolve() != Path('/app/tests/companion_ui') / (name + '.py'):
+        raise NativeWebRefusal(label + '_helper_origin_mismatch')
     return helper
+
+
+def _daily_helper() -> Any:
+    return _test_resource('live_daily_briefing', 'daily_source')
+
+
+INSTANCE_STATE = Path('/scratch/instance')
+
+
+def instance_environment(state: Path) -> dict[str, str]:
+    """Where the registered instance lives, for the processes that did not register it."""
+    return {'INSTANCE_VAULT_REGISTRY_PATH': str(state / 'instance-state/agentic-pkm/vault-registry.md'),
+            'INSTANCE_OWNERSHIP_ROOT': str(state / 'host-global')}
+
+
+def prepare_instance(vault_root: Path, state: Path, *, channel: str) -> dict[str, str]:
+    """Register the fresh vault, so served pages receive real write permission."""
+    registered = _test_resource('native_web_instance', 'instance').register_instance(vault_root, state, channel=channel)
+    if registered != instance_environment(state):
+        raise RuntimeError('registered_instance_location_changed')
+    return registered
+
+
+SIMULATED_ABSENCE = timedelta(hours=3)
+
+
+def simulate_absence(note_uuid: str) -> dict[str, Any]:
+    """Make the saved place three hours old, in the disposable store only.
+
+    The Product offers Resume after two hours away. The place itself must come
+    from the browser: without one for this note, nothing is created or changed.
+    """
+    import sqlite3
+
+    from app.orientation import leave_point_cursor as cursor
+
+    def earlier(value: str) -> str:
+        return (datetime.fromisoformat(value.replace('Z', '+00:00')) - SIMULATED_ABSENCE).isoformat().replace('+00:00', 'Z')
+
+    database = cursor._db_path()
+    if not database.is_file():
+        raise NativeWebRefusal('browser_leave_point_missing')
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute('SELECT id, payload FROM leave_point_trace_events ORDER BY captured_at DESC, id DESC').fetchall()
+        events = [(row, json.loads(payload)) for row, payload in rows]
+        if not events or events[0][1]['artifact_uuid'] != note_uuid or events[0][1]['source_ref']['kind'] != 'artifact_activation':
+            raise NativeWebRefusal('browser_leave_point_missing')
+        before = events[0][1]['captured_at']
+        for row, event in events:
+            event.update(captured_at=earlier(event['captured_at']), expires_at=earlier(event['expires_at']))
+            connection.execute('UPDATE leave_point_trace_events SET captured_at = ?, payload = ? WHERE id = ?',
+                               (event['captured_at'], json.dumps(event, sort_keys=True), row))
+    return {'simulated': True, 'seconds': int(SIMULATED_ABSENCE.total_seconds()),
+            'captured_at': before, 'moved_to': events[0][1]['captured_at']}
 
 
 def prepare_daily_sources(fixture: dict[str, Any], resource_version: str) -> dict[str, Any]:
@@ -138,6 +198,12 @@ def prepare_daily_sources(fixture: dict[str, Any], resource_version: str) -> dic
     descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'w') as stream:
         json.dump(admission, stream, sort_keys=True)
+    # The briefing writer fences profile ownership with a persistent, empty lock
+    # file. Take that lock once first, so it is part of the frozen inventory
+    # instead of appearing as an unknown file after generation.
+    from app.knowledge.profile_authority_store import ProfileAuthorityStore
+    with ProfileAuthorityStore(root, profile_note_id=None).locked_source_match(REVIEW_NOTE_PATH):
+        pass
     # The original helper's previous-day monthly log must be absent. It runs
     # first at the actual fixture day; native's own normal append follows.
     from app.briefing.config import BRIEFING_TIMEZONE

@@ -18,6 +18,9 @@ from urllib.parse import quote, urljoin, urlparse
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from app.ops.native_web_acceptance import health_proof_valid, isolated_health
+from app.ops.native_web_reports import absence_proof_valid
+from app.ops.native_web_runtime import CAPTURE_ROUTES
 from tests.companion_ui.live_core_flow import (
     Blocked,
     CoreFlow,
@@ -27,6 +30,7 @@ from tests.companion_ui.live_core_flow import (
     native_command,
     native_gateway,
     read_private_json,
+    reports_opened_note,
     validate_capture_ack,
     validate_manifest,
 )
@@ -238,6 +242,7 @@ def _actual_proof(row: dict[str, Any], report: dict[str, Any]) -> bool:
             and native.get("test_resource_version") == report["test_resource_version"]
             and bool(native.get("configuration_hashes"))
             and proof.get("served_sha") == report["expected_sha"]
+            and health_proof_valid(proof.get("health"))
         )
     if name == "a1_overlay_selection_continuity":
         return proof.get("cycles") == 2 and bool(proof.get("selection"))
@@ -246,7 +251,7 @@ def _actual_proof(row: dict[str, Any], report: dict[str, Any]) -> bool:
         restored = proof.get("restored") or {}
         leave = proof.get("runtime_leave_point") or {}
         return (
-            leave.get("status") == "present" and bool(restored)
+            absence_proof_valid(proof) and leave.get("status") == "present" and bool(restored)
             and leave.get("artifact_ref", {}).get("artifact_uuid") == prior.get("artifact_id")
             and leave.get("artifact_ref", {}).get("logical_ref") == prior.get("note_path")
             and all(restored.get(key) == prior.get(key) for key in ("start", "end", "editor_scroll", "reading_scroll"))
@@ -325,6 +330,7 @@ class DeepReview(CoreFlow):
         self.armed: str | None = None
         self.proposal_id: str | None = None
         self.prior_view: dict[str, Any] | None = None
+        self.health_proof: dict[str, Any] | None = None
         self.confirmation: dict[str, Any] | None = None
         self.refused_requests: list[str] = []
         self.actual_proof: dict[str, Any] = {}
@@ -392,6 +398,9 @@ class DeepReview(CoreFlow):
                     return
             route.continue_()
             return
+        if self.identity_ok and reports_opened_note(req):
+            route.continue_()
+            return
         if not self.identity_ok or self.armed is None:
             self._refuse(route, "unarmed_mutation")
             return
@@ -426,7 +435,7 @@ class DeepReview(CoreFlow):
 
     def _effect_target_matches(self, name: str, method: str, path: str, payload: dict[str, Any]) -> bool:
         if name == "capture":
-            return method == "POST" and path == "/api/companion/capture" and set(payload) == {"text"} and payload.get("text") == self.text
+            return method == "POST" and path in CAPTURE_ROUTES and set(payload) == {"text"} and payload.get("text") == self.text
         if name == "queue_review":
             return (
                 method == "POST" and path == "/api/companion/vault-browser/actions/queue-review"
@@ -463,7 +472,14 @@ class DeepReview(CoreFlow):
 
     def native_admission(self) -> None:
         self.channel_gateway_and_health()
-        self._proof(native=self.actual_proof["native"], served_sha=self.d["expected_sha"])
+        self._proof(native=self.actual_proof["native"], served_sha=self.d["expected_sha"], health=self.health_proof)
+
+    def _blocking_health(self, health: dict[str, Any], failed: list[str]) -> list[str] | None:
+        self.health_proof, blocking = isolated_health(health)
+        if self.native_binding is None:
+            return super()._blocking_health(health, failed)
+        # Only the isolated native candidate lacks model access by contract.
+        return blocking or None
 
     def a1_overlay_selection_continuity(self) -> None:
         self._note()
@@ -486,10 +502,17 @@ class DeepReview(CoreFlow):
         # The runtime admits the current artifact pointer; geometry remains
         # the real prior same-browser interaction, never runtime trace state.
         self._need_identity()
-        orientation = self._get(urljoin(self.d["api_url"], "/api/companion/orientation"))
-        leave = orientation.get("leave_point") or {}
-        if leave.get("status") != "present" or not self.prior_view:
+        saved = self._leave_point()
+        if saved.get("status") != "present" or not self.prior_view:
             raise Blocked("current_artifact_and_prior_ephemeral_browser_view_required")
+        # Resume is offered after two hours away. The place is the one that the
+        # browser saved; only its age is simulated, in the disposable store.
+        response = self.page.request.post(urljoin(self.d["api_url"], "/__native_web_fixture/simulate-absence"), timeout=self.d["request_ms"], max_redirects=0)
+        if not response.ok:
+            raise Blocked("simulated_absence_refused")
+        absence = response.json()
+        leave = self._leave_point()
+        assert absence.get("captured_at") == saved.get("captured_at") and leave == {**saved, "captured_at": absence.get("moved_to")}, "simulated_absence_changed_more_than_the_time"
         assert leave.get("artifact_ref", {}).get("artifact_uuid") == self.d["known_note_uuid"], "resume_source_identity_mismatch"
         assert self.prior_view.get("vault_id") == self.d["vault_id"] and self.prior_view.get("local_instance_id") == self.d["local_instance_id"] and self.prior_view.get("artifact_id") == self.d["known_note_uuid"], "ephemeral_view_source_scope_mismatch"
         self._admit_navigation()
@@ -499,18 +522,31 @@ class DeepReview(CoreFlow):
         assert self.page.get_by_test_id("reentry-card").get_attribute("data-reentry-treatment") in {"full_mist", "long_mist"}, "qualified_reentry_rung_required"
         self._admit_navigation()
         resume.click()
-        self.page.get_by_test_id("workspace-note-rendered").wait_for(state="visible")
+        # The prior view was the editor, so Resume opens the editor again.
         self.page.wait_for_function("document.body.dataset.resumePosition === 'restored'")
-        actual = self.page.locator('[data-testid="workspace-note-source-editor"]:visible').first.evaluate("e => ({start:e.selectionStart,end:e.selectionEnd,editor_scroll:e.scrollTop,reading_scroll:e.closest('.note-body').scrollTop})")
+        actual = self.page.locator('[data-testid="workspace-note-source-editor"]:visible').first.evaluate("e => ({mode:e.hidden ? 'read' : 'edit',start:e.selectionStart,end:e.selectionEnd,editor_scroll:e.scrollTop,reading_scroll:e.closest('.note-body').scrollTop})")
         assert actual == {key: self.prior_view[key] for key in actual}, "runtime_admitted_ephemeral_position_not_restored"
-        self._proof(runtime_leave_point=leave, prior_view=self.prior_view, restored=actual)
+        self._proof(runtime_leave_point=leave, absence=absence, prior_view=self.prior_view, restored=actual)
+
+    def _leave_point(self) -> dict[str, Any]:
+        return self._get(urljoin(self.d["api_url"], "/api/companion/orientation")).get("leave_point") or {}
+
+    def _overlay_root(self, overlay: str) -> Any:
+        # A closed drawer only slides off screen and turns inert, which a plain
+        # visibility check still reports as visible.
+        return self.page.locator('[data-overlay-id="' + overlay + '"][data-overlay-focus-trap="true"]:not([inert])')
+
+    def _open_note_details(self) -> None:
+        # The inspector and its actions sit behind a collapsed disclosure in Browse.
+        self.page.get_by_test_id("workspace-left-panel-tab-browse").click()
+        self.page.get_by_test_id("workspace-vault-browser-inspector-toggle").click()
 
     def _open_overlay(self, overlay: str) -> None:
         self.page.locator('[data-intent="map.open"]:visible').first.click()
         if overlay != "map":
             surface = "palette" if overlay == "cmd" else overlay
             self.page.locator('[data-testid="system-map-node"][data-surface-id="' + surface + '"]').click()
-        self.page.locator('[data-overlay-id="' + overlay + '"][data-overlay-focus-trap="true"]').wait_for(state="visible")
+        self._overlay_root(overlay).wait_for(state="visible")
 
     def b4_all_overlay_focus_escape_return(self) -> None:
         self._note()
@@ -519,7 +555,7 @@ class DeepReview(CoreFlow):
             anchor = self.page.locator('[data-intent="map.open"]:visible').first
             anchor.focus()
             self._open_overlay(overlay)
-            root = self.page.locator('[data-overlay-id="' + overlay + '"][data-overlay-focus-trap="true"]')
+            root = self._overlay_root(overlay)
             items = root.locator('a[href]:visible, button:not([disabled]):visible, textarea:not([disabled]):visible, input:not([disabled]):visible, select:not([disabled]):visible, [tabindex]:not([tabindex="-1"]):visible')
             assert items.count() > 0, "overlay_has_no_focusable_controls:" + overlay
             items.last.focus()
@@ -537,9 +573,8 @@ class DeepReview(CoreFlow):
         self._note()
         runtime = self._get(urljoin(self.d["api_url"], "/api/companion/vault/notes"))
         assert any(x.get("path") == self.d["known_note_path"] for x in runtime.get("notes", [])), "synthetic_note_absent_from_actual_vault_list"
-        inspector = self.page.get_by_test_id("vault-browser-note-inspector")
-        if not inspector.count():
-            inspector = self.page.get_by_test_id("workspace-vault-browser-inspector")
+        self._open_note_details()
+        inspector = self.page.get_by_test_id("workspace-vault-browser-inspector")
         inspector.wait_for(state="visible")
         assert self.d["known_note_path"] in inspector.inner_text(), "actual_vault_inspector_missing_selected_note"
         self._proof(note_uuid=self.d["known_note_uuid"], list_count=len(runtime["notes"]), inspector=True)
@@ -562,6 +597,7 @@ class DeepReview(CoreFlow):
         note_uuid = self.d.get("review_note_uuid", self.d["known_note_uuid"])
         self._need_identity()
         self._open_note(self.page, note_path)
+        self._open_note_details()
         self.armed = "queue_review"
         with self.page.expect_response(lambda r: urlparse(r.url).path == "/api/companion/vault-browser/actions/queue-review" and r.request.method == "POST", timeout=self.d["request_ms"]) as received:
             self.page.get_by_test_id("vault-action-queue-review").first.click()
@@ -662,7 +698,7 @@ class DeepReview(CoreFlow):
         self.page.keyboard.press("Control+n")
         self.page.get_by_test_id("capture-input").fill(self.text)
         self.armed = "capture"
-        with self.page.expect_response(lambda r: urlparse(r.url).path == "/api/companion/capture" and r.request.method == "POST", timeout=self.d["request_ms"]) as received:
+        with self.page.expect_response(lambda r: urlparse(r.url).path in CAPTURE_ROUTES and r.request.method == "POST", timeout=self.d["request_ms"]) as received:
             self.page.get_by_test_id("capture-save").click()
         response = received.value
         self.ack = response.json()

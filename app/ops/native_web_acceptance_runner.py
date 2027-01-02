@@ -14,7 +14,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from app.ops.native_web_acceptance import (
-    NativeWebRefusal, WEB_DEADLINE, WEB_SELECTION_HASH, WRAPPERS,
+    NativeWebRefusal, REPORT_DIRECTORY, WEB_DEADLINE, WEB_SELECTION_HASH, WRAPPERS,
     require_result, web_identity,
 )
 from app.ops.pg_acceptance import IMAGE_REPOSITORY, POSTGRES_IMAGE, PgAcceptanceDeadlineExceeded, PgAcceptanceError
@@ -28,6 +28,13 @@ TTS_FILES = (
     'piper/sv_SE-lisa-medium/sv_SE-lisa-medium.onnx.json',
     'kokoro/kokoro-v1.0.int8.onnx', 'kokoro/voices-v1.0.bin',
 )
+# The Product image carries no browser OS libraries, so they come from the host
+# like the browser itself. glibc and the compiler runtime stay the image's own.
+IMAGE_OWNED_LIBRARIES = re.compile(
+    r'(?:ld-linux[^/]*|lib(?:c|m|dl|rt|pthread|resolv|util|anl|gcc_s|stdc\+\+))\.so(?:\.[0-9]+)*')
+# NSS opens these by name at run time, so ldd cannot report them.
+NSS_MODULES = ('libsoftokn3.so', 'libfreebl3.so', 'libfreeblpriv3.so')
+ARTIFACT_BYTES = 128 * 1024 * 1024
 
 
 class NativeWebRunner(PgAcceptanceRunner):
@@ -110,6 +117,31 @@ class NativeWebRunner(PgAcceptanceRunner):
         ))
         return digest
 
+    def _browser_libraries(self, browser: Path) -> dict[str, Path]:
+        """Resolve the installed browser's OS libraries by their loader names."""
+        executables = sorted(browser.glob('*/chrome-headless-shell'))
+        if len(executables) != 1:
+            raise NativeWebRefusal('native_browser_payload_unavailable')
+        libraries: dict[str, Path] = {}
+        for line in _command(['ldd', str(executables[0])]).decode().splitlines():
+            name, separator, target = line.strip().partition(' => ')
+            if not separator:
+                continue  # The kernel vDSO and the loader itself.
+            path = target.rpartition(' (')[0]
+            if not Path(path).is_absolute() or '/' in name:
+                raise NativeWebRefusal('native_browser_libraries_unavailable')
+            if IMAGE_OWNED_LIBRARIES.fullmatch(name) is None:
+                libraries[name] = Path(path).resolve()
+        nss = libraries.get('libnss3.so')
+        if nss is None:
+            raise NativeWebRefusal('native_browser_libraries_unavailable')
+        for name in NSS_MODULES:
+            found = [path for path in (nss.parent / name, nss.parent / 'nss' / name) if path.is_file()]
+            if not found:
+                raise NativeWebRefusal('native_browser_libraries_unavailable')
+            libraries[name] = found[0].resolve()
+        return libraries
+
     def _snapshot_prerequisites(self, manifest: dict[str, Any]) -> None:
         if self.tts_root is None:
             raise NativeWebRefusal('selected_local_tts_unavailable')
@@ -155,6 +187,8 @@ class NativeWebRunner(PgAcceptanceRunner):
             files[name] = self._snapshot_file(source, assets / name)
             if len(files) > 10000:
                 raise NativeWebRefusal('prerequisite_budget_exceeded')
+        for name, source in self._browser_libraries(browser).items():
+            files['lib/' + name] = self._snapshot_file(source, assets / 'lib' / name)
         for name in TTS_FILES:
             files['tts/' + name] = self._snapshot_file(self.tts_root / 'models' / name, assets / 'tts' / name)
         manifest['prerequisites'] = {'files': files, 'playwright': packages['playwright'], 'chromium_revision': '1243',
@@ -207,7 +241,9 @@ class NativeWebRunner(PgAcceptanceRunner):
             or row.get('Config', {}).get('Entrypoint') != ['/usr/bin/env']
             or row.get('Config', {}).get('Cmd') != self._candidate_command
             or {m.get('Source'): m.get('Destination') for m in mounts if m.get('Type') == 'bind'} != expected_mounts
-            or any(m.get('RW') is not False for m in mounts if m.get('Type') == 'bind')
+            # Only the candidate's own evidence directory is writable.
+            or any(m.get('RW') is not (m.get('Destination') == str(REPORT_DIRECTORY))
+                   for m in mounts if m.get('Type') == 'bind')
             or any(m.get('Type') not in {'bind', 'tmpfs'} for m in mounts)):
             raise NativeWebRefusal('service_containment_mismatch')
         db = self._owned('db')
@@ -215,7 +251,32 @@ class NativeWebRunner(PgAcceptanceRunner):
             or db.get('HostConfig', {}).get('PortBindings') or db.get('HostConfig', {}).get('Binds')):
             raise NativeWebRefusal('database_containment_mismatch')
 
-    def _retain_artifacts(self, identifier: str) -> dict[str, Any]:
+    def _read_artifact(self, pilot: str, filename: str) -> bytes | None:
+        # The candidate wrote these names, so no link or special file is followed.
+        try:
+            parent = os.open(self.directory / 'reports' / pilot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise NativeWebRefusal('pilot_artifact_unqualified') from None
+        try:
+            descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise NativeWebRefusal('pilot_artifact_unqualified') from None
+        finally:
+            os.close(parent)
+        with os.fdopen(descriptor, 'rb') as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > ARTIFACT_BYTES:
+                raise NativeWebRefusal('pilot_artifact_unqualified')
+            content = stream.read(ARTIFACT_BYTES + 1)
+        if len(content) > ARTIFACT_BYTES:
+            raise NativeWebRefusal('pilot_artifact_unqualified')
+        return content
+
+    def _retain_artifacts(self) -> dict[str, Any]:
         directory = self.directory.parent.parent / 'native-web-results'
         directory.mkdir(mode=0o700, exist_ok=True)
         info = directory.lstat()
@@ -230,18 +291,15 @@ class NativeWebRunner(PgAcceptanceRunner):
             target.mkdir(mode=0o700)
             hashes: dict[str, str] = {}
             for filename in ('report.json', 'trace.zip', 'junit.xml'):
-                try:
-                    self._docker('cp', identifier + ':/scratch/native-web-reports/' + pilot + '/' + filename, str(target / filename))
-                except PgAcceptanceError:
+                content = self._read_artifact(pilot, filename)
+                if content is None:
                     continue
-                path = target / filename
-                metadata = path.lstat()
-                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 128 * 1024 * 1024:
-                    raise NativeWebRefusal('pilot_artifact_unqualified')
-                path.chmod(0o600)
-                with path.open('rb') as stream:
-                    hashes[filename] = hashlib.file_digest(stream, 'sha256').hexdigest()
+                descriptor = os.open(target / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(descriptor, 'wb') as stream:
+                    stream.write(content)
+                    stream.flush()
                     os.fsync(stream.fileno())
+                hashes[filename] = hashlib.sha256(content).hexdigest()
             artifacts[pilot] = {'directory': str(target), 'files': hashes}
             descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
@@ -287,6 +345,12 @@ class NativeWebRunner(PgAcceptanceRunner):
         mounts = [arg for src, dst in expected_mounts.items() for arg in (
             '--mount', f'type=bind,src={src},dst={dst},readonly',
         )]
+        # Docker cannot copy a file out of a tmpfs, so the evidence needs a place
+        # that outlives the candidate. Cleanup removes it with the directory.
+        reports = self.directory / 'reports'
+        reports.mkdir(mode=0o700)
+        expected_mounts[str(reports)] = str(REPORT_DIRECTORY)
+        mounts += ['--mount', f'type=bind,src={reports},dst={REPORT_DIRECTORY}']
         environment = {
             'PATH': '/usr/local/bin:/usr/bin:/bin', 'PYTHONPATH': '/app:/app/companion-ui/companion-app:/web-assets/python',
             'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUNBUFFERED': '1', 'HOME': '/scratch/home',
@@ -307,7 +371,9 @@ class NativeWebRunner(PgAcceptanceRunner):
         identifier = self._create('tests', [
             '--network', 'container:' + database, '--read-only', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges', '--no-healthcheck', '--workdir', '/app',
-            '--tmpfs', '/tmp:rw,nosuid,nodev,size=1g', '--tmpfs', '/scratch:rw,nosuid,nodev,size=512m',
+            # As in the deployed service, the English voice loads its own library
+            # copy from the temporary directory; Docker's default is noexec.
+            '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=1g', '--tmpfs', '/scratch:rw,nosuid,nodev,size=512m',
             '--tmpfs', '/app/tmp:rw,nosuid,nodev', '--tmpfs', '/app/tmp-test:rw,nosuid,nodev',
             '--tmpfs', '/app/runtime:rw,nosuid,nodev', *mounts,
             '--entrypoint', '/usr/bin/env', self.image, *self._candidate_command,
@@ -316,7 +382,7 @@ class NativeWebRunner(PgAcceptanceRunner):
         try:
             output = self._docker('start', '--attach', identifier, timeout=WEB_DEADLINE).decode()
         except PgAcceptanceDeadlineExceeded:
-            self._retain_artifacts(identifier)
+            self._retain_artifacts()
             raise NativeWebRefusal('web_deadline_exceeded') from None
         except PgAcceptanceError:
             # A finite child refusal is recovered only from this exact owned
@@ -329,7 +395,7 @@ class NativeWebRunner(PgAcceptanceRunner):
         row = self._inspect(identifier)
         if row.get('State', {}).get('Running') is not False:
             raise NativeWebRefusal('wrapper_execution_incomplete')
-        artifacts = self._retain_artifacts(identifier)
+        artifacts = self._retain_artifacts()
         lines = [line for line in output.splitlines() if line.startswith('YGGDRASIL_NATIVE_WEB=')]
         if len(lines) != 1:
             raise NativeWebRefusal('wrapper_execution_incomplete')

@@ -28,6 +28,7 @@ from tests.companion_ui.live_core_flow import (
     CoreFlow,
     _PROBE,
     _origin,
+    reports_opened_note,
 )
 from tests.companion_ui.live_smoke_contract import assert_gateway_identity
 
@@ -253,7 +254,7 @@ def _check_frozen_input(d: dict[str, Any]) -> None:
 
 def _read_json_url(url: str) -> dict[str, Any]:
     try:
-        with urlopen(url, timeout=5) as response:
+        with urlopen(url, timeout=30) as response:
             if response.geturl() != url:
                 raise Blocked("native_observer_redirect_forbidden")
             raw = response.read(1024 * 1024 + 1)
@@ -269,7 +270,36 @@ def _read_json_url(url: str) -> dict[str, Any]:
     return value
 
 
-def _local_fixture_read(d: dict[str, Any]) -> dict[str, Any]:
+PERMANENT_TTS_REASON = "tts_disabled"
+
+
+def recovery_versions(acknowledgements: dict[str, Any]) -> dict[str, set[str]]:
+    """Exact bytes each API-acknowledged rewrite replaced or wrote, by target."""
+    versions: dict[str, set[str]] = {}
+    for effect in acknowledgements.values():
+        for rewrite in (effect, effect.get("regeneration") or {}):
+            if rewrite.get("target"):
+                versions.setdefault(rewrite["target"], set()).update({rewrite["pre_sha256"], rewrite["post_sha256"]})
+    return versions
+
+
+def is_acknowledged_recovery(relative: str, digest: str, versions: dict[str, set[str]]) -> bool:
+    """Recognise the version-bound writer's own recovery copy, and nothing else.
+
+    A rewrite durably keeps displaced and staged bytes beside its target as
+    ``_conflicts/<note> (conflicted copy concurrent-save-...).md.conflict``.
+    """
+    path = PurePosixPath(relative)
+    for target, digests in versions.items():
+        note = PurePosixPath(target)
+        if (path.parent == note.parent / "_conflicts" and digest in digests
+                and re.fullmatch(re.escape(note.stem) + r" \(conflicted copy concurrent-save-[0-9a-f]{32} "
+                                 r"\d{4}-\d{2}-\d{2}T\d{6}Z\)\.md\.conflict", path.name)):
+            return True
+    return False
+
+
+def _local_fixture_read(d: dict[str, Any], acknowledgements: dict[str, Any] | None = None) -> dict[str, Any]:
     # Reuse the already-proved passive restoration checks without a manager or
     # unrelated capture/ASK qualification. The namespace is local to this read.
     code = _PASSIVE_BINDING.replace("p=json.load(sys.stdin)", "p=admitted_values")
@@ -291,6 +321,7 @@ def _local_fixture_read(d: dict[str, Any]) -> dict[str, Any]:
         raise Blocked("fixture_day_changed")
     context = VaultContext(status="selected", active_vault_id=d["vault_id"], active_vault_path=str(root))
     target = briefing_note_path(vault_context=context, for_date=date.fromisoformat(d["date"]))
+    recoveries = recovery_versions(acknowledgements or {})
     actual = {}
     count = 0
     for path in root.rglob("*"):
@@ -301,7 +332,9 @@ def _local_fixture_read(d: dict[str, Any]) -> dict[str, Any]:
             raw = path.read_bytes()
             if len(raw) > 2 * 1024 * 1024:
                 raise Blocked("synthetic_fixture_file_unbounded")
-            actual[path.relative_to(root).as_posix()] = _hash(raw)
+            relative, digest = path.relative_to(root).as_posix(), _hash(raw)
+            if not is_acknowledged_recovery(relative, digest, recoveries):
+                actual[relative] = digest
     if actual != d["source_files"]:
         raise Blocked("synthetic_source_inventory_changed")
     note = load_briefing(vault_context=context, for_date=date.fromisoformat(d["date"]))
@@ -395,7 +428,7 @@ def native_probe(d: dict[str, Any], action: str = "read") -> dict[str, Any]:
     expected_sources = d["source_files"]
     if observed.get("daily_source_versions") != expected_sources:
         raise Blocked("actual_native_source_versions_changed")
-    state = _local_fixture_read(d)
+    state = _local_fixture_read(d, observed.get("daily_source_acknowledgements"))
     selected = {tuple(x) for x in observed["identity"].get("selected_tts", [])}
     for language in ("sv-SE", "en-US"):
         route = state["tts_routes"].get(language) or {}
@@ -464,7 +497,9 @@ def validate_audio(plan: dict[str, Any], synthesis: dict[str, Any], routes: dict
         raise AssertionError("mixed_sv_en_segments_required")
     for segment in segments:
         route = routes.get(segment.get("language")) or {}
-        if (segment.get("provider") not in {"piper", "kokoro"} or segment.get("provider_available") is not True
+        # The served plan names each sentence's voice, not its availability (see
+        # LOCAL_FIRST_TTS_CONTRACT.md); the selected route below proves that.
+        if (segment.get("provider") not in {"piper", "kokoro"} or segment.get("provider_available", True) is not True
                 or any(segment.get(k) != route.get(k) for k in ("provider", "voice_id"))
                 or route.get("available") is not True):
             raise AssertionError("selected_segment_route_not_proven")
@@ -671,6 +706,9 @@ class DailyBriefingFlow(CoreFlow):
                     route.abort("blockedbyclient")
                     return
                 self.navigation_target = None
+            route.continue_()
+            return
+        if reports_opened_note(r):
             route.continue_()
             return
         action = {"/api/companion/tts/plan": "tts_plan", "/api/companion/tts/synthesize": "tts_synthesis"}.get(urlparse(r.url).path)
@@ -1004,9 +1042,11 @@ class DailyBriefingFlow(CoreFlow):
     def text_only_degradation(self) -> None:
         # Restore before browser-only injection. The synthetic 503 is explicitly
         # separate from backend/provider evidence and forwards no TTS mutation.
+        # It carries the Product's own permanent reason: the affordance keeps
+        # Listen enabled for a retry after any reason it does not know.
         self.fixture_restored()
         self._navigate()
-        self.page.route("**/api/companion/tts/plan", lambda route: route.fulfill(status=503, content_type="application/json", body='{"detail":{"reason":"Local audio is unavailable. Read the briefing below."}}'))
+        self.page.route("**/api/companion/tts/plan", lambda route: route.fulfill(status=503, content_type="application/json", body=json.dumps({"detail": {"reason": PERMANENT_TTS_REASON}})))
         button = self.page.get_by_test_id("briefing-listen")
         if not button.is_enabled():
             # Existing actual route absence is honest text-only, but cannot
@@ -1273,14 +1313,16 @@ def prepare_sources(*, vault_context: Any, for_date: Any, run_id: str, marker_pa
         raise ValueError("synthetic_fixture_not_admitted")
     token = str(uuid5(NAMESPACE_URL, "daily-briefing-test:" + run_id))
     system = get_vault_system_dir_rel(root)
-    reference = "Synthetic/" + run_id + ".md"
+    reference = "Synthetic/native-web-daily.md"  # Shown in lists; no identifier.
     paths = [reference, f"{system}/commitments/c-{token}.md", f"{system}/moments/{token}.md",
              f"episodes/ep-{token}.md", f"{system}/receipts/moments-{run_id}.jsonl"]
     receipt_day = for_date - timedelta(days=1)
     paths.append(f"{system}/receipts/decisions/decisions-{receipt_day.strftime('%Y%m')}.jsonl")
     if any((root / x).exists() for x in paths):
         raise ValueError("synthetic_source_target_exists")
-    text = "I dag ska jag läsa den här anteckningen. We will review the synthetic decision today. Synthetic run " + run_id + "."
+    # Read aloud and shown to the reader: the run stays bound through the note's
+    # uuid, never through an identifier in the prose.
+    text = "I dag ska jag läsa den här anteckningen. We will review the synthetic decision today."
     write_note_relative(reference, f"---\nuuid: {token}\nsynthetic: true\n---\n{text}\n", vault_root=root)
     persist_commitment(CommitmentRecord(commitment_id="c-" + token, commitment_kind="next_action",
                                        state="next", target_ref=reference, summary=text), vault_context=vault_context)

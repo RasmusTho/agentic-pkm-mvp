@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import copy
+import importlib
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from types import SimpleNamespace
@@ -44,11 +47,13 @@ def _reports(binding=None):
     ack = {'status': 'executed', 'outcome': 'success', 'receipt': {'receipt_id': 'test-receipt'}}
     capture = {'outcome': 'written', 'trace_id': 'test-capture'}
     proofs = {
-        'native_admission': {'native': native, 'served_sha': binding['source_sha']},
+        'native_admission': {'native': native, 'served_sha': binding['source_sha'],
+            'health': {'full_health': False, 'without_model_access': ['embedding_index', 'llm_access', 'llm_task_routes']}},
         'a1_overlay_selection_continuity': {'cycles': 2, 'selection': {'start': 1}},
         'a1_runtime_resume_position': {'prior_view': {'artifact_id': 'test', 'note_path': 'note.md', 'start': 1, 'end': 2, 'editor_scroll': 3, 'reading_scroll': 4},
             'restored': {'start': 1, 'end': 2, 'editor_scroll': 3, 'reading_scroll': 4},
-            'runtime_leave_point': {'status': 'present', 'artifact_ref': {'artifact_uuid': 'test', 'logical_ref': 'note.md'}}},
+            'absence': {'simulated': True, 'seconds': 10800, 'captured_at': '2027-01-01T12:00:00Z', 'moved_to': '2027-01-01T09:00:00Z'},
+            'runtime_leave_point': {'status': 'present', 'captured_at': '2027-01-01T09:00:00Z', 'source_ref': {'kind': 'artifact_activation'}, 'artifact_ref': {'artifact_uuid': 'test', 'logical_ref': 'note.md'}}},
         'b4_all_overlay_focus_escape_return': {'overlays': {k: {'focus_trap': True, 'escape': True, 'focus_return': True} for k in ('cmd', 'capture', 'receipts', 'settings', 'memory', 'map')}},
         'populated_vault_list_and_inspector': {'note_uuid': 'test', 'list_count': 1, 'inspector': True},
         'populated_governed_apply_exact_receipt': {'confirmation': ack, 'exact_persisted_readback': True, 'receipt_history': True},
@@ -167,30 +172,13 @@ class WebBoundary(DockerBoundary):
             if self.fault == 'missing_scenario':
                 result['pilots']['deep-review']['scenarios'].pop()
                 result['report_hash'] = web.hash_json(result['pilots'])
+            for mount in row.get('Mounts', []):
+                if mount['Destination'] == str(web.REPORT_DIRECTORY):
+                    self._write_artifacts(Path(mount['Source']))
             return ('YGGDRASIL_NATIVE_WEB=' + json.dumps(result)).encode()
         if arguments[0] == 'cp':
-            self.commands.append((arguments, timeout))
-            pilot, filename = arguments[1].split('/')[-2:]
-            target = Path(arguments[-1])
-            if self.fault == 'artifacts_text' and filename != 'report.json':
-                target.write_text('actual transport artifact')
-                return b''
-            if filename == 'report.json':
-                target.write_text(json.dumps(self.pilots[pilot]))
-            elif filename == 'junit.xml':
-                suite = ET.Element('testsuite')
-                for name in web.SCENARIOS[pilot]:
-                    ET.SubElement(suite, 'testcase', name=name)
-                if self.fault == 'junit_foreign':
-                    suite[0].set('name', 'unrelated_test')
-                ET.ElementTree(suite).write(target, encoding='utf-8')
-            else:
-                events = [{'type': 'context-options'}]
-                for i in range(len(web.SCENARIOS[pilot])):
-                    events.extend([{'type': 'before', 'callId': str(i), 'params': {'url': web.UI_URL}}, {'type': 'after', 'callId': str(i)}])
-                with zipfile.ZipFile(target, 'w') as trace:
-                    trace.writestr('test.trace', '\n'.join(json.dumps(x) for x in events))
-            return b''
+            # Docker refuses this for a path on a tmpfs, running or stopped.
+            raise pg.PgAcceptanceError()
         if arguments[0] == 'rm' and self.fault == 'cleanup':
             raise pg.PgAcceptanceError()
         output = super().command(*arguments, timeout=timeout)
@@ -205,7 +193,41 @@ class WebBoundary(DockerBoundary):
             if name.endswith('-tests'):
                 self.containers[name]['Config']['Entrypoint'] = ['/usr/bin/env']
                 self.containers[name]['Config']['Cmd'] = list(arguments[arguments.index(self.runner.image) + 1:])
+                # As Docker reports it: writable unless the mount says readonly.
+                options = [arguments[i + 1].split(',') for i, value in enumerate(arguments) if value == '--mount']
+                for mount, option in zip(self.containers[name]['Mounts'], options, strict=True):
+                    mount['RW'] = 'readonly' not in option or self.fault == 'writable_source'
         return output
+
+    def _write_artifacts(self, reports: Path) -> None:
+        """The candidate's own evidence files, through its one writable mount."""
+        for pilot, report in self.pilots.items():
+            output = reports / pilot
+            output.mkdir()
+            (output / 'caller-junit.xml').write_text('not evidence')
+            (output / 'report.json').write_text(json.dumps(report))
+            if self.fault == 'artifacts_text':
+                for name in ('junit.xml', 'trace.zip'):
+                    (output / name).write_text('actual transport artifact')
+                continue
+            suite = ET.Element('testsuite')
+            for name in web.SCENARIOS[pilot]:
+                ET.SubElement(suite, 'testcase', name=name)
+            if self.fault == 'junit_foreign':
+                suite[0].set('name', 'unrelated_test')
+            ET.ElementTree(suite).write(output / 'junit.xml', encoding='utf-8')
+            events = [{'type': 'context-options'}]
+            for i in range(len(web.SCENARIOS[pilot])):
+                events.extend([{'type': 'before', 'callId': str(i), 'params': {'url': web.UI_URL}}, {'type': 'after', 'callId': str(i)}])
+            with zipfile.ZipFile(output / 'trace.zip', 'w') as trace:
+                trace.writestr('test.trace', '\n'.join(json.dumps(x) for x in events))
+            if self.fault == 'artifact_missing':
+                (output / 'trace.zip').unlink()
+            if self.fault == 'artifact_link':
+                (output / 'trace.zip').rename(reports / 'elsewhere.zip')
+                (output / 'trace.zip').symlink_to(reports / 'elsewhere.zip')
+            if self.fault == 'artifact_large':
+                os.truncate(output / 'trace.zip', runners.ARTIFACT_BYTES + 1)
 
 
 def _consumer_result():
@@ -301,6 +323,16 @@ def test_mandatory_consumer_requires_each_source_and_derived_version(effect, rec
         web.require_result(result, identity, manifest)
 
 
+def _ldd(system, *extra):
+    return '\n'.join([
+        '\tlinux-vdso.so.1 (0x00007ffd)',
+        f'\tlibnss3.so => {system}/libnss3.so (0x00007f01)',
+        f'\tlibnspr4.so => {system}/libnspr4.so (0x00007f02)',
+        '\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f03)',
+        '\tlibgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f04)',
+        '\t/lib64/ld-linux-x86-64.so.2 (0x00007f05)', *extra]).encode()
+
+
 def _runner(tmp_path, monkeypatch, *, wrappers=True):
     root, _sha = _repository(tmp_path)
     for selector in web.WRAPPERS if wrappers else ():
@@ -328,7 +360,7 @@ def _runner(tmp_path, monkeypatch, *, wrappers=True):
         metadata = packages / f'{package}-{version}.dist-info/METADATA'
         metadata.parent.mkdir()
         metadata.write_text(f'Version: {version}\n')
-    browser = native / 'browsers/chromium_headless_shell-1243/chrome-linux/headless_shell'
+    browser = native / 'browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell'
     browser.parent.mkdir(parents=True)
     browser.write_text('qualified source binary fixture')
     browser.chmod(0o755)
@@ -337,11 +369,22 @@ def _runner(tmp_path, monkeypatch, *, wrappers=True):
         path = tts / 'models' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('already selected model fixture')
+    system = tmp_path / 'os-libraries'
+    system.mkdir()
+    for name in ('libnss3.so', 'libnspr4.so', *runners.NSS_MODULES):
+        (system / name).write_text('host-qualified library fixture')
     monkeypatch.setattr(runners, 'BROWSER_RUNTIME', native)
-    monkeypatch.setattr(runners, '_command', lambda _argv: json.dumps({
-        'platform': 'linux', 'machine': 'x86_64', 'python_abi': 'cpython-312-x86_64-linux-gnu',
-        'python_minor': [3, 12], 'prefix': str(native), 'playwright': '1.63.0',
-    }).encode())
+
+    def command(argv):
+        if argv[0] == 'ldd':
+            assert argv == ['ldd', str(browser)]
+            return _ldd(system)
+        return json.dumps({
+            'platform': 'linux', 'machine': 'x86_64', 'python_abi': 'cpython-312-x86_64-linux-gnu',
+            'python_minor': [3, 12], 'prefix': str(native), 'playwright': '1.63.0',
+        }).encode()
+
+    monkeypatch.setattr(runners, '_command', command)
     runner = runners.NativeWebRunner(root, tmp_path / 'journal', sha=sha, digest=DIGEST,
                                     channel='test', operation_id=str(uuid4()), tts_root=tts)
     boundary = WebBoundary(runner)
@@ -375,10 +418,17 @@ def test_fixed_native_entrypoint_owns_actual_product_service(tmp_path, monkeypat
     assert create[create.index('--network') + 1].startswith('container:')
     assert ('python', '-m', 'app.ops.native_web_acceptance') == create[-5:-2]
     assert create[-2:] == ('--manifest', '/native-web-manifest.json')
+    assert '/tmp:rw,exec,nosuid,nodev,size=1g' in create
     assert '-i' in create and '--read-only' in create and 'foreign-secret' not in json.dumps(commands)
     assert all('/app/app' not in value and 'docker.sock' not in value and '/existing-models' not in value
                for value in create if value.startswith('type=bind'))
-    assert result['artifacts']['daily-briefing']['files'].keys() == {'report.json', 'trace.zip', 'junit.xml'}
+    for pilot, artifacts in result['artifacts'].items():
+        assert artifacts['files'].keys() == {'report.json', 'trace.zip', 'junit.xml'}
+        assert {path.name for path in Path(artifacts['directory']).iterdir()} == set(artifacts['files'])
+        assert json.loads((Path(artifacts['directory']) / 'report.json').read_text()) == result['pilots'][pilot]
+    writable = [value for value in create if value.startswith('type=bind') and not value.endswith(',readonly')]
+    assert [value.split(',dst=')[1] for value in writable] == ['/scratch/native-web-reports']
+    assert not runner.directory.exists()
     assert journal.read().pg_acceptance == _result(plan.revision, 'test', operation)
     for lock, wrong_operation in ((None, operation), (123, str(uuid4()))):
         effects.lock_fd = lock
@@ -452,11 +502,11 @@ def test_api_process_bootstrap_uses_canonical_producers(tmp_path, monkeypatch):
     generate_daily(daily_monitor, effects)
     effects['deep-review']['capture'] = 1
     observer.grant('capture')
-    admitted = observer.begin_request('/api/companion/capture', {'text': 'Synthetic guarded capture.'})
+    admitted = observer.begin_request('/api/companion/capture/compatibility', {'text': 'Synthetic guarded capture.'})
     monkeypatch.setattr(capture, 'INDEX_OUTBOX_PATH', tmp_path / 'index-outbox.jsonl')
     request = Request({'type': 'http', 'method': 'POST', 'path': '/api/companion/capture', 'headers': []})
     acknowledgement = capture.capture_to_inbox(capture.CaptureRequest(text='Synthetic guarded capture.'), request)
-    observer.observe('/api/companion/capture', acknowledgement.model_dump(mode='json'), admitted)
+    observer.observe('/api/companion/capture/compatibility', acknowledgement.model_dump(mode='json'), admitted)
     observer.require_current(fixture.fixture_readback(tmp_path / 'vault', produced)['mutable_readback'])
     daily_monitor.require_current()
     effects['daily-briefing']['degrade_source'] = 1
@@ -516,6 +566,148 @@ def _require_actual_serving_queue(app, producing_queue, candidate_ids, monkeypat
     assert payload['pending_count'] == len(candidate_ids)
     assert {row['candidate_id'] for row in payload['candidates']} == set(candidate_ids)
     assert len(observed) == 1 and observed[0] is producing_queue, 'serving_api_queue_heap_mismatch'
+
+
+def test_browser_os_libraries_are_host_bound_and_image_libc_is_kept(tmp_path, monkeypatch):
+    runner, _boundary = _runner(tmp_path, monkeypatch)
+    libraries = set()
+    check = runner._check_prerequisites
+
+    def observe(manifest):
+        libraries.update(name for name in manifest['prerequisites']['files'] if name.startswith('lib/'))
+        return check(manifest)
+
+    monkeypatch.setattr(runner, '_check_prerequisites', observe)
+    assert runner.verify()['result'] == 'passed'
+    # The dynamically opened NSS modules are invisible to ldd but required.
+    assert libraries == {'lib/' + name for name in ('libnss3.so', 'libnspr4.so', *runners.NSS_MODULES)}
+
+
+@pytest.mark.parametrize('fault', ['not_found', 'nss_module_missing', 'browser_missing'])
+def test_unresolved_browser_os_library_refuses(tmp_path, monkeypatch, fault):
+    runner, _boundary = _runner(tmp_path, monkeypatch)
+    browser = runners.BROWSER_RUNTIME / 'browsers/chromium_headless_shell-1243'
+    system = tmp_path / 'os-libraries'
+    if fault == 'not_found':
+        monkeypatch.setattr(runners, '_command', lambda _argv: _ldd(system, '\tlibatk-1.0.so.0 => not found'))
+    elif fault == 'nss_module_missing':
+        (system / 'libsoftokn3.so').unlink()
+    else:
+        (browser / 'chrome-headless-shell-linux64/chrome-headless-shell').unlink()
+    with pytest.raises(web.NativeWebRefusal, match='native_browser_(libraries|payload)_unavailable'):
+        runner._browser_libraries(browser)
+
+
+def test_module_entrypoint_reports_the_named_runtime_refusal(tmp_path):
+    # Actual `python -m` execution. Imported modules raise the imported class,
+    # so catching a separate `__main__` copy would hide every specific reason.
+    # Only the first imported boundary is replaced, because /app exists only in
+    # the Product image.
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({**web.web_identity('a' * 40, DIGEST, 'test', str(uuid4())),
+                                    'resource_generation': str(uuid4())}))
+    (tmp_path / 'sitecustomize.py').write_text(
+        'from app.ops import pg_acceptance\n'
+        'def refuse(*_args, **_kwargs):\n'
+        '    from app.ops.native_web_acceptance import NativeWebRefusal\n'
+        '    raise NativeWebRefusal("actual_browser_launch_unavailable")\n'
+        'pg_acceptance.verify_resources = refuse\n')
+    root = Path(web.__file__).resolve().parents[2]
+    completed = subprocess.run([sys.executable, '-m', 'app.ops.native_web_acceptance', '--manifest', str(manifest)],
+                               cwd=root, env={**os.environ, 'PYTHONPATH': f'{tmp_path}:{root}'},
+                               capture_output=True, text=True, timeout=120)
+    line = next(line for line in completed.stdout.splitlines() if line.startswith('YGGDRASIL_NATIVE_WEB='))
+    assert json.loads(line.split('=', 1)[1])['reason'] == 'actual_browser_launch_unavailable', completed.stderr
+
+
+def test_service_readiness_allows_the_complete_identity_readback(monkeypatch):
+    from app.ops import native_web_runtime as runtime
+    observed = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def slow_identity(url, timeout):
+        observed.append(timeout)
+        if timeout < 5:  # Measured 3-4 s on the qualified TEST host.
+            raise TimeoutError
+        return Response()
+
+    monkeypatch.setattr(runtime, 'urlopen', slow_identity)
+    monkeypatch.setattr(runtime.time, 'sleep', lambda _seconds: None)
+    runtime._wait_service('http://127.0.0.1:8000/__native_web_identity', SimpleNamespace(poll=lambda: None))
+    assert observed == [runtime.READBACK_TIMEOUT]
+    clock = iter(range(0, 10_000, 50))
+    monkeypatch.setattr(runtime.time, 'monotonic', lambda: next(clock))
+    monkeypatch.setattr(runtime, 'urlopen', lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError()))
+    with pytest.raises(web.NativeWebRefusal, match='actual_product_service_unavailable'):
+        runtime._wait_service('http://127.0.0.1:8000/never', SimpleNamespace(poll=lambda: None))
+
+
+def test_qualification_starts_the_ui_and_pilots_with_their_deployed_inputs(monkeypatch):
+    from contextlib import contextmanager
+    from app.ops import native_web_runtime as runtime
+
+    services = []
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/inherited/lib')
+    monkeypatch.setattr(runtime, '_asset_readback', lambda _manifest: {})
+    monkeypatch.setattr(runtime.subprocess, 'run', lambda *args, **kwargs: None)
+
+    @contextmanager
+    def calendar():
+        yield {}
+
+    @contextmanager
+    def service(command, environment):
+        services.append((command, environment))
+        yield SimpleNamespace(poll=lambda: 1)
+
+    monkeypatch.setattr(runtime, '_caldav', calendar)
+    monkeypatch.setattr(runtime, '_service', service)
+    with pytest.raises(web.NativeWebRefusal, match='actual_product_service_unavailable'):
+        runtime.qualify({})
+    root = Path(web.__file__).resolve().parents[2]
+    compose = (root / 'docker-compose.test.yml').read_text()
+    ui = services[1][1]
+    for name in ('COMPANION_API_TIMEOUT_SECONDS', 'COMPANION_CAPTURE_TIMEOUT_SECONDS'):
+        assert name in compose and ui[name] == runtime.UI_TIMEOUTS[name]
+    assert 'COMPANION_API_TIMEOUT_SECONDS: "' + ui['COMPANION_API_TIMEOUT_SECONDS'] + '"' in compose
+    # The browser's host libraries never reach either Product process. The test
+    # host may have its own library path, so only that value may be inherited.
+    assert all(environment.get('LD_LIBRARY_PATH') == '/inherited/lib' for _command, environment in services)
+    # Each wrapper's own opt-in gate is the one the runtime opens.
+    for pilot, wrapper in zip(runtime.PILOT_ORDER, web.WRAPPERS, strict=True):
+        gate = f'os.environ.get("{runtime.PILOT_OPT_IN[pilot]}") != "1"'
+        assert gate in (root / wrapper.split('::')[0]).read_text()
+
+
+def test_the_products_worker_runs_on_the_registered_vault_and_must_stay_alive(monkeypatch):
+    from contextlib import contextmanager
+    from app.ops import native_web_runtime as runtime
+    from app.ops.native_web_fixture import INSTANCE_STATE, instance_environment
+
+    events = []
+    alive, stopped = SimpleNamespace(pid=7, poll=lambda: None), SimpleNamespace(poll=lambda: 1)
+
+    @contextmanager
+    def service(command, environment):
+        events.append((command[1:], environment))
+        yield alive
+
+    monkeypatch.setattr(runtime, '_wait_service', lambda url, process: events.append((url, process)))
+    monkeypatch.setattr(runtime, '_service', service)
+    with runtime._worker(alive, {'DATABASE_URL': 'disposable'}) as worker:
+        assert worker is alive
+    # The API child registers the vault, so the worker waits for it first.
+    assert events == [(web.API_URL + '/__native_web_identity', alive),
+                      (['-m', 'app.cli.outbox_worker'], {'DATABASE_URL': 'disposable', **instance_environment(INSTANCE_STATE)})]
+    monkeypatch.setattr(runtime, '_get_json', lambda _url: pytest.fail('read back after a service stopped'))
+    with pytest.raises(web.NativeWebRefusal, match='actual_product_service_stopped'):
+        runtime._observations({}, alive, alive, stopped)
 
 
 def test_qualification_starts_only_fixed_api_composition(monkeypatch):
@@ -580,6 +772,46 @@ def test_required_identity_and_integrations_cannot_false_green(tmp_path, monkeyp
                                   calendar_path='/calendar/', scope='work'))
         assert len(rows) == 1 and rows[0].etag == source['calendar_etag'].strip('"')
         assert rows[0].uid == source['calendar_uid'] and source['report_count'] == 1
+
+
+def test_index_exemption_matches_the_real_health_check(monkeypatch):
+    # The exemption is a literal; the Product's own check must still produce it.
+    # `app.cli.health` the attribute is a Click group; the checks live in the module.
+    health = importlib.import_module('app.cli.health')
+    from app.index import doctor
+    from app.model_access.executor_network_policy import ExecutorNetworkConfigurationError
+    def unconfigured():
+        raise ExecutorNetworkConfigurationError('path_configuration_missing')
+    monkeypatch.setattr(doctor, 'diagnose_index', unconfigured)
+    row = {**health._check_embedding_index(), 'required': True}
+    payload = {'ok': False, 'checks': {'embedding_index': row}, 'runtime': {'db': {'ok': True}, 'worker': {'ok': True}}}
+    assert web.isolated_health(payload) == ({'full_health': False, 'without_model_access': ['embedding_index']}, [])
+    monkeypatch.setattr(doctor, 'diagnose_index', lambda: {'rebuild_required': True})
+    payload['checks']['embedding_index'] = {**health._check_embedding_index(), 'required': True}
+    assert web.isolated_health(payload)[1] == ['embedding_index']
+    assert web.isolated_health({'ok': False})[1] == ['runtime.db', 'runtime.worker']
+
+
+@pytest.mark.parametrize(('fault', 'reason'), [
+    ('artifact_missing', 'pilot_artifacts_incomplete'), ('artifact_link', 'pilot_artifact_unqualified'),
+    ('artifact_large', 'pilot_artifact_unqualified'), ('writable_source', 'service_containment_mismatch')])
+def test_evidence_directory_admits_only_complete_regular_files(tmp_path, monkeypatch, fault, reason):
+    runner, boundary = _runner(tmp_path, monkeypatch)
+    boundary.fault = fault
+    result = runner.verify()
+    assert (result['result'], result['reason'], result['cleanup']) == ('refused', reason, 'confirmed')
+    assert not boundary.containers and not runner.directory.exists()
+
+
+@pytest.mark.parametrize('health', [None, {'full_health': True, 'without_model_access': ['llm_access']},
+                                    {'full_health': False, 'without_model_access': ['db']}])
+def test_host_consumer_refuses_an_admission_that_hides_missing_health(health):
+    from app.ops.native_web_reports import _deep_proof
+    report = _reports()['deep-review']
+    row = report['scenarios'][0]
+    assert row['id'] == 'native_admission' and _deep_proof(row, report)
+    row['proof']['health'] = health
+    assert not _deep_proof(row, report)
 
 
 @pytest.mark.parametrize('fault', ['interrupt', 'cleanup', 'foreign'])

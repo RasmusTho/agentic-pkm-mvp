@@ -1,6 +1,7 @@
 """Admit the two original finite pilot reports and their actual artifacts."""
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +10,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
-from app.ops.native_web_acceptance import CONTEXT_PATH, REPORT_DIRECTORY, EFFECT_LIMITS, NativeWebRefusal, SCENARIOS, WRAPPER_FOR_PILOT, hash_json
+from app.ops.native_web_acceptance import CONTEXT_PATH, REPORT_DIRECTORY, EFFECT_LIMITS, NativeWebRefusal, SCENARIOS, WRAPPER_FOR_PILOT, hash_json, health_proof_valid
+from app.ops.native_web_fixture import SIMULATED_ABSENCE
 
 
 def report_binding(manifest: dict[str, Any], start: dict[str, Any]) -> dict[str, Any]:
@@ -37,6 +39,18 @@ def pilot_manifest(pilot: str, binding: dict[str, Any]) -> dict[str, Any]:
             'report_binding': {key: value for key, value in binding.items() if key != 'manifest_sha256'}}
 
 
+def absence_proof_valid(proof: dict[str, Any]) -> bool:
+    """The Resume proof names the simulated absence and the place that the browser saved before it."""
+    absence, leave = (proof.get(key) or {} for key in ('absence', 'runtime_leave_point'))
+    try:
+        saved, moved = (datetime.fromisoformat(absence[key].replace('Z', '+00:00')) for key in ('captured_at', 'moved_to'))
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+    return (absence.get('simulated') is True and absence.get('seconds') == SIMULATED_ABSENCE.total_seconds()
+            and saved - moved == SIMULATED_ABSENCE and leave.get('captured_at') == absence['moved_to']
+            and leave.get('source_ref', {}).get('kind') == 'artifact_activation')
+
+
 def _deep_proof(row: dict[str, Any], report: dict[str, Any]) -> bool:
     proof = row.get('proof')
     if not isinstance(proof, dict) or proof.get('source') != 'served_product':
@@ -48,12 +62,13 @@ def _deep_proof(row: dict[str, Any], report: dict[str, Any]) -> bool:
                 'native_lock_verified', 'first_contact_navigation_safe'))
                 and native.get('image_digest') == report['expected_image_digest']
                 and native.get('test_resource_version') == report['test_resource_version']
-                and bool(native.get('configuration_hashes')) and proof.get('served_sha') == report['expected_sha'])
+                and bool(native.get('configuration_hashes')) and proof.get('served_sha') == report['expected_sha']
+                and health_proof_valid(proof.get('health')))
     if name == 'a1_overlay_selection_continuity':
         return proof.get('cycles') == 2 and bool(proof.get('selection'))
     if name == 'a1_runtime_resume_position':
         prior, restored, leave = (proof.get(key) or {} for key in ('prior_view', 'restored', 'runtime_leave_point'))
-        return (leave.get('status') == 'present' and bool(restored)
+        return (absence_proof_valid(proof) and leave.get('status') == 'present' and bool(restored)
                 and leave.get('artifact_ref', {}).get('artifact_uuid') == prior.get('artifact_id')
                 and leave.get('artifact_ref', {}).get('logical_ref') == prior.get('note_path')
                 and all(restored.get(k) == prior.get(k) for k in ('start', 'end', 'editor_scroll', 'reading_scroll')))

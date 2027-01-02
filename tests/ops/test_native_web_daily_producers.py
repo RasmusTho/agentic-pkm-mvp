@@ -32,6 +32,7 @@ def actual_api(tmp_path, monkeypatch):
     monkeypatch.delenv('DATABASE_URL', raising=False)
     monkeypatch.delenv('DB_DSN', raising=False)
     monkeypatch.setenv('INDEX_OUTBOX_PATH', str(tmp_path / 'index-outbox.jsonl'))
+    monkeypatch.setenv('LEAVE_POINT_TRACE_DB', str(tmp_path / 'leave-point.sqlite3'))
     monkeypatch.setenv('PANEL_STAGING_DB_PATH', str(tmp_path / 'panel.sqlite3'))
     monkeypatch.setattr(manager, '_GLOBAL_MANAGER', None)
     monkeypatch.setattr(DEFAULT_WRITE_GUARD, 'snapshot_fn', lambda: {'state': 'healthy'})
@@ -46,7 +47,14 @@ def actual_api(tmp_path, monkeypatch):
     monkeypatch.setattr(app, 'user_middleware', list(app.user_middleware))
     monkeypatch.setattr(app, 'middleware_stack', None)
     original_path = composition.Path
-    monkeypatch.setattr(composition, 'Path', lambda value: vault if str(value) == '/scratch/vault' else original_path(value))
+    scratch = {'/scratch/vault': vault}
+    monkeypatch.setattr(composition, 'INSTANCE_STATE', tmp_path / 'instance')
+    monkeypatch.setattr(composition, 'Path', lambda value: scratch.get(str(value)) or original_path(value))
+    for name in ('INSTANCE_VAULT_REGISTRY_PATH', 'INSTANCE_OWNERSHIP_ROOT'):
+        monkeypatch.setenv(name, '')  # Recorded, so what the composition exports is undone.
+        monkeypatch.delenv(name)
+    from tests.companion_ui.native_web_instance import register_instance
+    monkeypatch.setattr(composition, 'prepare_instance', register_instance)
     monkeypatch.setattr(fixture, '_daily_helper', lambda: native_daily_source_reference)
     # Only unavailable native boundary preconditions are substituted locally.
     # Normal API routes, source readers, writers, guards and receipts are real.
@@ -58,7 +66,7 @@ def actual_api(tmp_path, monkeypatch):
     monkeypatch.setattr(providers, 'resolve_voice', lambda _config, language: SimpleNamespace(available=True,
         language=language, provider='piper' if language == 'sv-SE' else 'kokoro',
         voice_id='sv_SE-lisa-medium' if language == 'sv-SE' else 'bf_isabella'))
-    manifest = {'source_sha': 'a' * 40, 'image_digest': 'sha256:' + 'b' * 64, 'app_image_id': 'sha256:' + 'c' * 64,
+    manifest = {'channel': 'test', 'source_sha': 'a' * 40, 'image_digest': 'sha256:' + 'b' * 64, 'app_image_id': 'sha256:' + 'c' * 64,
                 'resource_tree': 'd' * 40, 'resource_generation': str(uuid4())}
     from fastapi.testclient import TestClient
     client = TestClient(composition.create_native_web_app(manifest), raise_server_exceptions=False)
@@ -78,7 +86,8 @@ def grant(client, effect):
 
 def generate(client):
     grant(client, 'first_contact')
-    response = client.post('/api/companion/briefing/first-contact', json={})
+    # The original pilot posts without any body.
+    response = client.post('/api/companion/briefing/first-contact')
     assert response.status_code == 200, response.text
     assert response.json()['triggered'] is True
     return response
@@ -89,6 +98,16 @@ def assert_briefing_has_derived_identity(vault, relative_path):
     target = vault / relative_path
     expected = resolve_read_only_derived_uuid(target, vault_root=vault)
     assert ('uuid: ' + expected + '\n').encode() in target.read_bytes()
+
+
+@pytest.mark.usefixtures('mock_product_api_routes')
+def test_first_generation_adds_only_the_dated_note_to_the_frozen_inventory(actual_api):
+    client, vault, data = actual_api
+    generate(client)
+    daily = data['daily']
+    observed = {path.relative_to(vault).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in vault.rglob('*') if path.is_file()}
+    assert set(observed) - {daily['fixture_marker'], daily['briefing_path']} == set(daily['source_files'])
 
 
 @pytest.mark.usefixtures('mock_product_api_routes')
@@ -201,6 +220,36 @@ def test_actual_http_source_write_and_guarded_regeneration(actual_api, monkeypat
     restored = client.post('/__native_web_fixture/restore-source')
     assert restored.status_code == 200, restored.text
     assert source.read_bytes() == original_source and note.read_bytes() == original_note
+
+
+@pytest.mark.usefixtures('mock_product_api_routes')
+@pytest.mark.parametrize('fault', ['none', 'nothing_saved', 'other_note', 'not_from_the_browser'])
+def test_simulated_absence_only_ages_the_place_that_was_saved(actual_api, fault):
+    from datetime import datetime, timedelta
+    from app.orientation.leave_point_cursor import capture_leave_point_cursor
+    client, _, _ = actual_api
+    scope = client.get('/api/companion/orientation').json()['scope']
+    if fault != 'nothing_saved':
+        capture_leave_point_cursor(
+            vault_id=scope['vault_id'], channel=scope['channel'],
+            artifact_uuid=fixture.REVIEW_NOTE_UUID if fault == 'other_note' else fixture.NOTE_UUID,
+            source_kind='session_end' if fault == 'not_from_the_browser' else 'artifact_activation',
+            source_ref_id=fixture.NOTE_PATH, capture_reason='artifact_focus')
+    saved = client.get('/api/companion/orientation').json()['leave_point']
+    aged = client.post('/__native_web_fixture/simulate-absence')
+    current = client.get('/api/companion/orientation').json()
+    if fault != 'none':
+        assert aged.status_code == 500 and current['leave_point'] == saved
+        return
+    assert aged.status_code == 200, aged.text
+    assert aged.json() == {'simulated': True, 'seconds': 10800, 'captured_at': saved['captured_at'],
+                           'moved_to': current['leave_point']['captured_at']}
+    assert current['leave_point'] == {**saved, 'captured_at': aged.json()['moved_to']}
+    before, after = (datetime.fromisoformat(aged.json()[key].replace('Z', '+00:00')) for key in ('captured_at', 'moved_to'))
+    assert before - after == timedelta(hours=3)
+    # One absence for each operation; the API process keeps its identity.
+    assert client.post('/__native_web_fixture/simulate-absence').status_code == 500
+    assert client.get('/__native_web_identity').status_code == 200
 
 
 @pytest.mark.usefixtures('mock_product_api_routes')

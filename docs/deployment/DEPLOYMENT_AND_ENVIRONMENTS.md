@@ -1214,7 +1214,9 @@ no browser or candidate process receives a host socket or a persistent channel r
 
 Browser resources are finite read-only operation snapshots from the existing
 `/opt/yggdrasil/bws-deploy-runtime` package/browser inventory, including its Python 3.12 ABI,
-platform and pinned package identities. TTS snapshots copy only the selected Piper
+platform and pinned package identities. The OS libraries that browser resolves on the host are
+snapshotted the same way, for the pilot/browser process only; keep them installed on every dev/test
+host that runs `qualify-web`. TTS snapshots copy only the selected Piper
 `sv_SE-lisa-medium` ONNX/config and Kokoro `kokoro-v1.0.int8.onnx`/`voices-v1.0.bin` from the enabled
 channel's already-governed `TTS_HOST_ROOT`. The original private env file, model/cache/log root and
 supervisor runtime are never mounted. Source ownership/hashes and snapshot hashes are checked at
@@ -1255,7 +1257,10 @@ The outer result consumer also requires complete contact/source/derived hashes, 
 Moment restoration and the healthy/degraded/restored note lineage. Agreement between the original
 report and observer cannot supply a missing hash or admit a foreign replay version.
 The finite wrappers retain their original reports/trace/JUnit under private
-`native-web-results/` beside the existing journal, with separate web evidence. Cleanup re-reads
+`native-web-results/` beside the existing journal, with separate web evidence. The candidate writes
+them to one operation-owned host directory, its only writable mount, because Docker cannot copy files
+out of a tmpfs. The host admits regular files of at most 128 MiB and cleanup removes the directory.
+Cleanup re-reads
 exact container IDs and matching operation/generation labels and the external owner marker before
 removal. Foreign resources are preserved. Abrupt interruption can be retried only through the
 existing inode/flock channel-lock reconciliation, same committed request and exact owned cleanup;
