@@ -713,9 +713,9 @@ HEIM_REGISTRY: dict[str, dict[str, str]] = {
 # A5, A6). Their skeleton test in THIS module must PASS -- an xfail here
 # would mean an already-built enforcement silently regressed.
 DISCHARGED_HEIM_TEST_NAMES = {
-    "HEIM-6": "test_heim_6_attribution_honesty",
     "HEIM-2": "test_heim_2_provenance_survives",
     "HEIM-3": "test_heim_3_consent_gated_capture",
+    "HEIM-6": "test_heim_6_attribution_honesty",
     "HEIM-7": "test_heim_7_decay_event_triggered",
     "HEIM-8": "test_heim_8_projection_stamps_noncanonical",
     "HEIM-9": "test_heim_9_observed_content_is_not_instruction",
