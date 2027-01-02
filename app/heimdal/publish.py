@@ -47,7 +47,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence
 
 from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
@@ -60,6 +60,10 @@ from app.services.outbox import derive_idempotency_key, payload_fingerprint
 
 from .cursor_store import advance_cursor, get_cursor
 from .observation_log import ObservationRow, append_observation, read_observations_from
+
+if TYPE_CHECKING:
+    from .entity_register import EntityRegister
+
 
 _TOPIC_FAMILY_PREFIX = "heimdal.observation."
 
@@ -230,6 +234,7 @@ def _attribution_to_dict(attribution: Any) -> Dict[str, Any]:
     # exposing these attributes assembles the same way.
     return {
         "mention_id": attribution.mention_id,
+        **({"entity_id": attribution.entity_id} if getattr(attribution, "entity_id", None) else {}),
         "role": attribution.role,
         "resolution": attribution.resolution,
         "basis": attribution.basis,
@@ -242,6 +247,7 @@ def _entity_mention_to_dict(mention: Any) -> Dict[str, Any]:
         return dict(mention)
     return {
         "mention_id": mention.mention_id,
+        **({"entity_id": mention.entity_id} if getattr(mention, "entity_id", None) else {}),
         "surface_form": mention.surface_form,
         "resolution": mention.resolution,
         "kind_hint": getattr(mention, "kind_hint", None),
@@ -394,7 +400,10 @@ class PublishedObservation:
 
 
 def read_published_observation(
-    envelope: Mapping[str, Any], *, expected_observation_id: str | None = None,
+    envelope: Mapping[str, Any],
+    *,
+    expected_observation_id: str | None = None,
+    register: EntityRegister | None = None,
 ) -> PublishedObservation:
     """Validate and normalize one immutable published observation for readers.
 
@@ -421,7 +430,21 @@ def read_published_observation(
     provenance = payload.get("provenance")
     if not isinstance(provenance, Mapping) or provenance.get("content_hash") != canonical_content_hash(content):
         raise ValueError("published Heimdal observation content hash cannot be resolved")
-    return PublishedObservation(observation_id, content, dict(payload))
+    # Identity-aware readers follow redirects in a view. Keep the immutable
+    # evidence, its historical resolution state and legacy ref-less items intact.
+    view = dict(payload)
+    if register is not None:
+        for family in ("attributions", "entity_mentions"):
+            if payload.get(family):
+                mentions = [dict(item) for item in payload[family]]
+                for mention in mentions:
+                    if "entity_id" in mention:
+                        ref = mention["entity_id"]
+                        if not isinstance(ref, str) or not ref.strip():
+                            raise ValueError("invalid explicit entity reference")
+                        mention["entity_id"] = register.resolve_redirects(ref)
+                view[family] = mentions
+    return PublishedObservation(observation_id, content, view)
 
 
 def read_observations_for_consumer(consumer_id: str, *, limit: int | None = None) -> List[ObservationRow]:

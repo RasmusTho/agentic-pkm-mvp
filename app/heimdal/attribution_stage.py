@@ -81,7 +81,9 @@ from app.components.llm.constrained import (
 from app.heimdal.entity_register import (
     AmbiguousCandidates,
     EntityRegister,
+    EntityRegisterError,
     KIND_THING,
+    LIFECYCLE_PROVISIONAL,
     ResolvedRef,
     UnresolvedProvisional,
 )
@@ -171,6 +173,7 @@ class Attribution:
     resolution: str
     basis: str
     confidence: float | None = None
+    entity_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +186,7 @@ class EntityMention:
     kind_hint: str | None = None
     confidence: float | None = None
     span: Any = None
+    entity_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +222,7 @@ def self_attribution(*, operator_entity_id: str) -> Attribution:
     return Attribution(
         mention_id=f"mention:{uuid4().hex}",
         role=ROLE_SPEAKER,
+        entity_id=operator_entity_id,
         resolution=RESOLUTION_RESOLVED,
         basis=BASIS_CAPTURE_CONTEXT,
         confidence=1.0,
@@ -349,6 +354,14 @@ def resolve_extracted_mentions(
             continue
         kind_hint = _normalize_kind_hint(raw.get("kind_hint"))
         result = register.resolve(surface_form, kind_hint=kind_hint)
+        # Exact matching may find a provisional entry again. Repetition
+        # preserves its ID but adds no confirmation to the observation.
+        if isinstance(result, ResolvedRef):
+            entry = register.get_entry(result.entity_id)
+            if entry is None:
+                raise AttributionStageError("resolved mention is missing from the entity register")
+            if entry.lifecycle == LIFECYCLE_PROVISIONAL:
+                result = UnresolvedProvisional(entity_id=result.entity_id, surface_form=surface_form)
         resolved.append(
             EntityMention(
                 mention_id=f"mention:{uuid4().hex}",
@@ -356,6 +369,7 @@ def resolve_extracted_mentions(
                 resolution=_resolution_result_to_state(result),
                 kind_hint=kind_hint,
                 confidence=_resolution_confidence(result),
+                entity_id=None if isinstance(result, AmbiguousCandidates) else result.entity_id,
             )
         )
     return resolved
@@ -393,7 +407,11 @@ def run_attribution_stage(
     `EntityRegister` instance (or a test-scoped one over a temp vault) --
     this function never imports a register-internal store directly.
     """
-    attributions: list[Attribution] = [self_attribution(operator_entity_id=operator_entity_id)]
+    try:
+        current_operator = register.resolve_redirects(operator_entity_id)
+    except EntityRegisterError as exc:
+        raise AttributionStageError("operator reference cannot be resolved in the entity register") from exc
+    attributions = [self_attribution(operator_entity_id=current_operator)]
     if multi_speaker_detected:
         attributions.append(third_party_present_attribution())
 
