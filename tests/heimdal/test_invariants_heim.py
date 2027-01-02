@@ -323,16 +323,19 @@ def test_heim_6_three_state_resolution_in_schema() -> None:
 
 
 def test_heim_6_attribution_honesty() -> None:
-    # future_runtime half (reserved): upgrade-only-via-correction-event check
-    # (a resolution can only move toward "resolved" through a correction
-    # event, never a silent in-place rewrite) is not built as a runtime probe.
-    runtime = require_future_heimdal_runtime(
-        "attribution_upgrade_guard",
-        "Upgrade-only-via-correction-event runtime probe not implemented yet; "
-        "protects heim_attribution_honesty / HEIM-6 (#3033).",
-    )
-    with pytest.raises(Exception):
-        runtime.upgrade_resolution(mention_id="m-1", to="resolved", correction_event=None)
+    from app.heimdal.observation_log import reset_memory_observation_log
+    from tests.heimdal.test_publish import _build_payload, _publish
+
+    reset_memory_observation_log()
+    try:
+        payload = _build_payload(observation_id="obs-honesty")
+        payload["attributions"][0].update(resolution="unresolved", confidence=0.25)
+        assert _publish(payload) is not None
+        upgraded = dict(payload["attributions"][0], resolution="resolved")
+        with pytest.raises(ValueError, match="correction"):
+            _publish(dict(payload, attributions=[upgraded]))
+    finally:
+        reset_memory_observation_log()
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +719,7 @@ DISCHARGED_HEIM_TEST_NAMES = {
     "HEIM-4": "test_heim_4_seam_minimization",
     "HEIM-2": "test_heim_2_provenance_survives",
     "HEIM-3": "test_heim_3_consent_gated_capture",
+    "HEIM-6": "test_heim_6_attribution_honesty",
     "HEIM-7": "test_heim_7_decay_event_triggered",
     "HEIM-8": "test_heim_8_projection_stamps_noncanonical",
     "HEIM-9": "test_heim_9_observed_content_is_not_instruction",
@@ -735,7 +739,6 @@ GRADUATED_HEIM_FUTURE_TEST_PATHS = {
 RESERVED_HEIM_XFAIL_NAMES = {
     "HEIM-1": "test_heim_1_append_only_truth",
     "HEIM-5": "test_heim_5_policy_gated_raw_access",
-    "HEIM-6": "test_heim_6_attribution_honesty",
     "HEIM-10": "test_heim_10_bitemporal_honesty",
     "HEIM-11": "test_heim_11_attribution_resolves_in_register",
     "HEIM-12": "test_heim_12_declared_egress",
