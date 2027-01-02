@@ -316,7 +316,13 @@ def create_codex_executor_app(
         openapi_url=None,
         lifespan=lifespan,
     )
-    slots = threading.BoundedSemaphore(max_concurrency)
+    # Every channel shares this service, so each kind of work has its own limit:
+    # slow local answers for one channel must not refuse checks, embeddings or
+    # hosted answers for another (#7231).
+    check_slots = threading.BoundedSemaphore(max_concurrency)
+    embedding_slots = threading.BoundedSemaphore(max_concurrency)
+    local_chat_slots = threading.BoundedSemaphore(max_concurrency)
+    hosted_slots = threading.BoundedSemaphore(max_concurrency)
     local_catalog_cache = CatalogCache()
 
     def census_embedding_snapshot(
@@ -538,12 +544,12 @@ def create_codex_executor_app(
             if builder_judgment_executor is None:
                 result = BuilderJudgmentResult(outcome="unavailable_before_send")
             else:
-                if not slots.acquire(blocking=False):
+                if not hosted_slots.acquire(blocking=False):
                     raise _RequestFailure(429, "executor_busy")
                 try:
                     result = await run_in_threadpool(builder_judgment_executor.execute, typed_request)
                 finally:
-                    slots.release()
+                    hosted_slots.release()
             return JSONResponse(content=result.model_dump(mode="json"))
         except _RequestFailure as exc:
             return JSONResponse(status_code=exc.status_code, content={"error": {"code": exc.code}})
@@ -560,12 +566,12 @@ def create_codex_executor_app(
             if product_judgment_executor is None:
                 result = ProductJudgmentResult(outcome="unavailable_before_send")
             else:
-                if not slots.acquire(blocking=False):
+                if not hosted_slots.acquire(blocking=False):
                     raise _RequestFailure(429, "executor_busy")
                 try:
                     result = await run_in_threadpool(product_judgment_executor.execute, typed_request)
                 finally:
-                    slots.release()
+                    hosted_slots.release()
             return JSONResponse(content=result.model_dump(mode="json"))
         except _RequestFailure as exc:
             return JSONResponse(status_code=exc.status_code, content={"error": {"code": exc.code}})
@@ -594,7 +600,7 @@ def create_codex_executor_app(
             preflight_request = preflight_request.model_copy(
                 update={"route": resolved_route}
             )
-            if not slots.acquire(blocking=False):
+            if not check_slots.acquire(blocking=False):
                 raise _RequestFailure(429, "executor_busy")
             try:
                 if preflight_request.route.transport_id == "codex_cli":
@@ -618,7 +624,7 @@ def create_codex_executor_app(
             except Exception as exc:
                 raise _adapter_failure(exc) from exc
             finally:
-                slots.release()
+                check_slots.release()
 
             response = PreflightResponse(
                 route=preflight_request.route,
@@ -643,7 +649,7 @@ def create_codex_executor_app(
             except ValidationError as exc:
                 raise _RequestFailure(422, "invalid_request") from exc
 
-            if not slots.acquire(blocking=False):
+            if not check_slots.acquire(blocking=False):
                 raise _RequestFailure(429, "executor_busy")
             try:
                 snapshot = await run_in_threadpool(
@@ -654,7 +660,7 @@ def create_codex_executor_app(
             except Exception as exc:
                 raise _adapter_failure(exc) from exc
             finally:
-                slots.release()
+                check_slots.release()
 
             response = CatalogResponse(snapshot=snapshot)
             response_json = response.model_dump(mode="json")
@@ -684,7 +690,7 @@ def create_codex_executor_app(
                 )
             except ValidationError as exc:
                 raise _RequestFailure(422, "invalid_request") from exc
-            if not slots.acquire(blocking=False):
+            if not check_slots.acquire(blocking=False):
                 raise _RequestFailure(429, "executor_busy")
             try:
                 model_kind = None
@@ -717,7 +723,7 @@ def create_codex_executor_app(
             except Exception as exc:
                 raise _adapter_failure(exc) from exc
             finally:
-                slots.release()
+                check_slots.release()
             if snapshot.freshness != "fresh":
                 raise _RequestFailure(503, "catalog_stale")
             response = CatalogResponse(snapshot=snapshot)
@@ -749,7 +755,7 @@ def create_codex_executor_app(
             except ValidationError as exc:
                 raise _RequestFailure(422, "invalid_request") from exc
 
-            if not slots.acquire(blocking=False):
+            if not check_slots.acquire(blocking=False):
                 raise _RequestFailure(429, "executor_busy")
             try:
                 route = await run_in_threadpool(
@@ -795,7 +801,7 @@ def create_codex_executor_app(
             except Exception as exc:
                 raise _adapter_failure(exc) from exc
             finally:
-                slots.release()
+                check_slots.release()
 
             response = PreflightResponse(route=route, preflight_status="passed")
             return JSONResponse(
@@ -836,6 +842,7 @@ def create_codex_executor_app(
                 update={"route": resolved_route}
             )
 
+            slots = local_chat_slots if completion_request.route.provider == "ollama" else hosted_slots
             if not slots.acquire(blocking=False):
                 raise _RequestFailure(429, "executor_busy")
             try:
@@ -898,6 +905,7 @@ def create_codex_executor_app(
                 except ValueError as exc:
                     raise _RequestFailure(422, "output_schema_invalid") from exc
 
+            slots = local_chat_slots if product_request.provider == "ollama" else hosted_slots
             if not slots.acquire(blocking=False):
                 raise _RequestFailure(429, "executor_busy")
             usage = None
@@ -992,7 +1000,7 @@ def create_codex_executor_app(
             except ValidationError as exc:
                 raise _RequestFailure(422, "invalid_request") from exc
 
-            if not slots.acquire(blocking=False):
+            if not embedding_slots.acquire(blocking=False):
                 raise _RequestFailure(429, "executor_busy")
             try:
                 route = await run_in_threadpool(
@@ -1034,7 +1042,7 @@ def create_codex_executor_app(
             except Exception as exc:
                 raise _adapter_failure(exc) from exc
             finally:
-                slots.release()
+                embedding_slots.release()
 
             if len(vector) != product_request.dimensions:
                 raise _RequestFailure(502, "embedding_response_dimension_mismatch")

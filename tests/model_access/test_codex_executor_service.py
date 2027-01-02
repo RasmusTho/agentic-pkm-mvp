@@ -792,3 +792,101 @@ def test_provider_credential_resolver_uses_injected_runtime_values_then_ambient(
     assert "credential_resolver=ProviderCredentialResolver(runtime_secret_values)" in inspect.getsource(
         codex_executor_service.main
     )
+
+
+class _GatedOllama(FakeOllamaAdapter):
+    """Holds every local chat until the test lets it go."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = threading.Event()
+        self.running = threading.Semaphore(0)
+
+    def complete(self, **kwargs: Any) -> str:
+        self.running.release()
+        if not self.release.wait(timeout=5):
+            raise TimeoutError("test release timed out")
+        return super().complete(**kwargs)
+
+    def list_models(self) -> tuple[OllamaHttpCatalogModel, ...]:
+        return (
+            OllamaHttpCatalogModel("llama3.1:8b", None),
+            OllamaHttpCatalogModel("nomic-embed-text:latest", None),
+        )
+
+    def preflight_embedding(self, **_kwargs: Any) -> None:
+        return None
+
+    def embed(self, **_kwargs: Any) -> tuple[float, ...]:
+        return (0.5,) * 768
+
+
+def _product_chat(provider: str) -> dict[str, Any]:
+    payload = _payload("codex_cli" if provider == "openai" else "ollama_http")
+    route = payload.pop("route")
+    return {**payload, "provider": route["provider"], "model": route["model"]}
+
+
+def _while_local_chats_run(limit: int, requests: list[tuple[str, dict[str, Any]]]) -> list[httpx.Response]:
+    """Fill the local chat limit, send ``requests``, then return them plus one chat sent afterwards."""
+    ollama = _GatedOllama()
+    app = create_codex_executor_app(
+        codex_executor=FakeCodexExecutor(),  # type: ignore[arg-type]
+        ollama_adapter=ollama,  # type: ignore[arg-type]
+        adapter_factory=_factory(),
+        max_concurrency=limit,
+    )
+
+    async def exercise() -> list[httpx.Response]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+            chats = [
+                asyncio.create_task(client.post("/v1/product/complete", json=_product_chat("ollama")))
+                for _ in range(limit)
+            ]
+            try:
+                for _ in chats:
+                    assert await asyncio.to_thread(ollama.running.acquire, timeout=3)
+                responses = [await client.post(path, json=body) for path, body in requests]
+            finally:
+                ollama.release.set()
+            assert [(await chat).status_code for chat in chats] == [200] * limit
+            responses.append(await client.post("/v1/product/complete", json=_product_chat("ollama")))
+            return responses
+
+    return asyncio.run(exercise())
+
+
+def test_busy_local_chat_does_not_refuse_other_work() -> None:
+    preflight = {
+        k: v for k, v in _product_chat("openai").items()
+        if k in {"provider", "model", "reasoning_effort", "capability_intent"}
+    }
+    responses = _while_local_chats_run(
+        2,
+        [
+            ("/v1/product/preflight", preflight),
+            ("/v1/product/catalog", {"provider": "ollama"}),
+            (
+                "/v1/product/embed",
+                {"provider": "ollama", "model": "nomic-embed-text:latest", "dimensions": 768, "input_text": "a note"},
+            ),
+            ("/v1/product/complete", _product_chat("openai")),
+        ],
+    )
+    assert [(r.status_code, r.text[:200]) for r in responses if r.status_code != 200] == []
+
+
+def test_each_kind_of_work_keeps_its_own_limit() -> None:
+    refused, legacy_refused, afterwards = _while_local_chats_run(
+        1,
+        [
+            ("/v1/product/complete", _product_chat("ollama")),
+            ("/v1/complete", _payload("ollama_http")),
+        ],
+    )
+    for response in (refused, legacy_refused):
+        assert response.status_code == 429
+        assert response.json() == {"error": {"code": "executor_busy"}}
+    assert afterwards.status_code == 200

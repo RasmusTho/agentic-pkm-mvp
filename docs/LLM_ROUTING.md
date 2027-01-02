@@ -157,6 +157,11 @@ model gains `:latest`, while an invalid forced provider degrades coherently to
 
 ## Runtime behavior
 
+The host service is shared by all channels. It limits simultaneous work separately for readiness
+checks (preflight and catalog), embeddings, local chat and hosted work (hosted chat and judgments),
+two of each by default. Work of one kind never uses another kind's places. A full kind refuses
+at once with `executor_busy`.
+
 The host service constructs its Ollama HTTP adapter with a finite 1,260-second per-phase
 inference HTTP timeout, matching the default Product transport and executor-path request window
 rather than cutting off a cold embedding runner load after 120 seconds. This is an HTTP inactivity
