@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from xml.etree import ElementTree
 
 from app.ops.native_journaling_acceptance import (
-    DEADLINE, PROFILE, SELECTION_HASH, WRAPPER, identity, private_json, require_report, require_result,
+    DEADLINE, EVIDENCE, PROFILE, SELECTION_HASH, WRAPPER, identity, private_json, require_report, require_result,
 )
 from app.ops.native_journaling_transport import (
     ProviderRelay, REFERENCE_KEYS, SELECTOR_KEY, TAILNET_ENDPOINT_KEY,
@@ -27,6 +27,8 @@ from app.ops.pg_acceptance_runner import PgAcceptanceRunner, RESOURCE_PATHS
 
 
 class NativeJournalingRunner(NativeWebRunner):
+    evidence_mount = EVIDENCE
+
     def __init__(self, repository: Path, journal_directory: Path, *, sha: str, digest: str,
                  channel: str, operation_id: str) -> None:
         PgAcceptanceRunner.__init__(self, repository, journal_directory, sha=sha, digest=digest,
@@ -141,7 +143,7 @@ class NativeJournalingRunner(NativeWebRunner):
                 if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
                     raise NativeWebRefusal('actual_product_provider_reference_drift')
 
-    def _retain(self, identifier: str, manifest: dict[str, Any]) -> dict[str, Any]:
+    def _retain(self, manifest: dict[str, Any]) -> dict[str, Any]:
         directory = self.directory.parent.parent / 'native-journaling-results'
         directory.mkdir(mode=0o700, exist_ok=True)
         info = directory.lstat()
@@ -155,16 +157,17 @@ class NativeJournalingRunner(NativeWebRunner):
                      'journal-review-outbox.jsonl': 'journal-review-outbox.jsonl'}
         hashes = {}
         for target, source in filenames.items():
-            self._docker('cp', identifier + ':/scratch/journaling-evidence/' + source, str(pending / target))
-            path = pending / target
-            metadata = path.lstat()
-            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
-                or metadata.st_size > 4 * 1024 * 1024):
+            content = self._read_artifact('', source)
+            if content is None:
+                raise NativeWebRefusal('journaling_artifact_missing')
+            if len(content) > 4 * 1024 * 1024:
                 raise NativeWebRefusal('journaling_artifact_unqualified')
-            path.chmod(0o600)
-            with path.open('rb') as stream:
-                hashes[target] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            descriptor = os.open(pending / target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(content)
+                stream.flush()
                 os.fsync(stream.fileno())
+            hashes[target] = hashlib.sha256(content).hexdigest()
         report = json.loads((pending / 'report.json').read_text())
         require_report(report, manifest)
         receipt_rows = [json.loads(line) for line in (pending / 'journal-review-outbox.jsonl').read_text().splitlines()
@@ -233,6 +236,12 @@ class NativeJournalingRunner(NativeWebRunner):
                                    'python', '-m', 'app.ops.native_journaling_acceptance',
                                    '--manifest', '/native-journaling-manifest.json']
         mount_args = [arg for src, dst in mounts.items() for arg in ('--mount', f'type=bind,src={src},dst={dst},readonly')]
+        # Docker cannot copy a file out of a tmpfs, so the evidence needs a place
+        # that outlives the candidate. Cleanup removes it with the directory.
+        reports = self.directory / 'reports'
+        reports.mkdir(mode=0o700)
+        mounts[str(reports)] = str(EVIDENCE)
+        mount_args += ['--mount', f'type=bind,src={reports},dst={EVIDENCE}']
         identifier = self._create('tests', [
             '--network', 'container:' + database, '--read-only', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges', '--no-healthcheck', '--workdir', '/app',
@@ -291,7 +300,7 @@ class NativeJournalingRunner(NativeWebRunner):
             if not isinstance(reason, str) or re.fullmatch(r'[a-z_]{1,80}', reason) is None:
                 reason = 'journaling_wrapper_execution_incomplete'
             raise NativeWebRefusal(reason)
-        retained = self._retain(identifier, manifest)
+        retained = self._retain(manifest)
         require_result(result, manifest)
         if (result.get('wrapper') != WRAPPER or result.get('app_image_id') != image['Id']
             or result.get('resource_tree') != manifest['resource_tree'] or result.get('report') != retained['report']

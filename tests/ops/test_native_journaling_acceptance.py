@@ -62,6 +62,12 @@ def _runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             image.update(Os='linux', Architecture='amd64')
             image['Config']['Env'] = ['VCS_REF=' + sha]
             return json.dumps([image]).encode()
+        if args[0] == 'create':
+            # As Docker reports it: writable unless the mount says readonly.
+            options = [args[i + 1].split(',') for i, value in enumerate(args) if value == '--mount']
+            row = boundary.containers[args[args.index('--name') + 1]]
+            for mount, option in zip(row['Mounts'], options, strict=True):
+                mount['RW'] = 'readonly' not in option
         return output
     monkeypatch.setattr(runner, '_docker', docker)
     return runner, boundary
@@ -124,6 +130,11 @@ def test_actual_image_runner_uses_canonical_sources_and_product_provider(tmp_pat
     # This test bounds canonical producer mechanics; its health fixture cannot
     # produce qualified evidence and is not part of the native candidate code.
     monkeypatch.setattr(DEFAULT_WRITE_GUARD, 'snapshot_fn', lambda: {'state': 'healthy'})
+    (tmp_path / 'evidence').mkdir(mode=0o700)  # The runner mounts it before the candidate starts.
+    (tmp_path / 'evidence/junit.xml').write_text('from an earlier run')
+    with pytest.raises(web.NativeWebRefusal, match='evidence_not_fresh'):
+        journaling.bootstrap(bound)
+    (tmp_path / 'evidence/junit.xml').unlink()
     fixture = journaling.bootstrap(bound)
     bundle = assemble_day_context(vault_context=get_vault_manager().context, for_date=date.today())
     assert set(bundle.sections) == {'commitments', 'decision_receipts', 'captures'}
@@ -207,20 +218,22 @@ def test_complete_retention_requires_original_report_and_junit(tmp_path, monkeyp
     runner.resources(IMAGE_ID)
     bound = {**runner.identity, 'resource_tree': 'd' * 40, 'app_image_id': IMAGE_ID}
     original = report(bound)
-    def copy_artifact(*args, timeout=60):
-        assert args[0] == 'cp'
-        target = Path(args[-1])
-        if target.name == 'report.json':
-            target.write_text(json.dumps(original))
-        elif target.name == 'junit.xml':
-            target.write_text('<testsuites><testsuite><testcase name="test_conversational_journaling_live_acceptance" '
-                              'classname="tests.journaling.test_conversational_journaling_live_acceptance" />'
-                              '</testsuite></testsuites>')
-        else:
-            target.write_text(json.dumps({'event': 'journal.entry.accepted', 'event_id': 'contract-receipt'}) + '\n')
-        return b''
-    monkeypatch.setattr(runner, '_docker', copy_artifact)
-    retained = runner._retain('owned-container', bound)
+    reports = runner.directory / 'reports'
+    reports.mkdir()
+    def candidate_writes():
+        (reports / (bound['resource_generation'] + '.json')).write_text(json.dumps(original))
+        (reports / 'junit.xml').write_text(
+            '<testsuites><testsuite><testcase name="test_conversational_journaling_live_acceptance" '
+            'classname="tests.journaling.test_conversational_journaling_live_acceptance" />'
+            '</testsuite></testsuites>')
+        (reports / 'journal-review-outbox.jsonl').write_text(
+            json.dumps({'event': 'journal.entry.accepted', 'event_id': 'contract-receipt'}) + '\n')
+    def refuse_docker(*args, timeout=60):
+        # Docker cannot copy a file out of the candidate's tmpfs.
+        raise pg.PgAcceptanceError()
+    monkeypatch.setattr(runner, '_docker', refuse_docker)
+    candidate_writes()
+    retained = runner._retain(bound)
     assert retained['report'] == original
     directory = Path(retained['artifacts']['directory'])
     assert set(retained['artifacts']['files']) == {'report.json', 'junit.xml', 'journal-review-outbox.jsonl'}
@@ -231,11 +244,24 @@ def test_complete_retention_requires_original_report_and_junit(tmp_path, monkeyp
     bound['resource_generation'] = runner.identity['resource_generation']
     original = report(bound)
     original['scenarios'][-1]['outcome'] = 'failed'
-    with pytest.raises(web.NativeWebRefusal):
-        runner._retain('owned-container', bound)
+    candidate_writes()
+    with pytest.raises(web.NativeWebRefusal, match='scenarios_or_effects_incomplete'):
+        runner._retain(bound)
     failed_final = directory.parent / (runner.identity['operation_id'] + '-' + runner.identity['resource_generation'])
     assert not failed_final.exists()
     assert directory.exists()  # Earlier complete evidence is never overwritten.
+    for damage in ('missing', 'link', 'oversized'):
+        runner.identity['resource_generation'] = bound['resource_generation'] = str(uuid4())
+        original = report(bound)
+        candidate_writes()
+        junit = reports / 'junit.xml'
+        junit.unlink()
+        if damage == 'link':
+            junit.symlink_to(reports / 'journal-review-outbox.jsonl')
+        elif damage == 'oversized':
+            junit.write_bytes(b' ' * (4 * 1024 * 1024 + 1))
+        with pytest.raises(web.NativeWebRefusal, match='artifact_(missing|unqualified)'):
+            runner._retain(bound)
 
 
 def test_existing_native_web_and_pg_contracts_remain_independent():
@@ -523,6 +549,32 @@ def test_passive_interaction_observer_refuses_foreign_producer_origin():
     assert observer.order == [] and observer.observed == []
 
 
+def test_observer_leaves_a_failed_product_call_its_own_error(tmp_path):
+    from app.components.llm.fabric import ChatClient
+    from app.journaling.draft import draft_journal_entry
+    from app.vault.manager import VaultContext
+    observer = journaling.EffectObserver(root=Path(__file__).resolve().parents[2])
+    observer.order.append('conversation')
+    observer.observed.append({'effect': 'conversation'})
+    context = VaultContext(status='selected', active_vault_path=str(tmp_path), settings_path=str(tmp_path))
+    sys.setprofile(observer.profile)
+    try:
+        with pytest.raises(ValueError, match='non-empty session_id'):
+            draft_journal_entry(vault_context=context, for_date=date.today(), session_id=' ')
+    finally:
+        sys.setprofile(None)
+    assert observer.observed == [{'effect': 'conversation'}]
+    call = SimpleNamespace(f_code=ChatClient.chat.__code__, f_locals={})
+    observer.profile(call, 'call', None)
+    observer.profile(call, 'return', None)
+    assert observer.provider_calls == []
+    with pytest.raises(web.NativeWebRefusal, match='provider_calls_incomplete'):
+        observer.require_complete({})
+    observer.provider_started = 0
+    with pytest.raises(web.NativeWebRefusal, match='observed_effects_incomplete'):
+        observer.require_complete({})
+
+
 def test_native_container_command_is_fixed_and_namespace_drift_refuses_before_product(tmp_path, monkeypatch):
     runner, boundary = _runner(tmp_path, monkeypatch)
     refs = {transport.REFERENCE_KEYS[0]: 'https://10.0.0.8:8123'}
@@ -558,7 +610,10 @@ def test_native_container_command_is_fixed_and_namespace_drift_refuses_before_pr
     creations = [args for args, _ in boundary.commands if args[0] == 'create']
     app = next(args for args in creations if args[args.index('--name') + 1].endswith('-tests'))
     mounts = [app[index + 1] for index, value in enumerate(app) if value == '--mount']
-    assert all('readonly' in mount and '/app/app' not in mount and 'docker.sock' not in mount for mount in mounts)
+    assert all('/app/app' not in mount and 'docker.sock' not in mount for mount in mounts)
+    # Only the candidate's own evidence directory is writable.
+    assert [mount for mount in mounts if not mount.endswith(',readonly')] == [
+        f"type=bind,src={runner.directory / 'reports'},dst={journaling.EVIDENCE}"]
     assert not any(args[:2] == ('start', '--attach') for args, _ in boundary.commands)
 
 
@@ -717,6 +772,18 @@ def test_tailnet_mtls_native_provider_references_and_relay_binding(tmp_path, mon
         scoped.setattr(transport, 'REFERENCE_FILE', config)
         scoped.setattr(Path, 'stat', root_owned)
         assert transport.selected_references() == selected
+        # The installed file names the certificates as the service containers see them.
+        host = config.parent / 'codex-client'
+        host.mkdir()
+        mounted = dict(selected)
+        for key in transport.REFERENCE_KEYS[1:]:
+            (host / key).write_text('synthetic test certificate')
+            (host / key).chmod(0o440)
+            owned.add(host / key)
+            mounted[key] = str(transport.SERVICE_CERTIFICATES / key)
+        write_config(mounted)
+        assert transport.selected_references() == {
+            **selected, **{key: str(host / key) for key in transport.REFERENCE_KEYS[1:]}}
         for endpoint in ('https://203.0.113.1:9443', 'https://100.100.20.30:0'):
             write_config({**selected, transport.TAILNET_ENDPOINT_KEY: endpoint})
             with pytest.raises(web.NativeWebRefusal, match='references_unavailable'):

@@ -38,6 +38,8 @@ ARTIFACT_BYTES = 128 * 1024 * 1024
 
 
 class NativeWebRunner(PgAcceptanceRunner):
+    evidence_mount = REPORT_DIRECTORY
+
     def __init__(self, repository: Path, journal_directory: Path, *, sha: str, digest: str,
                  channel: str, operation_id: str, tts_root: Path | None = None) -> None:
         super().__init__(repository, journal_directory, sha=sha, digest=digest,
@@ -242,7 +244,7 @@ class NativeWebRunner(PgAcceptanceRunner):
             or row.get('Config', {}).get('Cmd') != self._candidate_command
             or {m.get('Source'): m.get('Destination') for m in mounts if m.get('Type') == 'bind'} != expected_mounts
             # Only the candidate's own evidence directory is writable.
-            or any(m.get('RW') is not (m.get('Destination') == str(REPORT_DIRECTORY))
+            or any(m.get('RW') is not (m.get('Destination') == str(self.evidence_mount))
                    for m in mounts if m.get('Type') == 'bind')
             or any(m.get('Type') not in {'bind', 'tmpfs'} for m in mounts)):
             raise NativeWebRefusal('service_containment_mismatch')

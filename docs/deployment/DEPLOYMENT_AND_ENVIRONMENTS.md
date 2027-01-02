@@ -1287,11 +1287,13 @@ No other channel or caller-controlled command, profile, selector, path, provider
 admitted. The canonical disposable source producers and exact #5988 wrapper run from the admitted
 image without a host Product overlay or deterministic conftests. Actual Product model access uses
 the existing protected four-key `/etc/yggdrasil/model-access/runtime.env` and existing mTLS
-certificates; it provisions no account, model or credential. Unsupported/public/DNS endpoints,
+certificates, which the file names by their service-container path and the runner reads from
+`/etc/yggdrasil/model-access/codex-client`; it provisions no account, model or credential. Unsupported/public/DNS endpoints,
 missing references or actual provider failure refuse. A bounded native TLS byte relay makes only
 the selected private IPv4 endpoint reachable on disposable loopback while preserving the Product
 endpoint/model/TLS identity and network-none containment. There is no host socket or arbitrary
-candidate egress. Each certificate snapshot is private, readonly and operation-owned.
+candidate egress. Each certificate snapshot is private, readonly and operation-owned. The
+candidate's only writable mount is its own operation-owned evidence directory.
 The alias is bound through the exact owned Docker namespace descriptor/inode rather than a PID
 pathname. Canonical settings compilation/ingestion precedes model admission. Actual model calls,
 including both drafts, must have successful remote preflight/responses and undegraded cognition;

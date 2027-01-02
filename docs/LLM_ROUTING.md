@@ -162,6 +162,12 @@ checks (preflight and catalog), embeddings, local chat and hosted work (hosted c
 two of each by default. Work of one kind never uses another kind's places. A full kind refuses
 at once with `executor_busy`.
 
+The Product chat client sends a readiness check again when it gets that refusal, at most three more
+times within 3.5 seconds. Preflight and catalog never run a model, so a repeated check cannot cause
+a second answer. Without the wait, a check from another channel could fail a journal draft or select
+the fallback model. If the service is still busy, the outcome is the same as before. Health checks
+keep a single attempt because of their short time limit. A completion is never sent again.
+
 The host service constructs its Ollama HTTP adapter with a finite 1,260-second per-phase
 inference HTTP timeout, matching the default Product transport and executor-path request window
 rather than cutting off a cold embedding runner load after 120 seconds. This is an HTTP inactivity

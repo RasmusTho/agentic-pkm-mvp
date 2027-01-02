@@ -29,6 +29,9 @@ REFERENCE_KEYS = ('MODEL_ACCESS_CODEX_VLAN_ENDPOINT', 'MODEL_ACCESS_CODEX_VLAN_C
                   'MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT', 'MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY')
 SELECTOR_KEY = 'MODEL_ACCESS_EXECUTOR_PATH'
 TAILNET_ENDPOINT_KEY = 'MODEL_ACCESS_CODEX_TAILNET_ENDPOINT'
+# The file names certificates where the Product services see them. Compose mounts
+# the host's `codex-client` directory, beside the file, at this path.
+SERVICE_CERTIFICATES = Path('/run/model-access/codex-client')
 
 
 def selected_endpoint(references: dict[str, str]) -> str:
@@ -108,6 +111,9 @@ def selected_references() -> dict[str, str]:
                 raise ValueError()
         for key in REFERENCE_KEYS[1:]:
             source = Path(values[key])
+            if source.is_relative_to(SERVICE_CERTIFICATES):
+                source = REFERENCE_FILE.parent / 'codex-client' / source.relative_to(SERVICE_CERTIFICATES)
+                values[key] = str(source)
             if not source.is_absolute() or any(path.is_symlink() for path in (source, *source.parents)):
                 raise ValueError()
             info = source.stat()

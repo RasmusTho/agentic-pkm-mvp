@@ -209,6 +209,9 @@ def test_real_provider_receives_day_context_and_transcript_in_user_messages(
 
     opening_request = product_model_access_gateway.completion_requests[0]
     followup_request = product_model_access_gateway.completion_requests[1]
+    # The subscription executor refuses a request that caps its output tokens.
+    assert opening_request.max_output_tokens is None
+    assert followup_request.max_output_tokens is None
     opening_user = json.loads(opening_request.user_input)
     assert opening_user["day_context"]["for_date"] == "2026-07-15"
     assert opening_user["concrete_anchor"] == "capture-1"

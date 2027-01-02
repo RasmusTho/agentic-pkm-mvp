@@ -283,7 +283,6 @@ def _call_reflection_llm(kind: str, pack: dict[str, object]) -> str:
         pack,
         agent="journaling-reflection",
         kind=kind,
-        max_tokens=160,
     )
 
 

@@ -192,7 +192,10 @@ def bootstrap(binding: dict[str, Any]) -> dict[str, Any]:
 
     if VAULT.exists() and any(VAULT.iterdir()):
         raise NativeWebRefusal('journaling_fixture_not_fresh')
-    EVIDENCE.mkdir(mode=0o700)
+    # The runner mounts this directory, so the evidence outlives the candidate.
+    EVIDENCE.mkdir(mode=0o700, exist_ok=True)
+    if any(EVIDENCE.iterdir()):
+        raise NativeWebRefusal('journaling_evidence_not_fresh')
     manager = get_vault_manager()
     manager.initialize_vault(VAULT, vault_name='Synthetic native journaling', machine_role='testNode')
     context = manager.select_vault(VAULT)
@@ -297,6 +300,10 @@ class EffectObserver:
             if id(frame) not in self.provider_active:
                 raise NativeWebRefusal('actual_product_provider_call_unobserved')
             self.provider_active.remove(id(frame))
+            if value is None:
+                # The call raised. Its own error belongs in the report, and the
+                # missing response still refuses the inventory.
+                return
             route = frame.f_locals['self'].model_access_route
             if (Path(frame.f_code.co_filename).resolve() != self.root / 'app/components/llm/fabric.py'
                 or route is None or route.execution_host_profile != 'profile.codex_remote_host'
@@ -326,6 +333,8 @@ class EffectObserver:
                 raise NativeWebRefusal('synthetic_actor_target_mismatch')
             self.order.append(name)
         elif event == 'return':
+            if value is None and name != 'actor':
+                return  # As above: the Product call raised, so nothing was observed.
             row: dict[str, Any] = {'effect': name}
             if name == 'conversation':
                 session = value.session

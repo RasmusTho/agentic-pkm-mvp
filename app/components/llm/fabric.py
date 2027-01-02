@@ -28,11 +28,13 @@ from app.llm.preflight_fallback import (
 )
 from app.model_access.codex_remote_transport import (
     CodexRemoteTransport,
+    RemoteCatalogError,
     RemoteCompletionError,
     RemoteEmbeddingError as RemoteEmbeddingError,
     RemoteEmbeddingExecutorBusyError as RemoteEmbeddingExecutorBusyError,
     RemoteEmbeddingIdentityError,
     RemoteEmbeddingVectorError,
+    RemotePreflightError,
 )
 from app.model_access.executor_network_policy import (
     EXECUTOR_NETWORK_PROFILE,
@@ -231,6 +233,28 @@ def _capability_intersection(
     )
 
 
+# The service shares two places for these checks between all channels, and a
+# check usually ends within a second or two (3.5 s in total).
+_EXECUTOR_BUSY_CHECK_DELAYS_SECONDS = (0.5, 1.0, 2.0)
+
+
+def _check_when_free(send: Callable[[], Any], *, task_kind: str | None) -> Any:
+    """Send one catalog or preflight check, again while the service is busy.
+
+    These checks never run a model, so repeating one is safe. Health keeps its
+    single attempt: it has its own short time limit and reports what it meets.
+    """
+    if task_kind != "health":
+        for delay in _EXECUTOR_BUSY_CHECK_DELAYS_SECONDS:
+            try:
+                return send()
+            except (RemoteCatalogError, RemotePreflightError) as exc:
+                if exc.code != "executor_busy":
+                    raise
+                _sleep(delay)
+    return send()
+
+
 def _latest_product_catalog_target(
     selected: LLMRoute,
     *,
@@ -279,10 +303,9 @@ def _latest_product_catalog_target(
                 model=selected.model,
             )
             product_catalog = getattr(remote_transport, "product_catalog", None)
-            catalog_response = (
-                product_catalog(request)
-                if callable(product_catalog)
-                else remote_transport.catalog(request)
+            fetch = product_catalog if callable(product_catalog) else remote_transport.catalog
+            catalog_response = _check_when_free(
+                lambda: fetch(request), task_kind=intent.task_kind
             )
             snapshot = catalog_response.snapshot
         except Exception as exc:
@@ -772,6 +795,7 @@ def _preflight_transport_observation(receipt: Any) -> dict[str, str]:
 def _select_and_bind_product_preflight(
     primary: ModelAccessRoute,
     *,
+    task_kind: str | None,
     fallback: ModelAccessRoute | None,
     remote_transport: ExecutorNetworkPathRouter,
     response_format: dict[str, Any] | str | None,
@@ -797,12 +821,20 @@ def _select_and_bind_product_preflight(
         and primary.adapter_id == "codex_cli_tailscale"
         and fallback.adapter_id == "ollama_http_tailscale"
     )
+
+    class _Checks:
+        # Waiting here also keeps a brief refusal from selecting the fallback.
+        def preflight_product(self, request: ProductPreflightRequest) -> object:
+            return _check_when_free(
+                lambda: remote_transport.preflight_product(request), task_kind=task_kind
+            )
+
     selection = select_product_preflight_route(
         primary_request,
         fallback_request=fallback_request,
         fallback_requirement=primary.request.intent.fallback_requirement,
         policy_authority="profile.product_runtime",
-        transport=remote_transport,
+        transport=_Checks(),
         allow_codex_to_ollama_fallback=allow_fallback,
     )
     selected = primary
@@ -882,6 +914,7 @@ class ChatClient:
         try:
             bound_route, selection = _select_and_bind_product_preflight(
                 route,
+                task_kind=self._intent.task_kind,
                 fallback=(
                     self._fallback_access_route
                     if not route.fallback_provenance.used
@@ -977,6 +1010,7 @@ class ChatClient:
                     )
                 bound_route, selection = _select_and_bind_product_preflight(
                     route,
+                    task_kind=self._intent.task_kind if self._intent else None,
                     fallback=(
                         self._fallback_access_route
                         if not route.fallback_provenance.used
@@ -1220,6 +1254,7 @@ def get_chat_client_for_route(
                 )
             model_access_route, selection = _select_and_bind_product_preflight(
                 model_access_route,
+                task_kind=intent.task_kind,
                 fallback=fallback_access_route,
                 remote_transport=remote_transport,
                 response_format=(

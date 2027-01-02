@@ -196,3 +196,100 @@ def test_multi_note_missing_input_preserves_only_real_provider_cognition(
         f"claim-{available_ids[1]}",
     }
     assert result.inferences == []
+
+
+def test_multi_note_attributes_each_claim_to_the_source_that_was_read(
+    memory_object_store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real model is not told the source UUID and numbers every answer from c1."""
+    ids = load_pkm_alpha_subset_for_reasoning(memory_object_store)
+    object_ids = [ids["concept"], ids["project"]]
+
+    def provider_result(object_id: str, *, trace_id: str | None = None) -> ReasoningOutput:
+        del trace_id
+        return ReasoningOutput(
+            claims=[
+                Claim(id=claim_id, object_uuid="unknown", text=f"{claim_id} of {object_id}",
+                      modality="assertion", confidence=0.9)
+                for claim_id in ("c1", "c2")
+            ],
+            evidence=[
+                Evidence(id="e1", object_uuid="unknown", source_ref="note",
+                         kind="document", strength=0.8)
+            ],
+            inferences=[
+                Inference(id="i1", premises=["c1"], conclusion_id="c2", type="support",
+                          rationale=f"Why in {object_id}")
+            ],
+        )
+
+    monkeypatch.setattr("app.reasoning.multi.run_reasoning_claims_for_object", provider_result)
+
+    result = run_multi_note_reasoning(object_ids)
+
+    claims = {claim.id: claim for claim in result.claims}
+    assert len(claims) == 4
+    assert all(claim.text.endswith(claim.object_uuid) for claim in result.claims)
+    assert {item.object_uuid for item in result.evidence} == set(object_ids)
+    assert len({item.id for item in result.evidence}) == 2
+    synthesis = next(item for item in result.inferences if item.type == "synthesis")
+    assert [claims[premise].object_uuid for premise in synthesis.premises] == object_ids
+    own = [item for item in result.inferences if item.type == "support"]
+    assert len({item.id for item in own}) == 2
+    for inference in own:
+        linked = [*inference.premises, inference.conclusion_id]
+        source = {claims[claim_id].object_uuid for claim_id in linked}
+        assert len(source) == 1
+        assert inference.rationale == f"Why in {source.pop()}"
+
+
+def test_multi_note_leaves_empty_claim_ids_for_the_caller_to_refuse(
+    memory_object_store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = load_pkm_alpha_subset_for_reasoning(memory_object_store)
+    monkeypatch.setattr(
+        "app.reasoning.multi.run_reasoning_claims_for_object",
+        lambda _object_id, **_kwargs: ReasoningOutput(
+            claims=[Claim(id=" ", object_uuid="unknown", text="t", modality="assertion", confidence=0.5)]
+        ),
+    )
+
+    result = run_multi_note_reasoning([ids["concept"], ids["project"]])
+
+    assert [claim.id for claim in result.claims] == [" ", " "]
+
+
+def test_multi_note_source_without_claims_does_not_degrade_the_others(
+    memory_object_store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = load_pkm_alpha_subset_for_reasoning(memory_object_store)
+    silent, speaking = ids["concept"], ids["project"]
+    answers = {
+        silent: ReasoningOutput(),
+        speaking: ReasoningOutput(
+            claims=[
+                Claim(id=claim_id, object_uuid="unknown", text=claim_id, modality="assertion", confidence=0.9)
+                for claim_id in ("c1", "c2")
+            ]
+        ),
+    }
+    monkeypatch.setattr(
+        "app.reasoning.multi.run_reasoning_claims_for_object",
+        lambda object_id, **_kwargs: answers[object_id],
+    )
+
+    result = run_multi_note_reasoning([silent, speaking])
+
+    assert result.outcome == "success"
+    assert result.degraded is False
+    assert {claim.object_uuid for claim in result.claims} == {speaking}
+    # Nothing came from the silent source, so nothing may claim a synthesis with it.
+    assert result.inferences == []
+
+    answers[silent] = ReasoningOutput(
+        outcome="provider_failure", degraded_reason="provider_failure"
+    )
+    failed = run_multi_note_reasoning([silent, speaking])
+
+    assert failed.outcome == "provider_failure"
+    assert failed.degraded is True
