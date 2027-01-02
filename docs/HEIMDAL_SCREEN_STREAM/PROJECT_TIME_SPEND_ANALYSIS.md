@@ -25,7 +25,7 @@ projection** into the vault. It works **from observations alone** — no episode
    **project** (from entity mentions / scope), by **scope** (the span's scope tag), by **day** and
    **week**. Idle/locked gaps are excluded by construction (they were never sampled).
 2. **Derived, rebuildable, never authority.** The projection is a **derived representation** (DRI):
-   rebuildable deterministically from the observation stream, carries no authority, overwrites no
+   rebuildable deterministically from the observation stream and consent ledger, carries no authority, overwrites no
    human note. Rebuild = re-fold the observations; the projection is disposable. This mirrors the
    machine-mirror/DB-authority contract — the observations are the record, the projection is a lens.
 3. **Readable markdown projection into the vault.** Write a human-legible time-spend note (e.g.
@@ -56,6 +56,12 @@ update" are the same deterministic fold and can never drift apart. Spans fold by
 `KD-FBDBDAD4C052` records that the episode fold collapses distinct spans sharing one episode; reading
 the observation log directly is that defect's documented workaround.
 
+Every time-spend summary and weekly rebuild consults the consent ledger. A span belongs to
+one grant. A change of grant starts a new span, even when the activity stays the same.
+The fold resolves corrections before suppressing revoked spans, so an older value cannot
+resurface. The next rebuild replaces or clears owned notes through the existing guarded
+write path. Revocation leaves the observation log intact and does not itself rewrite notes.
+
 Write-path hardening (#4609, repairing PR #4586 review residuals): screen-derived bucket labels
 (frontmost app, scope, project surface forms) are routed through the HEIM-9 quarantine path plus
 markdown-table escaping before materialization — instruction-inert, table-structure-safe, and
@@ -79,7 +85,7 @@ event motor does.
 
 - [x] AC1: spans roll up by app / project / scope / day / week with correct duration sums (idle gaps
       excluded). Verify: `tests/heimdal/test_time_spend_projection.py::test_rollup_by_all_axes`
-- [x] AC2: the projection rebuilds deterministically from the observation stream — same observations in,
+- [x] AC2: the projection rebuilds deterministically from the observation stream — same observations and revocations in,
       same rollup out; the projection holds no state the observations do not. Verify: `tests/heimdal/test_time_spend_projection.py::test_time_spend_rebuilds_from_observations`
 - [x] AC3: the markdown projection is written through the governed write path as derived /
       `requires_review` class, never overwriting a human-authored note. Verify: `tests/heimdal/test_time_spend_projection.py::test_projection_written_governed_derived_class`
