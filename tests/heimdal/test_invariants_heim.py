@@ -264,15 +264,18 @@ def test_heim_4_no_raw_payload_field_in_schema() -> None:
 
 
 def test_heim_4_seam_minimization() -> None:
-    # future_runtime half (reserved): a negative test that raw bytes cannot
-    # be smuggled into `content` at publish time is not built.
-    runtime = require_future_heimdal_runtime(
-        "seam_guard",
-        "Publish-path raw-payload-smuggling guard not implemented yet; protects "
-        "heim_seam_minimization / HEIM-4 (#3033).",
-    )
-    with pytest.raises(Exception):
-        runtime.publish(content=b"\x00\x01raw-audio-bytes")
+    from app.events.topic_schema_registry import TopicSchemaViolation
+    from app.events.types import HEIMDAL_OBSERVATION_PUBLISHED
+    from app.heimdal.publish import publish_observation
+
+    for capture in ({"content": b"raw capture"}, {"raw_payload": [0, 1, 2]}):
+        with pytest.raises(TopicSchemaViolation, match="raw capture"):
+            publish_observation(
+                topic=HEIMDAL_OBSERVATION_PUBLISHED,
+                observation_id="obs-seam",
+                source="heimdal.capture",
+                payload=capture,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -710,6 +713,7 @@ HEIM_REGISTRY: dict[str, dict[str, str]] = {
 # A5, A6). Their skeleton test in THIS module must PASS -- an xfail here
 # would mean an already-built enforcement silently regressed.
 DISCHARGED_HEIM_TEST_NAMES = {
+    "HEIM-4": "test_heim_4_seam_minimization",
     "HEIM-2": "test_heim_2_provenance_survives",
     "HEIM-3": "test_heim_3_consent_gated_capture",
     "HEIM-7": "test_heim_7_decay_event_triggered",
@@ -730,7 +734,6 @@ GRADUATED_HEIM_FUTURE_TEST_PATHS = {
 # does not silently report green ahead of the runtime.
 RESERVED_HEIM_XFAIL_NAMES = {
     "HEIM-1": "test_heim_1_append_only_truth",
-    "HEIM-4": "test_heim_4_seam_minimization",
     "HEIM-5": "test_heim_5_policy_gated_raw_access",
     "HEIM-6": "test_heim_6_attribution_honesty",
     "HEIM-10": "test_heim_10_bitemporal_honesty",
